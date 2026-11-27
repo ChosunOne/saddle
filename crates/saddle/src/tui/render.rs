@@ -23,7 +23,7 @@ use super::app::{
     Activity, App, COPY_NOTE, CompactState, CompactionView, Confirm, CopyLines, Entry, NoteKind,
     Placed, Seen, Source,
 };
-use super::ask::{AskDialog, Stage as AskStage};
+use super::ask::{AskDialog, Stage as AskStage, Surface as AskSurface};
 use super::login::{Login, MODEL_ROWS, Purpose, Stage, matching};
 use super::permissions::{ADD_HELP, Draft, Kind, Permissions};
 use super::sessions::{ROWS as SESSION_ROWS, SessionPicker, age};
@@ -1973,6 +1973,9 @@ fn draw_panels(frame: &mut Frame<'_>, panels: &[PanelView], area: Rect, theme: &
 pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let area = frame.area();
     app.covered.clear();
+    if let Some(dialog) = &mut app.ask {
+        dialog.drawn = false;
+    }
     let inner_width = area.width.saturating_sub(2) as usize;
     let layout = app.editor.layout(inner_width.max(1));
     let editor_rows = layout.rows.len().clamp(1, MAX_EDITOR_ROWS);
@@ -2024,16 +2027,19 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
 
     frame.render_widget(Paragraph::new(queued), queue_area);
 
-    let activity = match &app.ask {
-        Some(dialog) if app.scroll > 0 => Line::from(vec![
+    let activity = match app.ask_surface() {
+        Some(AskSurface::Below) => Line::from(vec![
             Span::styled("question below ", Style::new().fg(app.theme.accent)),
             Span::styled("· end to see it", dim(&app.theme)),
         ]),
-        Some(dialog) => Line::from(vec![
+        Some(AskSurface::AtEnd | AskSurface::Unseen) => Line::from(vec![
             Span::styled("question ", Style::new().fg(app.theme.accent)),
-            Span::styled(dialog.help(), dim(&app.theme)),
+            Span::styled(
+                app.ask.as_ref().map_or(String::new(), AskDialog::help),
+                dim(&app.theme),
+            ),
         ]),
-        None => match (&app.busy, &app.stopped) {
+        Some(AskSurface::Covered) | None => match (&app.busy, &app.stopped) {
             (Some(activity), _) => {
                 let spin = SPINNER[app.spinner % SPINNER.len()];
                 let what = if app.cancelling {
@@ -3908,10 +3914,21 @@ fn worker_entries(worker: &Render) -> Vec<Entry> {
 fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, area: Rect, activity: bool) {
     refresh_transcript(app, area.width.max(1), activity);
     let height = usize::from(area.height);
-    let (question, cursor) = app.ask.as_ref().map_or_else(
-        || (Vec::new(), None),
-        |dialog| ask_rows(dialog, usize::from(area.width), Some(height), &app.theme),
-    );
+    let draw_question = app.ask_surface().is_some_and(AskSurface::draws);
+    let (question, cursor) = if draw_question {
+        app.ask.as_ref().map_or_else(
+            || (Vec::new(), None),
+            |dialog| ask_rows(dialog, usize::from(area.width), Some(height), &app.theme),
+        )
+    } else {
+        (Vec::new(), None)
+    };
+    if draw_question
+        && !question.is_empty()
+        && let Some(dialog) = &mut app.ask
+    {
+        dialog.drawn = true;
+    }
     let question_start = transcript_len(&app.cache);
     let total = question_start + question.len();
     if app.scroll > 0 && total > app.total_lines {
@@ -4006,7 +4023,7 @@ mod tests {
     use crate::agent::End;
     use crate::provider::Image;
     use crate::provider::Usage;
-    use crate::questions::Asked;
+    use crate::questions::{Asked, Outcome as QuestionOutcome, Selection as QuestionSelection};
     use crate::store::{Point, PointKind, Summary};
     use crate::team::{Beat, BusMessage, QueueItem, QueueState, Render};
     use crate::tui::app::{Action, Cell, Selection};
@@ -4029,6 +4046,7 @@ mod tests {
     };
     use ratatui::layout::Rect;
     use saddle_wit::saddle::host::ask::{Choice as AskChoice, Question as AskedQuestion};
+    use std::sync::mpsc::Receiver;
     use std::time::Duration;
     use std::time::SystemTime;
 
@@ -6001,6 +6019,29 @@ mod tests {
         })
     }
 
+    fn pending_question(question: &str) -> (AskDialog, Receiver<QuestionOutcome>) {
+        let (asked, answers) = Asked::pair(AskedQuestion {
+            question: question.into(),
+            choices: vec![
+                AskChoice {
+                    label: "first".into(),
+                    description: String::new(),
+                    preview: String::new(),
+                    recommended: false,
+                },
+                AskChoice {
+                    label: "second".into(),
+                    description: String::new(),
+                    preview: String::new(),
+                    recommended: false,
+                },
+            ],
+            allow_other: false,
+            allow_note: true,
+        });
+        (AskDialog::new(asked), answers)
+    }
+
     #[test]
     fn a_prompt_queued_during_a_turn_appears_in_the_pending_strip() {
         let mut app = bare_app();
@@ -6957,6 +6998,260 @@ mod tests {
             "the cursor follows the words, never past the edge"
         );
         assert!(col < 80);
+    }
+
+    #[test]
+    fn a_question_waits_on_the_lead_while_the_team_page_owns_the_keys() {
+        let mut app = bare_app();
+        let (dialog, answers) = pending_question("which way for the lead?");
+        app.ask = Some(dialog);
+        app.agent(AgentEvent::Workers(vec![Render {
+            name: "runtime".into(),
+            state: "running".into(),
+            beats: vec![Beat::Text("the worker's own words".into())],
+            ..Render::default()
+        }]));
+        app.agent(AgentEvent::Bus(vec![BusMessage {
+            from: "lead".into(),
+            to: "runtime".into(),
+            text: "the bus words".into(),
+        }]));
+        app.agent(AgentEvent::Queue(vec![QueueItem {
+            id: 4,
+            command: "the queue words".into(),
+            why: String::new(),
+            owner: "lead".into(),
+            state: QueueState::Pending,
+        }]));
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("which way for the lead?"));
+
+        let ctrl_b = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(app.key(ctrl_b), Some(Action::Workers));
+        assert_eq!(app.overview, Some(1), "the running worker opens");
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let worker = screen(&terminal);
+        assert!(worker.contains("the worker's own words"), "{worker}");
+        assert!(!worker.contains("which way for the lead?"), "{worker}");
+        assert_eq!(app.ask.as_ref().unwrap().selected, 0);
+        assert_eq!(app.key(KeyEvent::from(KeyCode::Char('1'))), None);
+        assert_eq!(app.overview, Some(1), "the digit picked the page's row");
+        assert_eq!(
+            app.ask.as_ref().unwrap().selected,
+            0,
+            "the digit did not move the question's highlight"
+        );
+        assert_eq!(app.key(KeyEvent::from(KeyCode::Char('n'))), None);
+        assert!(matches!(
+            app.ask.as_ref().unwrap().stage,
+            AskStage::Choosing
+        ));
+        assert!(answers.try_recv().is_err());
+
+        assert_eq!(app.key(KeyEvent::from(KeyCode::Down)), None);
+        assert_eq!(app.overview, Some(2));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let bus = screen(&terminal);
+        assert!(bus.contains("the bus words"), "{bus}");
+        assert!(!bus.contains("which way for the lead?"), "{bus}");
+        assert_eq!(app.key(KeyEvent::from(KeyCode::Enter)), None);
+        assert!(answers.try_recv().is_err());
+
+        assert_eq!(app.key(KeyEvent::from(KeyCode::Down)), None);
+        assert_eq!(app.overview, Some(3));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let queue = screen(&terminal);
+        assert!(queue.contains("the queue words"), "{queue}");
+        assert!(!queue.contains("which way for the lead?"), "{queue}");
+        assert_eq!(app.key(KeyEvent::from(KeyCode::Enter)), None);
+        assert!(answers.try_recv().is_err());
+
+        assert_eq!(app.key(KeyEvent::from(KeyCode::Esc)), None);
+        assert!(app.overview.is_none());
+        assert!(
+            app.ask.is_some(),
+            "escape closed the page, not the question"
+        );
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("which way for the lead?"));
+    }
+
+    #[test]
+    fn a_full_worker_transcript_does_not_show_or_answer_the_leads_question() {
+        let mut app = bare_app();
+        let (dialog, answers) = pending_question("which way for the lead?");
+        app.ask = Some(dialog);
+        app.agent(AgentEvent::Workers(vec![Render {
+            name: "runtime".into(),
+            state: "running".into(),
+            beats: vec![Beat::Text("the worker's own words".into())],
+            ..Render::default()
+        }]));
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("which way for the lead?"));
+
+        app.worker = Some("runtime".into());
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let shown = screen(&terminal);
+        assert!(shown.contains("agent transcript runtime"), "{shown}");
+        assert!(shown.contains("the worker's own words"), "{shown}");
+        assert!(!shown.contains("which way for the lead?"), "{shown}");
+
+        app.editor.set("steer the worker".into());
+        app.paste(" now");
+        assert_eq!(app.editor.text(), "steer the worker now");
+        assert!(
+            matches!(
+                app.key(KeyEvent::from(KeyCode::Enter)),
+                Some(Action::WorkerInput(_))
+            ),
+            "enter still steers the worker"
+        );
+        assert!(answers.try_recv().is_err());
+        assert_eq!(
+            app.key(KeyEvent::from(KeyCode::Esc)),
+            Some(Action::WorkerBack)
+        );
+        assert!(app.ask.is_some());
+    }
+
+    #[test]
+    fn a_modal_keeps_its_own_keys_while_a_question_waits() {
+        let mut app = bare_app();
+        let (dialog, answers) = pending_question("which way for the lead?");
+        app.ask = Some(dialog);
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("which way for the lead?"));
+
+        app.settings = Some(SettingsDialog::new(Values {
+            provider: "mock".into(),
+            model: "mock-model".into(),
+            effort: None,
+            max_tokens: None,
+            context_window: None,
+            window: 128_000,
+            status: status::DEFAULT_STATUS.into(),
+            max_steps: None,
+            auto_compact: true,
+            idle_compact: true,
+            background_compact: true,
+            show_reasoning: true,
+            expand_tools: false,
+            config_path: "~/.config/saddle/config.toml".into(),
+            policy_path: "~/.config/saddle/policy.toml".into(),
+        }));
+        let before = app.settings.as_ref().unwrap().selected;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let shown = screen(&terminal);
+        assert!(shown.contains("Settings"), "{shown}");
+        assert!(!shown.contains("which way for the lead?"), "{shown}");
+        assert_eq!(app.key(KeyEvent::from(KeyCode::Down)), None);
+        assert_eq!(app.settings.as_ref().unwrap().selected, before + 1);
+        assert_eq!(app.ask.as_ref().unwrap().selected, 0);
+        assert!(answers.try_recv().is_err());
+
+        assert_eq!(app.key(KeyEvent::from(KeyCode::Esc)), None);
+        assert!(app.settings.is_none());
+        assert!(
+            app.ask.is_some(),
+            "escape closed the dialog, not the question"
+        );
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("which way for the lead?"));
+        assert_eq!(app.key(KeyEvent::from(KeyCode::Enter)), None);
+        let Ok(QuestionOutcome::Answered(reply)) = answers.try_recv() else {
+            panic!("the question was answered once it returned");
+        };
+        assert!(matches!(reply.selection, QuestionSelection::Chosen(0)));
+    }
+
+    #[test]
+    fn a_question_answers_only_after_it_is_drawn_and_in_view() {
+        let mut app = bare_app();
+        let (dialog, answers) = pending_question("which way for the lead?");
+        app.ask = Some(dialog);
+        for line in 0..40 {
+            app.note(NoteKind::Info, &format!("line {line}"));
+        }
+        assert_eq!(app.ask_surface(), Some(AskSurface::Unseen));
+        assert_eq!(app.key(KeyEvent::from(KeyCode::Enter)), None);
+        assert!(answers.try_recv().is_err());
+        assert!(app.editor.text().is_empty());
+
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(app.ask_surface(), Some(AskSurface::AtEnd));
+        assert!(screen(&terminal).contains("which way for the lead?"));
+
+        assert_eq!(app.key(KeyEvent::from(KeyCode::Char('2'))), None);
+        assert_eq!(app.ask.as_ref().unwrap().selected, 1);
+        assert!(answers.try_recv().is_err(), "a digit is only a highlight");
+
+        for _ in 0..3 {
+            assert_eq!(app.key(KeyEvent::from(KeyCode::PageUp)), None);
+        }
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(app.scroll > 0);
+        assert_eq!(app.ask_surface(), Some(AskSurface::Below));
+        let below = screen(&terminal);
+        assert!(!below.contains("which way for the lead?"), "{below}");
+        assert!(below.contains("end to see it"), "{below}");
+        assert_eq!(app.key(KeyEvent::from(KeyCode::Enter)), None);
+        assert!(
+            answers.try_recv().is_err(),
+            "enter cannot answer off screen"
+        );
+        assert_eq!(app.key(KeyEvent::from(KeyCode::Char('n'))), None);
+        assert!(matches!(
+            app.ask.as_ref().unwrap().stage,
+            AskStage::Choosing
+        ));
+
+        assert_eq!(app.key(KeyEvent::from(KeyCode::End)), None);
+        assert_eq!(app.scroll, 0);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("which way for the lead?"));
+        assert_eq!(app.key(KeyEvent::from(KeyCode::Enter)), None);
+        let Ok(QuestionOutcome::Answered(reply)) = answers.try_recv() else {
+            panic!("end brought the question back and enter answered it");
+        };
+        assert!(matches!(reply.selection, QuestionSelection::Chosen(1)));
+    }
+
+    #[test]
+    fn a_scrolled_question_still_dismisses_and_cancels_on_purpose() {
+        let mut app = bare_app();
+        let (dialog, answers) = pending_question("which way for the lead?");
+        app.ask = Some(dialog);
+        for line in 0..40 {
+            app.note(NoteKind::Info, &format!("line {line}"));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        app.key(KeyEvent::from(KeyCode::PageUp));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(app.ask_surface(), Some(AskSurface::Below));
+        assert_eq!(app.key(KeyEvent::from(KeyCode::Esc)), None);
+        assert!(app.ask.is_none());
+        let Ok(QuestionOutcome::Dismissed) = answers.try_recv() else {
+            panic!("escape dismissed the question it could not see");
+        };
+
+        let (dialog, answers) = pending_question("which way now?");
+        app.ask = Some(dialog);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        app.key(KeyEvent::from(KeyCode::PageUp));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(app.ask_surface(), Some(AskSurface::Below));
+        assert_eq!(
+            app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(Action::Cancel)
+        );
+        assert!(app.ask.is_none());
+        assert!(answers.try_recv().is_err());
     }
 
     #[test]

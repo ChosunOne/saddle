@@ -3327,7 +3327,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
-name = "saddle"
+name = "saddle-cap"
+version = "0.0.1"
+dependencies = [
+ "globset",
+ "regex",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 1.2.3+spec-1.1.0",
+ "wit-parser 0.263.0",
+]
+
+[[package]]
+name = "saddle-cli"
 version = "0.0.1"
 dependencies = [
  "anyhow",
@@ -3369,19 +3382,6 @@ dependencies = [
  "ureq",
  "url",
  "wat",
-]
-
-[[package]]
-name = "saddle-cap"
-version = "0.0.1"
-dependencies = [
- "globset",
- "regex",
- "serde",
- "tempfile",
- "thiserror 2.0.21",
- "toml 1.2.3+spec-1.1.0",
- "wit-parser 0.263.0",
 ]
 
 [[package]]

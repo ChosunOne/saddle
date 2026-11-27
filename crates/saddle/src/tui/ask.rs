@@ -19,11 +19,26 @@ pub enum Answer {
     Pass,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    Covered,
+    Unseen,
+    Below,
+    AtEnd,
+}
+
+impl Surface {
+    pub fn draws(self) -> bool {
+        self != Self::Covered
+    }
+}
+
 pub struct AskDialog {
     pub asked: Arc<Asked>,
     pub selected: usize,
     pub stage: Stage,
     pub error: Option<String>,
+    pub drawn: bool,
 }
 
 impl AskDialog {
@@ -33,6 +48,7 @@ impl AskDialog {
             selected: 0,
             stage: Stage::Choosing,
             error: None,
+            drawn: false,
         }
     }
 

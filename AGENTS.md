@@ -32,7 +32,7 @@ because it is followed.
 | `crates/saddle-tools` | standard guest tools: text/image reads, pagination, listing, traversal/search, transcript queries, write/edit/patch, shell and background-task workflows, HTTP/search, and the configuration reference compiled from `docs/settings.md` (D171); uses runtime-gated SDK services, not native filesystem/database access. Mutations and reads cover policy roots and delegated D66 directories; guests emit minimal human-only hunks and guarded preimages (D131–D147) |
 | `crates/saddle-ignore` | authority-free ignore-file parsing, shared by skill discovery, the editor's file-name completion and the guest search components (D68, D133) |
 | `crates/saddle-sandbox` | applies a sandbox spec to the current process and execs the target, including the command's own network namespace and the relay in it (D79); starts a long-lived child whose stdin and stdout belong to the caller, with the spec on fd 3 (D106); also builds the `saddle-sandbox` helper binary used by its own tests |
-| `crates/saddle` | the binary: tool dispatch, model providers, the model loop, the TUI |
+| `crates/saddle` | the binary, package `saddle-cli` and binary `saddle` (D203): tool dispatch, model providers, the model loop, the TUI |
 
 `lints/qualified-paths` is outside the workspace: a Dylint library holding the source style lints
 (D148, D198), with its own nightly toolchain and UI tests. `cargo build` never compiles it.
@@ -81,12 +81,13 @@ shipped WASI component chosen by the protected `[standard-tools]` table, and the
 of them (D146, D147). `config_help` is `docs/settings.md` compiled into a guest that imports only the
 budgets snapshot, so its entry delegates no scope: `config_help = []` (D171). `ask` is the same shape —
 `ask = []`: its guest owns the schema and the wording, while the person is reached through
-`saddle:host/ask` and may always dismiss the question. That question is drawn as the end of the
-transcript — nothing is ever covered, `pgup`/`pgdn` and the wheel still scroll while it waits, `enter`
-answers, a digit only moves the highlight and `n` opens a note — and it waits for the person with no
-deadline unless
-the protected `ask-wait-seconds` sets one, since a model may not decide how long a person has to
-think (D197). The one name that is
+`saddle:host/ask` and may always dismiss the question. That question is drawn as the end of the lead's
+own transcript — never on a worker's transcript, a team board or under another modal — nothing is
+ever covered, `pgup`/`pgdn` and the wheel still scroll while it waits, `enter` answers once it is in
+view, a digit only moves the highlight and `n` opens a note; scrolled away it takes no answer key,
+`end` brings it back, `esc` still dismisses it and `ctrl+c` still cancels its turn — and it waits for
+the person with no deadline unless the protected `ask-wait-seconds` sets one, since a model may not
+decide how long a person has to think (D197). The one name that is
 the host's rather than a component's is `tool_search`, which is MCP discovery and decides nothing
 (D108).
 `saddle_check` reports the live session's local setup, grants and limits without the CLI check's
@@ -316,7 +317,7 @@ One binary at a time is `--lib` or `--test <name>`, as in
 `cargo nextest run --test cli`; the binary's own unit tests are `--bin saddle`.
 
 There is no CI config in the tree, no `rust-toolchain` pin and no `rustfmt.toml`. Edition 2024,
-`rust-version = "1.100"`. All dependencies are declared in the root `Cargo.toml` under
+`rust-version = 1.100`. All dependencies are declared in the root `Cargo.toml` under
 `[workspace.dependencies]` and referenced per crate as `dep.workspace = true`; add new dependencies
 in the root, not in a crate manifest.
 

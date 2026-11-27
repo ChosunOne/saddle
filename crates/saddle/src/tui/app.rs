@@ -1,4 +1,4 @@
-use super::ask::{Answer as AskAnswer, AskDialog};
+use super::ask::{Answer as AskAnswer, AskDialog, Surface as AskSurface};
 use super::files;
 use crate::agent::shared_shell;
 use crate::agent::shell_ok;
@@ -751,6 +751,33 @@ impl App {
             || self.ask.is_some()
     }
 
+    pub fn ask_surface(&self) -> Option<AskSurface> {
+        let dialog = self.ask.as_ref()?;
+        if self.covering_surface() {
+            return Some(AskSurface::Covered);
+        }
+        if !dialog.drawn {
+            return Some(AskSurface::Unseen);
+        }
+        Some(if self.scroll > 0 {
+            AskSurface::Below
+        } else {
+            AskSurface::AtEnd
+        })
+    }
+
+    fn covering_surface(&self) -> bool {
+        self.overview.is_some()
+            || self.worker.is_some()
+            || self.login.is_some()
+            || self.resume.is_some()
+            || self.settings.is_some()
+            || self.tree.is_some()
+            || self.confirm.is_some()
+            || self.permissions.is_some()
+            || self.themes.is_some()
+    }
+
     fn compaction(&mut self, event: CompactEvent) {
         let current = self
             .entries
@@ -1049,21 +1076,12 @@ impl App {
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             return None;
         }
-        if let Some(dialog) = &mut self.ask {
-            return match dialog.key(key) {
-                AskAnswer::Stay => None,
-                AskAnswer::Pass => self.transcript_key(key),
-                AskAnswer::Given(outcome) => {
-                    if let Some(dialog) = self.ask.take() {
-                        dialog.asked.answer(outcome);
-                    }
-                    None
-                }
-                AskAnswer::Cancel => {
-                    self.ask = None;
-                    Some(Action::Cancel)
-                }
-            };
+        match self.ask_surface() {
+            Some(AskSurface::Covered) => {}
+            Some(AskSurface::Unseen) => return None,
+            Some(AskSurface::Below) => return self.ask_below(key),
+            Some(AskSurface::AtEnd) => return self.ask_key(key),
+            None => {}
         }
         if key.code != KeyCode::Esc {
             self.last_escape = None;
@@ -1404,9 +1422,15 @@ impl App {
     }
 
     pub fn paste(&mut self, text: &str) {
-        if let Some(dialog) = &mut self.ask {
-            dialog.paste(text);
-            return;
+        match self.ask_surface() {
+            Some(AskSurface::AtEnd) => {
+                if let Some(dialog) = &mut self.ask {
+                    dialog.paste(text);
+                }
+                return;
+            }
+            Some(AskSurface::Below | AskSurface::Unseen) => return,
+            Some(AskSurface::Covered) | None => {}
         }
         if let Some(login) = &mut self.login {
             login.paste(text);
@@ -1663,6 +1687,43 @@ impl App {
 
     fn page(&self) -> usize {
         (self.view_height / 2).max(1)
+    }
+
+    fn ask_key(&mut self, key: KeyEvent) -> Option<Action> {
+        if key.code == KeyCode::Char('b') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.open_overview();
+            return Some(Action::Workers);
+        }
+        let Some(dialog) = &mut self.ask else {
+            return None;
+        };
+        match dialog.key(key) {
+            AskAnswer::Stay => None,
+            AskAnswer::Pass => self.transcript_key(key),
+            AskAnswer::Given(outcome) => {
+                if let Some(dialog) = self.ask.take() {
+                    dialog.asked.answer(outcome);
+                }
+                None
+            }
+            AskAnswer::Cancel => {
+                self.ask = None;
+                Some(Action::Cancel)
+            }
+        }
+    }
+
+    fn ask_below(&mut self, key: KeyEvent) -> Option<Action> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
+                self.transcript_key(key)
+            }
+            KeyCode::Char('b') if ctrl => self.ask_key(key),
+            KeyCode::Esc => self.ask_key(key),
+            KeyCode::Char('c') if ctrl => self.ask_key(key),
+            _ => None,
+        }
     }
 
     fn transcript_key(&mut self, key: KeyEvent) -> Option<Action> {

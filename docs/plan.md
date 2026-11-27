@@ -4827,27 +4827,30 @@ longer counts as a member that may enqueue, claim or finish.
 `saddle:host/ask`: a question; its choices, each with a label, a line of subtext under it drawn in the
 theme's muted colour, an optional preview shown while that choice is selected, and at most one marked
 as the one the asker recommends; the person may attach a note to the choice they make, or type an
-answer of their own. The question is drawn as the **end of the transcript**, not as a modal or a band
-over it: its rows follow the last thing said, the transcript's own scrolling reaches them, and the
-keys that walk the transcript — `pgup`/`pgdn`, `home`/`end`, the wheel and a drag past the edge — stay
-the transcript's while it is being answered. Nothing is ever covered, so a person reading an
-explanation is not interrupted mid-sentence by a box landing on the words they were reading; the
-question is simply what comes next, and `end` puts it back in view. The keys the question owns are on
-the frame's activity line, so they are readable even when the question has been scrolled away; the
-line says where the question is instead, once it is out of view. The block is laid out to fit the
-viewport it lands in, and its rows belong to the question and its choices rather than to the choice
-under the cursor, so walking them moves nothing else on the screen. A choice's preview is a panel of
-its own on the right when the screen is wide enough for both — the two columns separated by a rule,
-the panel titled and given exactly the rows the question beside it needs — and goes under the choices
-when it is not, where it gives way to them: cut to at most ten rows with the number it left out,
-because a diff nobody asked to read must never push the question and its choices off the top of the
-screen. What the person does is answering, not writing: `enter` answers with the highlighted choice, a digit
-only moves the highlight to the choice it names — so a number can never send an answer the person
-meant to look at — and `n` opens a note on the choice under the cursor as an extra, never a step
-between picking and answering. The activity line
-names the choice a note will be attached to, so an answer is never sent by the keystroke that meant to
-add to it. The shipped `ask` tool is the guest — it owns the schema, the bounds and how the
-answer is put to the model — and the host owns the surface, the wait and the record. Asking is
+answer of their own. The question is drawn as the **end of the lead's own transcript**, not as a
+modal or a band over it: its rows follow the last thing said, the transcript's own scrolling reaches
+them, and the keys that walk the transcript — `pgup`/`pgdn`, `home`/`end`, the wheel and a drag past
+the edge — stay the transcript's while it is being answered. It belongs to that surface alone: a
+worker's transcript, the team page's bus or queue board, and another modal draw none of it and keep
+their own keys, and until a frame has drawn the question it answers nothing. The question never covers
+the words before it, so a person reading an explanation is not interrupted mid-sentence by a box
+landing on the words they were reading; it is simply what comes next, and `end` puts it back in view.
+While it is in view its keys are on the frame's activity line, so they are readable; once it is
+scrolled away those answer keys do not act on a question nobody can see, the line says where it is
+and that `end` returns, and `esc` still dismisses it and `ctrl+c` still cancels its turn. The block is
+laid out to fit the viewport it lands in, and its rows belong to the question and its choices rather
+than to the choice under the cursor, so walking them moves nothing else on the screen. A choice's
+preview is a panel of its own on the right when the screen is wide enough for both — the two columns
+separated by a rule, the panel titled and given exactly the rows the question beside it needs — and
+goes under the choices when it is not, where it gives way to them: cut to at most ten rows with the
+number it left out, because a diff nobody asked to read must never push the question and its choices
+off the top of the screen. What the person does is answering, not writing: `enter` answers with the
+highlighted choice, a digit only moves the highlight to the choice it names — so a number can never
+send an answer the person meant to look at — and `n` opens a note on the choice under the cursor as an
+extra, never a step between picking and answering. The activity line names the choice a note will be
+attached to, so an answer is never sent by the keystroke that meant to add to it. The shipped `ask`
+tool is the guest — it owns the schema, the bounds and how the answer is put to the model — and the
+host owns the surface, the wait and the record. Asking is
 available to any component registered as a tool (`tool` scope), because a question grants no resource
 and the person may always dismiss it; the dialog belongs to the tool that asked, and a dismissal is
 not consent: the guest reports it as a failed result and says not to ask again. A session with nobody
@@ -4930,6 +4933,13 @@ not file bodies, free-form grant reasons, credentials or endpoint settings. No p
 terminal probe runs. The text fits the session's text, presentation and plugin output budgets and
 marks truncation. For the full report including terminal and provider checks, the human can still
 run `saddle check` at a terminal.
+
+**D203.** The binary's package is `saddle-cli`; its binary target stays `saddle`. The registry name
+`saddle` belongs to an unrelated crate and a crates.io name is permanent, so the published package
+could never take it, while every library keeps its free `saddle-*` name. Only the package name
+moves: `[[bin]] name = "saddle"` leaves the executable, `--bin saddle` and `CARGO_BIN_EXE_saddle`
+as they were, and the `saddle-*` prefix is otherwise unclaimed — the `saddle-core`/`saddle-runtime`
+family on the registry is not this project's.
 
 ## 4. Scope enumeration
 

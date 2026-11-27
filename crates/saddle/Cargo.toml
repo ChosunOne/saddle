@@ -1,11 +1,15 @@
 [package]
-name = "saddle"
+name = "saddle-cli"
 description = "Coding-agent harness whose plugins run under declared scopes"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+
+[[bin]]
+name = "saddle"
+path = "src/main.rs"
 
 [lints]
 workspace = true
