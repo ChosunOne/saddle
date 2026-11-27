@@ -28,6 +28,7 @@ const NAMES: &[&str] = &[
     "session_query",
     "config_help",
     "ask",
+    "saddle_check",
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {

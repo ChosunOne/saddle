@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use self::Direction::{Export, Import};
+use crate::policy::PluginId;
 use crate::scope::Scope;
 
 pub const HOST_PACKAGE: &str = "saddle:host";
@@ -57,30 +58,38 @@ pub enum Requirement {
     Scope(Scope),
     AnyScope(&'static [Scope]),
     Ambient,
+    PinnedTool(&'static str),
 }
 impl Requirement {
     pub fn satisfied_by(self, scopes: &BTreeSet<Scope>) -> bool {
-        self == Self::Ambient || scopes.iter().any(|scope| self.mentions(*scope))
+        !matches!(self, Self::PinnedTool(_))
+            && (self == Self::Ambient || scopes.iter().any(|scope| self.mentions(*scope)))
     }
     fn mentions(self, scope: Scope) -> bool {
         match self {
             Self::Scope(s) => s == scope,
             Self::AnyScope(scopes) => scopes.contains(&scope),
             Self::Ambient => false,
+            Self::PinnedTool(_) => scope == Scope::Tool,
         }
     }
-    fn refusal(self) -> String {
+    fn check(self, scopes: &BTreeSet<Scope>, embedded_id: Option<&PluginId>) -> Result<(), String> {
         match self {
-            Self::Scope(s) => format!("needs scope `{s}`, which is not granted"),
-            Self::AnyScope(scopes) => format!(
+            Self::Ambient => Ok(()),
+            Self::PinnedTool(id) if embedded_id.map(PluginId::as_str) != Some(id) => {
+                Err(format!("only available to the pinned `{id}` component"))
+            }
+            _ if scopes.iter().any(|scope| self.mentions(*scope)) => Ok(()),
+            Self::Scope(s) => Err(format!("needs scope `{s}`, which is not granted")),
+            Self::AnyScope(scopes) => Err(format!(
                 "needs scope {}, which are not granted",
                 scopes
                     .iter()
                     .map(|s| format!("`{s}`"))
                     .collect::<Vec<_>>()
                     .join(" or ")
-            ),
-            Self::Ambient => "ambient interface".into(),
+            )),
+            Self::PinnedTool(_) => Err("needs scope `tool`, which is not granted".into()),
         }
     }
 }
@@ -124,6 +133,7 @@ catalogue!(HostInterface {
     Workers => ("saddle:host/workers", Requirement::Scope(Scope::Tool), true),
     ModelInvoke => ("saddle:host/model-invoke", Requirement::Scope(Scope::ModelInvoke), true),
     Ask => ("saddle:host/ask", Requirement::Scope(Scope::Tool), true),
+    Diagnostics => ("saddle:host/diagnostics", Requirement::PinnedTool("standard-saddle-check"), true),
     Widgets => ("saddle:widgets/types", Requirement::Ambient, true),
     Ui => ("saddle:host/ui", Requirement::Scope(Scope::Ui), true),
     Persist => ("saddle:host/persist", Requirement::Scope(Scope::Persist), true),
@@ -253,6 +263,24 @@ pub fn check_component<'a>(
     imports: impl IntoIterator<Item = &'a str>,
     exports: impl IntoIterator<Item = &'a str>,
 ) -> Result<CheckedComponent, Vec<Refusal>> {
+    check_component_source(granted, imports, exports, None)
+}
+
+pub fn check_embedded_component<'a>(
+    granted: &BTreeSet<Scope>,
+    imports: impl IntoIterator<Item = &'a str>,
+    exports: impl IntoIterator<Item = &'a str>,
+    id: &PluginId,
+) -> Result<CheckedComponent, Vec<Refusal>> {
+    check_component_source(granted, imports, exports, Some(id))
+}
+
+fn check_component_source<'a>(
+    granted: &BTreeSet<Scope>,
+    imports: impl IntoIterator<Item = &'a str>,
+    exports: impl IntoIterator<Item = &'a str>,
+    embedded_id: Option<&PluginId>,
+) -> Result<CheckedComponent, Vec<Refusal>> {
     let mut checked = CheckedComponent {
         imports: Vec::new(),
         exports: Vec::new(),
@@ -264,9 +292,8 @@ pub fn check_component<'a>(
         .chain(exports.into_iter().map(|n| (Export, n)))
     {
         let result = classify(direction, name).and_then(|i| {
-            if !i.requirement().satisfied_by(granted) {
-                Err(i.requirement().refusal())
-            } else if !i.implemented() {
+            i.requirement().check(granted, embedded_id)?;
+            if !i.implemented() {
                 Err("interface is not implemented by the runtime".into())
             } else {
                 Ok(i)
@@ -406,9 +433,12 @@ mod tests {
             };
             let name = format!("{}@{version}", interface.name());
             assert_eq!(classify(interface.direction(), &name), Ok(interface));
-            let result = match interface.direction() {
-                Import => check_component(&all, [name.as_str()], []),
-                Export => check_component(&all, [], [name.as_str()]),
+            let result = match (interface.direction(), interface.requirement()) {
+                (Import, Requirement::PinnedTool(id)) => {
+                    check_embedded_component(&all, [name.as_str()], [], &PluginId::new(id).unwrap())
+                }
+                (Import, _) => check_component(&all, [name.as_str()], []),
+                (Export, _) => check_component(&all, [], [name.as_str()]),
             };
             assert_eq!(result.is_ok(), interface.implemented(), "{name}");
         }
@@ -424,6 +454,27 @@ mod tests {
         .unwrap();
         assert_eq!(checked.imports, [Interface::Wasi(WasiInterface::IoError)]);
         assert!(checked.exports.is_empty());
+    }
+
+    #[test]
+    fn diagnostics_needs_the_pinned_check_identity_and_tool_registration_scope() {
+        let scopes = BTreeSet::from([Scope::Tool]);
+        let diagnostics = ["saddle:host/diagnostics@0.1.0"];
+        let check = PluginId::new("standard-saddle-check").unwrap();
+        let other = PluginId::new("standard-ask").unwrap();
+        for refusal in [
+            check_component(&scopes, diagnostics, []).unwrap_err(),
+            check_embedded_component(&scopes, diagnostics, [], &other).unwrap_err(),
+        ] {
+            assert!(refusal[0].reason.contains("pinned `standard-saddle-check`"));
+        }
+        assert!(check_embedded_component(&BTreeSet::new(), diagnostics, [], &check).is_err());
+        let checked = check_embedded_component(&scopes, diagnostics, [], &check).unwrap();
+        assert_eq!(
+            checked.imports,
+            [Interface::Host(HostInterface::Diagnostics)]
+        );
+        check_component(&scopes, ["saddle:host/ask@0.1.0"], []).unwrap();
     }
 
     #[test]

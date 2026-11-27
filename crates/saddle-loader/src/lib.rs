@@ -6,7 +6,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
-use saddle_cap::component::{Direction, HostInterface, Interface, PluginExport, check_component};
+use saddle_cap::component::{
+    Direction, HostInterface, Interface, PluginExport, check_component, check_embedded_component,
+};
 use saddle_cap::delegate::{self, DelegationError};
 use saddle_cap::manifest::{Manifest, above_ceiling};
 use saddle_cap::policy::valid_launch_profile_name;
@@ -23,6 +25,7 @@ use saddle_wit::harness::exports::saddle::plugin::observer::{
 use saddle_wit::saddle::host::ask::{self, Host as AskHost, Outcome as AskOutcome, Question};
 use saddle_wit::saddle::host::budgets::{self as budgets_interface, Host as BudgetsHost};
 use saddle_wit::saddle::host::context_contribute::{self, Contribution, Host as ContextHost};
+use saddle_wit::saddle::host::diagnostics::{self, Host as DiagnosticsHost};
 use saddle_wit::saddle::host::exec::{self, Command, Host as ExecHost, Reply as ExecReply};
 use saddle_wit::saddle::host::exec_tasks::{self, Host as TasksHost, Task};
 use saddle_wit::saddle::host::fs_list::EntryKind;
@@ -280,6 +283,9 @@ pub trait HostServices: Send + 'static {
         _allowance: Option<Duration>,
     ) -> anyhow::Result<Result<AskOutcome, String>> {
         Ok(Err("host does not implement questions".into()))
+    }
+    fn check(&mut self, _invocation: &Invocation) -> anyhow::Result<Result<String, String>> {
+        Ok(Err("host does not implement diagnostics".into()))
     }
     fn apply_changes(
         &mut self,
@@ -574,6 +580,17 @@ impl<H: HostServices> EventsHost for State<H> {
             self.host_wait(
                 Duration::from_secs(budgets::host_wait_seconds() as u64),
                 |host, call, _| host.emit_event(call, name, data),
+            )
+        })
+    }
+}
+
+impl<H: HostServices> DiagnosticsHost for State<H> {
+    fn check(&mut self) -> Result<Result<String, String>, wasmtime::Error> {
+        trap_body(|| {
+            self.host_wait(
+                Duration::from_secs(budgets::host_wait_seconds() as u64),
+                |host, call, _| host.check(call),
             )
         })
     }
@@ -1207,7 +1224,7 @@ impl Loader {
 
     #[allow(
         clippy::missing_safety_doc,
-        reason = "only the checked embedded artifact supplies the native image the digest pins"
+        reason = "the caller supplies a trusted precompilation of the raw bytes for this engine and verifies the host-pinned identity for embedded-only imports"
     )]
     pub unsafe fn prepare_embedded<H: HostServices>(
         &self,
@@ -1300,6 +1317,7 @@ impl Loader {
         let grants = delegate::read_tool(agent, requested)?;
         let scopes = grants.scopes();
         let engine = &self.0.engine;
+        let embedded = compiled.is_some();
         let component = match compiled {
             Some(component) => component,
             None => {
@@ -1309,11 +1327,13 @@ impl Loader {
         let ty = component.component_type();
         let imports = interfaces(Direction::Import, ty.imports(engine))?;
         let exports = interfaces(Direction::Export, ty.exports(engine))?;
-        let checked = check_component(
-            &scopes,
-            imports.iter().map(String::as_str),
-            exports.iter().map(String::as_str),
-        )
+        let imports = imports.iter().map(String::as_str);
+        let exports = exports.iter().map(String::as_str);
+        let checked = if embedded {
+            check_embedded_component(&scopes, imports, exports, &manifest.id)
+        } else {
+            check_component(&scopes, imports, exports)
+        }
         .map_err(|e| {
             Error::Refused(
                 e.iter()
@@ -1465,6 +1485,9 @@ fn bind_host<H: HostServices>(
         }
         HostInterface::Ui => ui::add_to_linker::<_, HasSelf<_>>(linker, |state| state),
         HostInterface::Ask => ask::add_to_linker::<_, HasSelf<_>>(linker, |state| state),
+        HostInterface::Diagnostics => {
+            diagnostics::add_to_linker::<_, HasSelf<_>>(linker, |state| state)
+        }
         HostInterface::Widgets => {
             widget_types::add_to_linker::<_, HasSelf<_>>(linker, |state| state)
         }
@@ -2403,6 +2426,44 @@ mod tests {
             Ok(_) => panic!("component was accepted"),
             Err(e) => e.to_string(),
         }
+    }
+
+    #[test]
+    fn diagnostics_import_requires_embedded_check_identity() {
+        let (_dir, agent, plugin) = grants(GRANTS);
+        let bytes = wat::parse_str(READER.replacen(
+            "(component",
+            r#"(component
+  (import "saddle:host/diagnostics@0.1.0" (instance
+    (export "check" (func (result (result string (error string)))))))"#,
+            1,
+        ))
+        .unwrap();
+        let native = Loader::precompile_for_target(&bytes, env!("SADDLE_BUILD_TARGET")).unwrap();
+        let loader = Loader::new().unwrap();
+        let mut manifest = manifest();
+        let limits = Limits::default();
+
+        let why = refusal(unsafe {
+            loader.prepare_embedded::<NoHost>(
+                &manifest,
+                &agent,
+                &plugin,
+                &bytes,
+                &native,
+                limits.clone(),
+            )
+        });
+        assert!(why.contains("pinned `standard-saddle-check`"), "{why}");
+
+        manifest.id = PluginId::new("standard-saddle-check").unwrap();
+        let why =
+            refusal(loader.prepare::<NoHost>(&manifest, &agent, &plugin, &bytes, limits.clone()));
+        assert!(why.contains("pinned `standard-saddle-check`"), "{why}");
+        unsafe {
+            loader.prepare_embedded::<NoHost>(&manifest, &agent, &plugin, &bytes, &native, limits)
+        }
+        .unwrap();
     }
 
     #[test]

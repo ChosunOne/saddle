@@ -35,6 +35,7 @@ use saddle_wit::veto::exports::saddle::plugin::veto::{Decision as VetoDecision, 
 use serde_json::json;
 
 use super::{filesystem, hooks, mutations, services};
+use crate::diagnostics::report as diagnostic_report;
 use crate::execution;
 use crate::network::Operation;
 use crate::provider::{Image, Provenance};
@@ -146,6 +147,11 @@ enum Event {
         who: Principal,
         text: String,
         answer: SyncSender<HostReply<(), String>>,
+    },
+    Check {
+        who: Principal,
+        deadline: Instant,
+        answer: SyncSender<HostReply<String, String>>,
     },
     Ask {
         who: Principal,
@@ -422,6 +428,21 @@ impl HostServices for Host {
             .map_err(|_| anyhow!("plugin diff request timed out"))?
             .map_err(|why| anyhow!(why))
     }
+    fn check(&mut self, call: &Invocation) -> Result<Result<String, String>> {
+        let (answer, result) = mpsc::sync_channel(1);
+        self.events
+            .send(Event::Check {
+                who: call.principal().clone(),
+                deadline: call.deadline(),
+                answer,
+            })
+            .map_err(|_| anyhow!("plugin session ended"))?;
+        result
+            .recv_timeout(call.deadline().saturating_duration_since(Instant::now()))
+            .map_err(|_| anyhow!("plugin diagnostics request timed out"))?
+            .map_err(|why| anyhow!(why))
+    }
+
     fn ask(
         &mut self,
         call: &Invocation,
@@ -672,6 +693,7 @@ fn execute_inner(
         job,
         Job::Invoke(_) | Job::Observe(_) | Job::Receive(_) | Job::Veto(_)
     );
+    let checking = matches!(job, Job::Invoke(_));
     let rendering = matches!(job, Job::Render);
     let mut filesystem_effects = false;
     let mut execution_effects = false;
@@ -960,6 +982,44 @@ fn execute_inner(
                         Ok(())
                     }
                 }).map_err(Into::into);
+                respond(result, answer, &mut fatal, &cancelled);
+            }
+            Ok(Event::Check {
+                who,
+                deadline,
+                answer,
+            }) => {
+                let request = Request::Plain(Scope::Tool);
+                let decision = session.engine.decide(&who, &request);
+                let why = if !checking
+                    || !matches!(&who, Principal::Plugin(id) if id.as_str() == "standard-saddle-check")
+                    || !session.setup.standard_tools.contains_key("saddle_check")
+                {
+                    Some(
+                        "session diagnostics are only available to the selected saddle_check tool during invocation",
+                    )
+                } else if !decision.allow {
+                    Some(decision.explanation.as_str())
+                } else if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                    Some("session diagnostics were cancelled or timed out")
+                } else {
+                    None
+                };
+                let result = session
+                    .audit
+                    .event(
+                        Kind::Decision,
+                        Some(&who),
+                        Some(Scope::Tool),
+                        Some(why.is_none()),
+                        json!({"call_id":call,"operation":"saddle-check"}),
+                        why.unwrap_or("live session diagnostic report"),
+                    )
+                    .map(|_| match why {
+                        Some(why) => Err(why.to_owned()),
+                        None => Ok(diagnostic_report(session)),
+                    })
+                    .map_err(Into::into);
                 respond(result, answer, &mut fatal, &cancelled);
             }
             Ok(Event::Ask {

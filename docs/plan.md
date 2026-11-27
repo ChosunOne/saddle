@@ -4915,6 +4915,22 @@ form crates.io would read as a wildcard, which D200 refuses. Two lines of one cr
 once (`wasmtime`'s own sub-crates, `typst`'s) is a fact about those lines, reported as a duplicate and
 not unified with a pin.
 
+**D202.** The `saddle_check` tool returns a local diagnostic report for the calling session. A
+second `saddle check` process would read a fresh setup, missing in-session profile changes and
+run-specific grants, and could probe the terminal or make an authenticated usage request. Instead,
+the shipped `standard-saddle-check` component owns the tool schema and calls the typed, no-argument
+`saddle:host/diagnostics` service. The interface is bound only to that component's reserved identity,
+and the host checks selection and tool authority during invocation and audits the result. There is no
+shell or native tool fallback. Selection is explicit (`saddle_check = []` in `[standard-tools]`);
+no filesystem, network, or other operation scopes are delegated.
+
+The report uses the live roots, profile, agent scopes and filesystem exclusions, standard-tool
+selection, sandbox availability, and resource budgets. It reports policy paths and fingerprints,
+not file bodies, free-form grant reasons, credentials or endpoint settings. No provider request or
+terminal probe runs. The text fits the session's text, presentation and plugin output budgets and
+marks truncation. For the full report including terminal and provider checks, the human can still
+run `saddle check` at a terminal.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

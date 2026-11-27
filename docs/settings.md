@@ -4,7 +4,8 @@ Every setting a person can change, where it lives, and what changes when it does
 reference `config_help` returns, so it has to answer for a session in any workspace: the files it
 names are outside every root, which means an agent can read this and say what to change but can
 never read or write the files themselves (D16, D42). `saddle check` prints what is in force for one
-workspace, and is the first thing to run when behaviour and this document disagree.
+workspace, and is the first thing to run when behaviour and this document disagree. In a session,
+`saddle_check` returns a bounded local report of the setup in use, without provider or terminal probes.
 
 A change to `config.toml` or to a workspace's grants file takes effect in the next session.
 `/reload` re-reads the settings, the theme, the instruction files and the skills in a running
@@ -348,6 +349,7 @@ read  = ["fs-read", "tool-read"]
 bash  = ["exec", "fs-read", "fs-write", "net"]
 tasks = ["exec"]          # a background task bash started: report, stop, wait (D182)
 config_help = []          # the configuration reference: nothing to delegate
+saddle_check = []         # the live session diagnostics: nothing to delegate (D202)
 ask = []                  # a question to the person: nothing to delegate (D197)
 ```
 
@@ -356,6 +358,10 @@ no scopes and it answers a session whose grants allow nothing. It answers nothin
 missing, with a denial naming the missing entry. `ask` is the same shape: the question reaches the
 person at the session's own interface, who may dismiss it, and a run with nobody in front of it (a
 piped `saddle run`, `--json`, a worker, `saddle tool ask`) is told so instead of being answered.
+
+`saddle_check` reports the current session's roots, profile, effective agent scopes, tool selection,
+sandbox availability and limits. It does not read out protected config or grant reasons, use
+credentials or make provider requests. Existing tables must explicitly select the new tool.
 
 A config written before this table existed does not run the shipped tools until the entries are
 added (`saddle tools --config` prints what to add).

@@ -10,6 +10,7 @@ wit_bindgen::generate!({
 });
 
 pub use exports::saddle::plugin::tool::{Definition, Guest as Tool, Output};
+pub use saddle::host::diagnostics;
 pub use saddle::host::exec::{Command, Reply as ExecReply, run as execute};
 pub use saddle::host::exec_tasks::{
     Task, cancel as cancel_task, inspect as inspect_task, list as list_tasks,

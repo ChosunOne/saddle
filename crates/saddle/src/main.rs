@@ -15,6 +15,7 @@ mod compact;
 mod config;
 mod context;
 mod defaults;
+mod diagnostics;
 mod execution;
 mod file_read;
 mod fs_access;

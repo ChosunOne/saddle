@@ -77,6 +77,7 @@ pub const NAMES: &[&str] = &[
     "tool_search",
     "config_help",
     "ask",
+    "saddle_check",
 ];
 
 pub fn definitions() -> Vec<ToolDef> {

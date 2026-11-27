@@ -1,0 +1,6 @@
+#![cfg(target_arch = "wasm32")]
+
+use saddle_sdk::{self as bindings, export};
+use saddle_tools::saddle_check::SaddleCheck;
+
+export!(SaddleCheck with_types_in bindings);

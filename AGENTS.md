@@ -76,8 +76,8 @@ intercepts `__sandbox` before clap parses anything — that is the helper proces
 first in `main`.
 
 The ordinary tool names are `read`, `write`, `edit`, `patch`, `ls`, `find`, `grep`, `bash`, `run_binary`, `tasks`,
-`fetch`, `websearch`, `agent`, `swarm`, `session_query`, `config_help` and `ask` (`tools::NAMES`); each runs a shipped WASI component
-chosen by the protected `[standard-tools]` table, and the binary holds no native implementation of any
+`fetch`, `websearch`, `agent`, `swarm`, `session_query`, `config_help`, `saddle_check` and `ask` (`tools::NAMES`); each runs a
+shipped WASI component chosen by the protected `[standard-tools]` table, and the binary holds no native implementation of any
 of them (D146, D147). `config_help` is `docs/settings.md` compiled into a guest that imports only the
 budgets snapshot, so its entry delegates no scope: `config_help = []` (D171). `ask` is the same shape —
 `ask = []`: its guest owns the schema and the wording, while the person is reached through
@@ -89,6 +89,9 @@ the protected `ask-wait-seconds` sets one, since a model may not decide how long
 think (D197). The one name that is
 the host's rather than a component's is `tool_search`, which is MCP discovery and decides nothing
 (D108).
+`saddle_check` reports the live session's local setup, grants and limits without the CLI check's
+terminal probes or authenticated usage request (D202). Its `saddle_check = []` entry delegates no
+operation scope, and only that shipped component can request the report.
 `agent` and `swarm` start and address **live workers** through the typed `saddle:host/workers`
 service (D195), available only to those shipped components and decided as the agent's
 `model-invoke`: ctrl+b in the TUI opens a page with the sessions in a list on the left and the

@@ -260,6 +260,7 @@ fn every_shipped_tool_accepts_the_optional_host_timeout_without_guest_schema_cha
         ),
         ("tool_search", serde_json::json!({"query":""}), true),
         ("config_help", serde_json::json!({}), true),
+        ("saddle_check", json!({}), true),
         (
             "ask",
             serde_json::json!({"question":"which one?", "options":[{"label":"this"}]}),
@@ -308,6 +309,55 @@ fn config_help_answers_from_a_component_that_holds_no_authority() {
     );
     let (ok, text) = env.tool("read", serde_json::json!({"path": "README"}));
     assert!(!ok && text.contains("denied:"), "{text}");
+}
+
+#[test]
+fn saddle_check_reports_the_active_policy_without_reading_out_protected_values() {
+    let env = ready();
+    env.edit_agent(|agent| {
+        agent["fs-read"].as_array_mut().unwrap()[0]["why"] = "diagnostic-reason-marker".into();
+    });
+    let (ok, text) = env.tool("saddle_check", json!({}));
+    assert!(ok, "{text}");
+    assert!(text.contains("saddle check · live session"), "{text}");
+    assert!(text.contains("fs-write: workspace exclude"), "{text}");
+    assert!(text.contains("text-bytes ="), "{text}");
+    assert!(!text.contains("diagnostic-reason-marker"), "{text}");
+
+    let out = env.saddle(&["--revoke", "fs-write", "tool", "saddle_check", "{}"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!text.contains("fs-write: workspace"), "{text}");
+    assert!(text.contains("fs-read: workspace"), "{text}");
+    assert!(env.audit().contains(r#""operation":"saddle-check""#));
+    for log in env.audit_logs() {
+        let out = env.saddle(&["audit", "verify", log.to_str().unwrap()]);
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+
+    let mut config = env.policy().parse::<toml::Table>().unwrap();
+    config["standard-tools"]
+        .as_table_mut()
+        .unwrap()
+        .remove("saddle_check");
+    fs::write(env.policy_path(), toml::to_string(&config).unwrap()).unwrap();
+    let (ok, text) = env.tool("saddle_check", json!({}));
+    assert!(!ok && text.contains("saddle_check = []"), "{text}");
+}
+
+#[test]
+fn saddle_check_marks_output_cut_to_the_session_text_budget() {
+    let env = ready();
+    let mut config = env.policy().parse::<toml::Table>().unwrap();
+    config.insert(
+        "tool-limits".into(),
+        "text-bytes = 180".parse::<toml::Table>().unwrap().into(),
+    );
+    fs::write(env.policy_path(), toml::to_string(&config).unwrap()).unwrap();
+    let (ok, text) = env.tool("saddle_check", json!({}));
+    assert!(ok, "{text}");
+    assert!(text.len() <= 181, "{text}");
+    assert!(text.contains("[diagnostic report truncated]"), "{text}");
 }
 
 #[test]

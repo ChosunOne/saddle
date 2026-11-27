@@ -1,9 +1,9 @@
 # WASI tools and plugins
 
-Saddle's ordinary tools run shipped WASI components (D146–D147), including `config_help`,
-which returns the configuration reference compiled from `docs/settings.md` and imports only the
-budgets snapshot, so its profile delegates no scope (D171), and `ask`, which puts a question to the
-person in front of the session and delegates no scope either (D197). There is no native fallback or
+Saddle's ordinary tools run shipped WASI components (D146–D147). `config_help` returns the reference
+compiled from `docs/settings.md` (D171), `saddle_check` reports local diagnostics for the current
+session (D202), and `ask` puts a question to the person in front of the session (D197). All three
+are selected without delegating operation scopes. There is no native fallback or
 native/plugin implementation picker, and `tool_search` is the one name that remains a host MCP
 catalogue operation. Filesystem effects, path resolution, permissions, audit, sandbox execution,
 HTTP/credentials and branch-only transcript SQL remain privileged core services. Guests own schemas,
@@ -46,6 +46,7 @@ agent = ["transcript-read"]
 swarm = ["transcript-read"]
 session_query = ["transcript-read"]
 config_help = []                 # the reference: nothing to delegate
+saddle_check = []                # local live-session diagnostics: nothing to delegate
 ask = []                         # a question to the person: nothing to delegate (D197)
 ```
 

@@ -123,16 +123,34 @@ mod worker_delegation_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::default_entry;
+    use super::{Grants, Manifest, Profiles, Scope, artifact, default_entry, delegate, validate};
 
     #[test]
     fn a_default_entry_is_named_exactly_as_the_config_prints_it() {
         assert_eq!(default_entry("tasks"), Some(r#"tasks = ["exec"]"#));
         assert_eq!(default_entry("config_help"), Some("config_help = []"));
+        assert_eq!(default_entry("saddle_check"), Some("saddle_check = []"));
         assert_eq!(
             default_entry("bash"),
             Some(r#"bash = ["exec", "fs-read", "fs-write", "net"]"#)
         );
         assert_eq!(default_entry("nope"), None);
+    }
+
+    #[test]
+    fn saddle_check_is_embedded_and_delegates_only_registration() {
+        let name = "saddle_check";
+        let code = artifact(name).unwrap();
+        assert_eq!(code.id, "standard-saddle-check");
+        assert_eq!(
+            Manifest::parse(code.manifest).unwrap().scopes,
+            [Scope::Tool].into()
+        );
+
+        let profiles = Profiles::from([(name.into(), [].into())]);
+        assert!(validate(&profiles).is_ok());
+        let child = delegate(&Grants::default(), name, &profiles[name]);
+        assert_eq!(child.scopes(), [Scope::Tool].into());
+        assert!(validate(&Profiles::from([(name.into(), [Scope::FsRead].into())])).is_err());
     }
 }

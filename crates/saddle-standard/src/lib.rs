@@ -32,6 +32,7 @@ swarm = ["transcript-read", "model-invoke"]
 session_query = ["transcript-read"]
 config_help = []
 ask = []
+saddle_check = []
 "#;
 
 #[doc(hidden)]

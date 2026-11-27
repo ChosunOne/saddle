@@ -37,6 +37,11 @@ interface ask {
     ask: func(question: question) -> result<outcome, string>;
 }
 
+// The host report, available only to the pinned standard check tool.
+interface diagnostics {
+    check: func() -> result<string, string>;
+}
+
 interface exec {
     record command { argv: list<string>, timeout-secs: u64 }
     record reply {
