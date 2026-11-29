@@ -285,7 +285,11 @@ Publishing runs bottom-up in the order D205 lists (`saddle-ignore`, `saddle-limi
 `saddle-cap`, `saddle-policy`, `saddle-sdk`, `saddle-sandbox`, `saddle-tools`, `saddle-standard`,
 `saddle-loader`, `saddle-cli`), because a crate whose dependency is not in the index yet cannot even
 be packaged: its requirement resolves against the registry and the package needs a lockfile. A dry
-run proves the tarball; the upload is a person's, with their own token.
+run proves the tarball; the upload is a person's, with their own token. A session can run it itself
+through a `run-binary` profile that names `cargo`, holds `$CARGO_HOME` in `read` and claims its
+registry cache and lock files in `write` (D206), so the token never enters the environment of a
+sandboxed command. crates.io allows five new crates per ten minutes, so a `429` between rounds is
+expected rather than a failure; the reply names when to retry.
 
 The development profile carries no debug information (`[profile.dev]`: `debug = 0`,
 `strip = "debuginfo"` in the root manifest), because no debugger is ever attached: a panic's
