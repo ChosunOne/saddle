@@ -74,6 +74,10 @@ crate-type = ["cdylib"]
 name = "config_help"
 crate-type = ["cdylib"]
 
+[[example]]
+name = "plugin_help"
+crate-type = ["cdylib"]
+
 [lints]
 workspace = true
 

@@ -4941,6 +4941,16 @@ moves: `[[bin]] name = "saddle"` leaves the executable, `--bin saddle` and `CARG
 as they were, and the `saddle-*` prefix is otherwise unclaimed — the `saddle-core`/`saddle-runtime`
 family on the registry is not this project's.
 
+**D204.** A session can read saddle's own guide to building a plugin or a shipped tool with
+`plugin_help`, which is `docs/plugins.md` compiled into a shipped guest (D147). It answers one named
+section or all of them, as `config_help` (D171) answers `docs/settings.md`, and both share one
+section reader so a heading's trailing `(D…)` is a note rather than part of the name to ask for. The
+guide describes the contract of the build that is running — the component and manifest shape, the
+scopes a guest may request, the mutation and presentation contracts, the hook and typed-extension
+interfaces, the budgets in force — none of which a workspace's own files say. It imports `tool` and
+nothing else, delegates no operation scope (`plugin_help = []`), and therefore answers a session
+whose grants allow nothing; a missing entry refuses it by name like any other shipped tool.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

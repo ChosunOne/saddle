@@ -12,6 +12,8 @@ use saddle_sdk::{Definition, Output, Tool};
 #[cfg(target_arch = "wasm32")]
 use serde_json::json;
 
+use crate::reference;
+
 const REFERENCE: &str = include_str!("../../../docs/settings.md");
 
 pub struct ConfigHelp;
@@ -23,75 +25,23 @@ struct Arguments {
     section: Option<String>,
 }
 
-struct Section<'a> {
-    name: &'a str,
-    body: &'a str,
-}
-
-fn sections(text: &'static str) -> Vec<Section<'static>> {
-    let mut found: Vec<(usize, &'static str, usize)> = Vec::new();
-    let mut at = 0;
-    for line in text.split_inclusive('\n') {
-        if let Some(name) = line.strip_prefix("## ") {
-            found.push((at, name.trim(), at + line.len()));
-        }
-        at += line.len();
-    }
-    let mut out = Vec::new();
-    for (i, (_, name, body)) in found.iter().enumerate() {
-        let end = found.get(i + 1).map_or(text.len(), |next| next.0);
-        out.push(Section {
-            name,
-            body: &text[*body..end],
-        });
-    }
-    out
-}
-
-pub fn reference(arguments: &str, limits: &Budgets) -> Result<String, String> {
+pub fn answer_arguments(arguments: &str, limits: &Budgets) -> Result<String, String> {
     let args: Arguments =
         serde_json::from_str(arguments).map_err(|error| format!("invalid arguments: {error}"))?;
     answer(args.section.as_deref(), limits)
 }
 
 pub fn answer(section: Option<&str>, limits: &Budgets) -> Result<String, String> {
-    let asked = section.unwrap_or_default().trim();
-    let all = sections(REFERENCE);
-    let names: Vec<&str> = all.iter().map(|part| part.name).collect();
-    let wanted: Vec<&Section> = if asked.is_empty() {
-        all.iter().collect()
-    } else {
-        match all
-            .iter()
-            .find(|part| part.name.eq_ignore_ascii_case(asked))
-        {
-            Some(part) => vec![part],
-            None => {
-                return Err(format!(
-                    "no section `{asked}`; the sections are: {}. Ask for one by name, or leave `section` out for all of them.",
-                    names.join(", ")
-                ));
+    reference::answer(
+        REFERENCE,
+        "saddle's configuration reference",
+        section,
+        |name, text| {
+            if name == "tool-limits" {
+                text.push_str(&in_force(limits));
             }
-        }
-    };
-    let mut parts: Vec<String> = Vec::new();
-    for part in wanted {
-        let mut text = format!("## {}\n{}", part.name, part.body.trim_end());
-        if part.name == "tool-limits" {
-            text.push_str(&in_force(limits));
-        }
-        parts.push(text.trim_end().to_owned());
-    }
-    let mut out = String::new();
-    if asked.is_empty() {
-        let _ = write!(
-            out,
-            "saddle's configuration reference, in these sections: {}.\nAsk for one by name to get just that one.\n\n",
-            names.join(", ")
-        );
-    }
-    out.push_str(&parts.join("\n\n"));
-    Ok(out.trim_end().to_owned())
+        },
+    )
 }
 
 fn in_force(limits: &Budgets) -> String {
@@ -140,7 +90,7 @@ impl Tool for ConfigHelp {
                 is_error: true,
             };
         }
-        match reference(&arguments, &budgets::current()) {
+        match answer_arguments(&arguments, &budgets::current()) {
             Ok(text) => Output {
                 text,
                 is_error: false,
@@ -182,9 +132,10 @@ mod tests {
 
     #[test]
     fn the_reference_has_exactly_the_sections_the_schema_names() {
-        let found: BTreeSet<&str> = sections(REFERENCE)
+        let sections = reference::sections(REFERENCE);
+        let found: BTreeSet<&str> = sections
             .iter()
-            .map(|section| section.name)
+            .map(|section| section.name.as_str())
             .collect();
         let expected: BTreeSet<&str> = OFFERED.iter().copied().collect();
         assert_eq!(found, expected);
@@ -223,11 +174,11 @@ mod tests {
     fn invalid_arguments_are_refused_before_anything_is_answered() {
         for arguments in ["{}", r#"{"section":1}"#, r#"{"other":"agent"}"#] {
             if arguments == "{}" {
-                assert!(reference(arguments, &Budgets::default()).is_ok());
+                assert!(answer_arguments(arguments, &Budgets::default()).is_ok());
                 continue;
             }
             assert!(
-                reference(arguments, &Budgets::default()).is_err(),
+                answer_arguments(arguments, &Budgets::default()).is_err(),
                 "{arguments}"
             );
         }

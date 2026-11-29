@@ -27,6 +27,7 @@ const NAMES: &[&str] = &[
     "swarm",
     "session_query",
     "config_help",
+    "plugin_help",
     "ask",
     "saddle_check",
 ];

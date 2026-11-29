@@ -29,7 +29,7 @@ because it is followed.
 | `crates/saddle-wit` | canonical read-tool WIT and generated host bindings (D127) |
 | `crates/saddle-loader` | actual component inspection, bounded delegation, typed checked-import binding with exhaustive adapters (D150), fresh bounded instances and a narrow host-services trait, without a dependency on the binary's session (D126, D127) |
 | `crates/saddle-sdk` | guest bindings generated from the same WIT, so a guest can call only the host services it imports; no `std::fs` authority, no ambient filesystem or socket (D12, D127, D140) |
-| `crates/saddle-tools` | standard guest tools: text/image reads, pagination, listing, traversal/search, transcript queries, write/edit/patch, shell and background-task workflows, HTTP/search, and the configuration reference compiled from `docs/settings.md` (D171); uses runtime-gated SDK services, not native filesystem/database access. Mutations and reads cover policy roots and delegated D66 directories; guests emit minimal human-only hunks and guarded preimages (D131–D147) |
+| `crates/saddle-tools` | standard guest tools: text/image reads, pagination, listing, traversal/search, transcript queries, write/edit/patch, shell and background-task workflows, HTTP/search, and the configuration reference compiled from `docs/settings.md` (D171) and the plugin guide compiled from `docs/plugins.md` (D204); uses runtime-gated SDK services, not native filesystem/database access. Mutations and reads cover policy roots and delegated D66 directories; guests emit minimal human-only hunks and guarded preimages (D131–D147) |
 | `crates/saddle-ignore` | authority-free ignore-file parsing, shared by skill discovery, the editor's file-name completion and the guest search components (D68, D133) |
 | `crates/saddle-sandbox` | applies a sandbox spec to the current process and execs the target, including the command's own network namespace and the relay in it (D79); starts a long-lived child whose stdin and stdout belong to the caller, with the spec on fd 3 (D106); also builds the `saddle-sandbox` helper binary used by its own tests |
 | `crates/saddle` | the binary, package `saddle-cli` and binary `saddle` (D203): tool dispatch, model providers, the model loop, the TUI |
@@ -76,10 +76,11 @@ intercepts `__sandbox` before clap parses anything — that is the helper proces
 first in `main`.
 
 The ordinary tool names are `read`, `write`, `edit`, `patch`, `ls`, `find`, `grep`, `bash`, `run_binary`, `tasks`,
-`fetch`, `websearch`, `agent`, `swarm`, `session_query`, `config_help`, `saddle_check` and `ask` (`tools::NAMES`); each runs a
+`fetch`, `websearch`, `agent`, `swarm`, `session_query`, `config_help`, `plugin_help`, `saddle_check` and `ask` (`tools::NAMES`); each runs a
 shipped WASI component chosen by the protected `[standard-tools]` table, and the binary holds no native implementation of any
 of them (D146, D147). `config_help` is `docs/settings.md` compiled into a guest that imports only the
-budgets snapshot, so its entry delegates no scope: `config_help = []` (D171). `ask` is the same shape —
+budgets snapshot, so its entry delegates no scope: `config_help = []` (D171); `plugin_help` is
+`docs/plugins.md` compiled into the same kind of guest, `plugin_help = []` (D204). `ask` is the same shape —
 `ask = []`: its guest owns the schema and the wording, while the person is reached through
 `saddle:host/ask` and may always dismiss the question. That question is drawn as the end of the lead's
 own transcript — never on a worker's transcript, a team board or under another modal — nothing is

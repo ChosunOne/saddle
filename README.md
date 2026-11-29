@@ -8,7 +8,7 @@ happens and recorded in a hash-chained audit log. Deny is the default.
 `CONFIG.md` explains what every configuration feature is for, what it can and cannot do, and where
 its boundaries are. `docs/settings.md` is the key-by-key reference (also returned by the
 `config_help` tool inside a session), `docs/plan.md` is the design document and
-`docs/plugins.md` is the plugin and tool contract.
+`docs/plugins.md` is the plugin and tool contract (returned by the `plugin_help` tool).
 
 ## Install
 

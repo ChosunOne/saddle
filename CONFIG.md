@@ -3,7 +3,7 @@
 This is the guided tour: what each part of the configuration is for, what it can and cannot do, and
 what it costs you when you get it wrong. It is not the key-by-key reference — that is
 [`docs/settings.md`](settings.md), which is also what the `config_help` tool answers with inside a
-session. When the two disagree, `saddle check` is the tie-breaker: it prints what is actually in
+session, and [`docs/plugins.md`](plugins.md), which is what `plugin_help` answers with. When the two disagree, `saddle check` is the tie-breaker: it prints what is actually in
 force for one workspace.
 
 Read this in order if you are setting Saddle up for the first time. The sections are roughly:

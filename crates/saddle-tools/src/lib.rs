@@ -7,6 +7,8 @@ pub mod listing;
 pub mod mutation;
 mod pagination;
 mod patch;
+pub mod plugin_help;
+mod reference;
 #[cfg(target_arch = "wasm32")]
 pub mod run_binary;
 #[cfg(any(target_arch = "wasm32", test))]

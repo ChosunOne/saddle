@@ -76,6 +76,7 @@ pub const NAMES: &[&str] = &[
     "session_query",
     "tool_search",
     "config_help",
+    "plugin_help",
     "ask",
     "saddle_check",
 ];

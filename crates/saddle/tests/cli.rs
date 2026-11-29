@@ -260,6 +260,7 @@ fn every_shipped_tool_accepts_the_optional_host_timeout_without_guest_schema_cha
         ),
         ("tool_search", serde_json::json!({"query":""}), true),
         ("config_help", serde_json::json!({}), true),
+        ("plugin_help", serde_json::json!({}), true),
         ("saddle_check", json!({}), true),
         (
             "ask",
@@ -306,6 +307,29 @@ fn config_help_answers_from_a_component_that_holds_no_authority() {
     assert!(
         text.contains("in force for this session"),
         "the budgets it was given: {text}"
+    );
+    let (ok, text) = env.tool("read", serde_json::json!({"path": "README"}));
+    assert!(!ok && text.contains("denied:"), "{text}");
+}
+
+#[test]
+fn plugin_help_answers_from_the_guide_compiled_into_its_guest() {
+    let env = ready();
+    let (ok, text) = env.tool(
+        "plugin_help",
+        serde_json::json!({"section": "explicit third-party plugins"}),
+    );
+    assert!(ok, "{text}");
+    assert!(text.contains("saddle plugin install"), "{text}");
+    let (ok, text) = env.tool("plugin_help", serde_json::json!({"section": "nonsense"}));
+    assert!(!ok && text.contains("the sections are:"), "{text}");
+
+    env.edit_agent(toml::Table::clear);
+    let (ok, text) = env.tool("plugin_help", serde_json::json!({}));
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("## Runtime resource budgets") && text.contains("plugin-memory-bytes"),
+        "the whole guide, budgets included: {text}"
     );
     let (ok, text) = env.tool("read", serde_json::json!({"path": "README"}));
     assert!(!ok && text.contains("denied:"), "{text}");

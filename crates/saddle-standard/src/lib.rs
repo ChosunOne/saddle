@@ -31,6 +31,7 @@ agent = ["transcript-read", "model-invoke", "fs-read", "fs-write"]
 swarm = ["transcript-read", "model-invoke"]
 session_query = ["transcript-read"]
 config_help = []
+plugin_help = []
 ask = []
 saddle_check = []
 "#;

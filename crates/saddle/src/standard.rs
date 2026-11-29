@@ -129,6 +129,7 @@ mod tests {
     fn a_default_entry_is_named_exactly_as_the_config_prints_it() {
         assert_eq!(default_entry("tasks"), Some(r#"tasks = ["exec"]"#));
         assert_eq!(default_entry("config_help"), Some("config_help = []"));
+        assert_eq!(default_entry("plugin_help"), Some("plugin_help = []"));
         assert_eq!(default_entry("saddle_check"), Some("saddle_check = []"));
         assert_eq!(
             default_entry("bash"),

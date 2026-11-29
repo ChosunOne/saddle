@@ -349,15 +349,18 @@ read  = ["fs-read", "tool-read"]
 bash  = ["exec", "fs-read", "fs-write", "net"]
 tasks = ["exec"]          # a background task bash started: report, stop, wait (D182)
 config_help = []          # the configuration reference: nothing to delegate
+plugin_help = []          # the plugin and tool guide: nothing to delegate (D204)
 saddle_check = []         # the live session diagnostics: nothing to delegate (D202)
 ask = []                  # a question to the person: nothing to delegate (D197)
 ```
 
 `config_help` holds no reach at all — it answers from the text compiled into it — so its entry lists
-no scopes and it answers a session whose grants allow nothing. It answers nothing if the entry is
-missing, with a denial naming the missing entry. `ask` is the same shape: the question reaches the
-person at the session's own interface, who may dismiss it, and a run with nobody in front of it (a
-piped `saddle run`, `--json`, a worker, `saddle tool ask`) is told so instead of being answered.
+no scopes and it answers a session whose grants allow nothing. `plugin_help` is the same shape: it
+answers from `docs/plugins.md` compiled into it, one named section or all of them, and delegates
+nothing. A missing entry refuses either one, with a denial naming the entry to add. `ask` is the same
+shape: the question reaches the person at the session's own interface, who may dismiss it, and a run
+with nobody in front of it (a piped `saddle run`, `--json`, a worker, `saddle tool ask`) is told so
+instead of being answered.
 
 `saddle_check` reports the current session's roots, profile, effective agent scopes, tool selection,
 sandbox availability and limits. It does not read out protected config or grant reasons, use

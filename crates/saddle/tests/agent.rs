@@ -463,7 +463,9 @@ fn tool_loop(api: Api) {
             "grep",
             "ls",
             "patch",
+            "plugin_help",
             "read",
+            "saddle_check",
             "tasks",
             "write"
         ]

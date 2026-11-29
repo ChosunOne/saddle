@@ -1,0 +1,4 @@
+id = "guide"
+version = "0.1.0"
+component = "plugin_help.component.wasm"
+scopes = ["tool"]
