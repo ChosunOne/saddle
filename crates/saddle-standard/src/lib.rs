@@ -35,16 +35,3 @@ plugin_help = []
 ask = []
 saddle_check = []
 "#;
-
-#[doc(hidden)]
-pub const SDK_READER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sdk-reader.wasm"));
-
-#[doc(hidden)]
-pub const SDK_HOOKS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sdk-hooks.wasm"));
-
-#[doc(hidden)]
-pub const SDK_EVENT_LISTENER: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/sdk-event-listener.wasm"));
-
-#[doc(hidden)]
-pub const SDK_FEATURES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sdk-features.wasm"));

@@ -1,14 +1,18 @@
 [package]
 name = "saddle-sdk"
+description = "Guest bindings generated from saddle's WIT, so a component can call only the host services it imports"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
 publish.workspace = true
 
 [dependencies]
 serde_json.workspace = true
 saddle-limits.workspace = true
+saddle-wit = { workspace = true, default-features = false }
 wit-bindgen.workspace = true
 
 

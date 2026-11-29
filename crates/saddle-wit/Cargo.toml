@@ -1,13 +1,24 @@
 [package]
 name = "saddle-wit"
+description = "Canonical tool WIT for saddle's components, the host bindings generated from it, and the engine configuration those components are precompiled for"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+links = "saddle_wit"
 publish.workspace = true
 
+[features]
+default = ["host"]
+precompile = ["dep:saddle-limits", "dep:thiserror", "dep:wasmtime"]
+host = ["precompile", "dep:wasmtime"]
+
 [dependencies]
-wasmtime.workspace = true
+saddle-limits = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+wasmtime = { workspace = true, optional = true }
 
 [lints]
 workspace = true

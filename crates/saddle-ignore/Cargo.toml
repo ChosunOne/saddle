@@ -1,9 +1,12 @@
 [package]
 name = "saddle-ignore"
+description = "Authority-free parsing of ignore files (.gitignore, .ignore, .fdignore), shared by skill discovery, file completion and the search guests"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
 publish.workspace = true
 
 [dependencies]

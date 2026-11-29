@@ -1,9 +1,10 @@
 use saddle::host::budgets::read as read_budgets;
 use saddle_limits::{self as limits, Budgets};
+use saddle_wit as _;
 use serde_json::{Value, from_str, from_value, to_value};
 
 wit_bindgen::generate!({
-    path: "../saddle-wit/wit",
+    path: env!("SADDLE_WIT_DIR"),
     world: "read-tool",
     with: { "saddle:widgets/types@0.1.0": generate },
     pub_export_macro: true,
@@ -42,7 +43,7 @@ pub use saddle::host::workers;
 
 pub mod harness {
     wit_bindgen::generate!({
-        path: "../saddle-wit/wit",
+        path: env!("SADDLE_WIT_DIR"),
         world: "harness-hook",
         pub_export_macro: true,
         export_macro_name: "export_harness_hooks",
@@ -52,7 +53,7 @@ pub mod harness {
 
 pub mod events {
     wit_bindgen::generate!({
-        path: "../saddle-wit/wit",
+        path: env!("SADDLE_WIT_DIR"),
         world: "plugin-event-handler",
         pub_export_macro: true,
         export_macro_name: "export_plugin_events",
@@ -122,7 +123,7 @@ pub mod model {
 
 pub mod veto {
     wit_bindgen::generate!({
-        path: "../saddle-wit/wit", world: "veto-hook",
+        path: env!("SADDLE_WIT_DIR"), world: "veto-hook",
         pub_export_macro: true, export_macro_name: "export_veto",
     });
     pub use exports::saddle::plugin::veto::{Decision, Guest as Veto, PendingToolCall};
@@ -130,7 +131,7 @@ pub mod veto {
 
 pub mod ui {
     wit_bindgen::generate!({
-        path: "../saddle-wit/wit", world: "ui-hook",
+        path: env!("SADDLE_WIT_DIR"), world: "ui-hook",
         pub_export_macro: true, export_macro_name: "export_ui",
         with: { "saddle:widgets/types@0.1.0": crate::saddle::widgets::types },
     });

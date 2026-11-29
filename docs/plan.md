@@ -4951,6 +4951,46 @@ interfaces, the budgets in force — none of which a workspace's own files say. 
 nothing else, delegates no operation scope (`plugin_help = []`), and therefore answers a session
 whose grants allow nothing; a missing entry refuses it by name like any other shipped tool.
 
+**D205.** The crates are published to crates.io, so every one of them must build from its own
+tarball: a package may read only the files cargo put in it, and no crate may need the workspace.
+This supersedes the `publish = false` clause of D200 and leaves the rest of it standing — a
+requirement is still a semver line and never a wildcard, `saddle-cli` is still the package whose
+binary is `saddle` (D203), and `deny.toml` still decides the graph. Each crate declares
+`publish = ["crates-io"]`, inherits `repository` and the root `README.md`, and names a `version`
+beside every `path` dependency in the workspace table, so the same manifest resolves to the
+checkout while developing and to the registry once published. Publishing is bottom-up and each
+step verifies the tarball it just built: `saddle-ignore`, `saddle-limits`, `saddle-wit`,
+`saddle-cap`, `saddle-policy`, `saddle-sdk`, `saddle-sandbox`, `saddle-tools`, `saddle-standard`,
+`saddle-loader`, `saddle-cli`; a crate published before its dependency cannot even be packaged,
+because the requirement resolves against the index and the package needs a lockfile.
+
+Two files a crate compiles had to move inside the crate that compiles them. `docs/settings.md` and
+`docs/plugins.md` now live in `crates/saddle-tools/docs/`, and `docs/` holds symlinks to them, so
+`config_help` and `plugin_help` (D171, D204) still compile the guides while a published
+`saddle-tools` contains them; `crates/saddle-tools` is where the guest that embeds them is built,
+which is what makes the crate's own `--examples` buildable from its tarball. The canonical WIT stays
+in `crates/saddle-wit/wit/` alone, and `saddle-sdk` — which generates the guest bindings from it
+(D127) — receives that directory through `links = "saddle_wit"` and its build script's
+`cargo:rustc-env`: a package cannot read a sibling crate's directory, the links metadata is the only
+channel cargo offers, and the cost is that two versions of `saddle-wit` cannot share one graph. The
+SDK depends on `saddle-wit` with `default-features = false`; its `host` feature is what brings
+wasmtime, so the guest build pulls in nothing that cannot run on `wasm32`.
+
+One configuration decides how a component is compiled, and both the build that precompiles the
+shipped tools and the engine that loads them use it (D147): `saddle-wit`'s `precompile` feature
+holds the engine configuration and `precompile_component`, the build script of `saddle-standard`
+calls it, and `saddle-loader` delegates to it, so `saddle-standard` no longer depends on
+`saddle-loader`. That edge had to go: `saddle-loader`'s tests dev-depend on `saddle-standard`, and
+two crates that depend on each other in either direction cannot both be published. `saddle-standard`
+keeps a snapshot of the components it builds — `crates/saddle-standard/artifacts/`, refreshed by
+every workspace build and committed with the change that alters a guest — and its build script
+compiles from that snapshot when the workspace is absent. The snapshot is the component wasm alone:
+precompiled natives are tied to the exact wasmtime build, and since a requirement here may move
+across a patch release (D201), shipping them would hand a consumer bytes their engine cannot load.
+A crate built from the registry therefore compiles its components on first use, and
+`prepare_embedded` takes an empty precompilation to mean exactly that: the embedded identity check
+that a shipped tool passes is the same one, and only the compilation differs.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

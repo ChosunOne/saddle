@@ -7,7 +7,9 @@ version = "0.0.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.100"
-publish = false
+repository = "https://github.com/ChosunOne/saddle"
+readme = "README.md"
+publish = ["crates-io"]
 
 [workspace.lints.rust]
 # An item nothing reaches is either a bug or a fossil. The compiler decides which, not a later
@@ -27,22 +29,22 @@ wildcard_imports = "deny"
 single_component_path_imports = "deny"
 
 [workspace.dependencies]
-saddle-standard = { path = "crates/saddle-standard" }
-saddle-limits = { path = "crates/saddle-limits" }
-saddle-cap = { path = "crates/saddle-cap" }
-saddle-policy = { path = "crates/saddle-policy" }
-saddle-sandbox = { path = "crates/saddle-sandbox" }
-saddle-wit = { path = "crates/saddle-wit" }
-saddle-loader = { path = "crates/saddle-loader" }
-saddle-sdk = { path = "crates/saddle-sdk" }
-saddle-ignore = { path = "crates/saddle-ignore" }
+saddle-standard = { path = "crates/saddle-standard", version = "0.0.1" }
+saddle-limits = { path = "crates/saddle-limits", version = "0.0.1" }
+saddle-cap = { path = "crates/saddle-cap", version = "0.0.1" }
+saddle-policy = { path = "crates/saddle-policy", version = "0.0.1" }
+saddle-sandbox = { path = "crates/saddle-sandbox", version = "0.0.1" }
+saddle-wit = { path = "crates/saddle-wit", version = "0.0.1" }
+saddle-loader = { path = "crates/saddle-loader", version = "0.0.1" }
+saddle-sdk = { path = "crates/saddle-sdk", version = "0.0.1" }
+saddle-ignore = { path = "crates/saddle-ignore", version = "0.0.1" }
 
 # D14, D127, D201: one runtime line, every WASI crate from it, taken as a semver requirement rather
 # than an exact pin. The future wasmtime-wasi-http adapter must come from the same line.
 wasmtime = { version = "51", default-features = false, features = ["component-model", "cranelift", "runtime", "std"] }
 wasmtime-wasi = { version = "51", default-features = false, features = ["p2"] }
 wasmtime-wasi-io = { version = "51", default-features = false }
-wit-bindgen = { version = "0.63", default-features = false, features = ["macros", "realloc", "std"] }
+wit-bindgen = { version = "0.63", default-features = false, features = ["macro-string", "macros", "realloc", "std"] }
 wat = "1.263"
 wit-component = "0.263"
 wit-parser = "0.263"

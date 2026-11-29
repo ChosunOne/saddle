@@ -2,11 +2,11 @@ use std::env;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use saddle_cap::manifest::Manifest;
-use saddle_loader::Loader;
+use saddle_wit::precompile_component;
 use sha2::{Digest, Sha256};
 use wit_component::ComponentEncoder;
 
@@ -32,10 +32,34 @@ const NAMES: &[&str] = &[
     "saddle_check",
 ];
 
+const EXAMPLES: &[&str] = &["reader", "hooks", "event_listener", "features"];
+
+struct Built {
+    file: String,
+    id: Option<String>,
+    manifest: Option<String>,
+    sha256: String,
+    wasm: Vec<u8>,
+    native: Vec<u8>,
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
-    let workspace = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?)
-        .join("../..")
-        .canonicalize()?;
+    let crate_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
+    let artifacts = crate_dir.join("artifacts");
+    let out = PathBuf::from(env::var("OUT_DIR")?);
+    let workspace = crate_dir.join("../..").canonicalize().ok();
+    let sources = workspace.filter(|dir| dir.join("crates/saddle-tools/Cargo.toml").is_file());
+    match sources {
+        Some(workspace) => from_source(&workspace, &artifacts, &out)?,
+        None => {
+            println!("cargo:rerun-if-changed=artifacts");
+            fs::copy(artifacts.join("artifacts.rs"), out.join("artifacts.rs"))?;
+        }
+    }
+    Ok(())
+}
+
+fn from_source(workspace: &Path, artifacts: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
     for source in [
         "Cargo.toml",
         "Cargo.lock",
@@ -50,10 +74,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             workspace.join(source).display()
         );
     }
-    let out = PathBuf::from(env::var("OUT_DIR")?);
-    let guest_target = workspace.join("target/standard-guests");
+    let guests = workspace.join("target/standard-guests");
     let status = Command::new(env::var_os("CARGO").ok_or("CARGO is unavailable")?)
-        .current_dir(&workspace)
+        .current_dir(workspace)
         .args([
             "build",
             "--locked",
@@ -66,7 +89,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--target",
             "wasm32-unknown-unknown",
         ])
-        .env("CARGO_TARGET_DIR", &guest_target)
+        .env("CARGO_TARGET_DIR", &guests)
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTFLAGS")
         .status()?;
@@ -75,56 +98,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             "standard guest build failed; install the wasm32-unknown-unknown Rust target".into(),
         );
     }
-    let reader =
-        fs::read(guest_target.join("wasm32-unknown-unknown/release/examples/reader.wasm"))?;
-    fs::write(
-        out.join("sdk-reader.wasm"),
-        ComponentEncoder::default()
-            .module(&reader)?
-            .validate(true)
-            .encode()?,
-    )?;
-    let hooks = fs::read(guest_target.join("wasm32-unknown-unknown/release/examples/hooks.wasm"))?;
-    fs::write(
-        out.join("sdk-hooks.wasm"),
-        ComponentEncoder::default()
-            .module(&hooks)?
-            .validate(true)
-            .encode()?,
-    )?;
-    let listener =
-        fs::read(guest_target.join("wasm32-unknown-unknown/release/examples/event_listener.wasm"))?;
-    fs::write(
-        out.join("sdk-event-listener.wasm"),
-        ComponentEncoder::default()
-            .module(&listener)?
-            .validate(true)
-            .encode()?,
-    )?;
-    let features =
-        fs::read(guest_target.join("wasm32-unknown-unknown/release/examples/features.wasm"))?;
-    fs::write(
-        out.join("sdk-features.wasm"),
-        ComponentEncoder::default()
-            .module(&features)?
-            .validate(true)
-            .encode()?,
-    )?;
+    let built = guests.join("wasm32-unknown-unknown/release/examples");
     let target = env::var("TARGET")?;
-    let mut generated = String::from("pub static ARTIFACTS: &[Artifact] = &[\n");
+    let mut tools = Vec::new();
     for name in NAMES {
-        let module = fs::read(guest_target.join(format!(
-            "wasm32-unknown-unknown/release/examples/{name}.wasm"
-        )))?;
-        let wasm = ComponentEncoder::default()
-            .module(&module)?
-            .validate(true)
-            .encode()?;
-        let native = Loader::precompile_for_target(&wasm, &target)?;
-        let hash = Sha256::digest(&wasm)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
+        let wasm = componentize(&built.join(format!("{name}.wasm")))?;
         let manifest = Manifest::parse(&fs::read_to_string(
             workspace.join(format!("crates/saddle-tools/plugins/{name}/plugin.toml")),
         )?)?;
@@ -135,18 +113,120 @@ fn main() -> Result<(), Box<dyn Error>> {
             .map(|scope| format!("\"{scope}\""))
             .collect::<Vec<_>>()
             .join(",");
-        let manifest = format!(
-            "id='{id}'\nversion='{}'\ncomponent='{name}.component.wasm'\nscopes=[{scopes}]\n",
-            manifest.version
-        );
-        fs::write(out.join(format!("{name}.wasm")), &wasm)?;
-        fs::write(out.join(format!("{name}.native")), native)?;
-        writeln!(
-            generated,
-            "Artifact {{ name: {name:?}, id: {id:?}, wasm: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{name}.wasm\")), native: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{name}.native\")), manifest: {manifest:?}, sha256: {hash:?} }},"
-        )?;
+        tools.push(Built {
+            file: (*name).to_string(),
+            id: Some(id.clone()),
+            manifest: Some(format!(
+                "id='{id}'\nversion='{}'\ncomponent='{name}.component.wasm'\nscopes=[{scopes}]\n",
+                manifest.version
+            )),
+            sha256: digest(&wasm),
+            native: precompile_component(&wasm, &target)
+                .map_err(|error| format!("precompiling {name}: {error}"))?,
+            wasm,
+        });
     }
-    generated.push_str("];\n");
-    fs::write(out.join("artifacts.rs"), generated)?;
+    let mut examples = Vec::new();
+    for example in EXAMPLES {
+        let wasm = componentize(&built.join(format!("{example}.wasm")))?;
+        examples.push(Built {
+            file: format!("sdk-{}", example.replace('_', "-")),
+            id: None,
+            manifest: None,
+            sha256: digest(&wasm),
+            native: Vec::new(),
+            wasm,
+        });
+    }
+    publish(&tools, &examples, out)?;
+    snapshot(&tools, &examples, artifacts)
+}
+
+fn componentize(module: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
+    Ok(ComponentEncoder::default()
+        .module(&fs::read(module)?)?
+        .validate(true)
+        .encode()?)
+}
+
+fn publish(tools: &[Built], examples: &[Built], out: &Path) -> Result<(), Box<dyn Error>> {
+    for built in tools.iter().chain(examples) {
+        fs::write(out.join(format!("{}.wasm", built.file)), &built.wasm)?;
+        if !built.native.is_empty() {
+            fs::write(out.join(format!("{}.native", built.file)), &built.native)?;
+        }
+    }
+    let rendered = render(tools, examples, "", true);
+    fs::write(out.join("artifacts.rs"), rendered)?;
     Ok(())
+}
+
+fn snapshot(tools: &[Built], examples: &[Built], artifacts: &Path) -> Result<(), Box<dyn Error>> {
+    if fs::create_dir_all(artifacts).is_err() {
+        println!(
+            "cargo:warning={} is not writable, so the committed standard artifacts were not refreshed",
+            artifacts.display()
+        );
+        return Ok(());
+    }
+    for built in tools.iter().chain(examples) {
+        fs::write(artifacts.join(format!("{}.wasm", built.file)), &built.wasm)?;
+    }
+    fs::write(
+        artifacts.join("artifacts.rs"),
+        render(tools, examples, "artifacts", false),
+    )?;
+    Ok(())
+}
+
+fn render(tools: &[Built], examples: &[Built], dir: &str, natives: bool) -> String {
+    let mut rendered = String::from("pub static ARTIFACTS: &[Artifact] = &[\n");
+    for built in tools {
+        let native = if !natives || built.native.is_empty() {
+            "&[]".to_string()
+        } else {
+            include(dir, &format!("{}.native", built.file))
+        };
+        let _ = writeln!(
+            rendered,
+            "Artifact {{ name: {:?}, id: {:?}, wasm: {}, native: {native}, manifest: {:?}, sha256: {:?} }},",
+            built.file,
+            built.id.as_deref().unwrap_or_default(),
+            include(dir, &format!("{}.wasm", built.file)),
+            built.manifest.as_deref().unwrap_or_default(),
+            built.sha256,
+        );
+    }
+    rendered.push_str("];\n");
+    for built in examples {
+        let constant = format!(
+            "SDK_{}",
+            built
+                .file
+                .trim_start_matches("sdk-")
+                .replace('-', "_")
+                .to_uppercase()
+        );
+        let _ = writeln!(
+            rendered,
+            "#[doc(hidden)]\npub const {constant}: &[u8] = {};",
+            include(dir, &format!("{}.wasm", built.file))
+        );
+    }
+    rendered
+}
+
+fn include(dir: &str, file: &str) -> String {
+    if dir.is_empty() {
+        format!("include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{file}\"))")
+    } else {
+        format!("include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{dir}/{file}\"))")
+    }
+}
+
+fn digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }

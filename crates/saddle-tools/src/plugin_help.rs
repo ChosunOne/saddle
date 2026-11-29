@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::reference;
 
-const GUIDE: &str = include_str!("../../../docs/plugins.md");
+const GUIDE: &str = include_str!("../docs/plugins.md");
 
 #[cfg(any(target_arch = "wasm32", test))]
 const SECTIONS: &[&str] = &[

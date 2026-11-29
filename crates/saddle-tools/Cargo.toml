@@ -1,9 +1,12 @@
 [package]
 name = "saddle-tools"
+description = "The shipped standard guest tools: file reads and mutations, listing, traversal and search, shells and tasks, HTTP, search, transcript queries and the compiled references"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
 publish.workspace = true
 
 [dependencies]

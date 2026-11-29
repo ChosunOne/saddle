@@ -15,6 +15,7 @@ use saddle_cap::policy::valid_launch_profile_name;
 use saddle_cap::{Grants, Principal, Scope};
 use saddle_limits::{self as budgets, Budgets};
 use saddle_wit::ReadToolPre;
+use saddle_wit::compiler_config;
 use saddle_wit::events::exports::saddle::plugin::plugin_events::{
     Event as PluginEvent, Subscription,
 };
@@ -22,6 +23,7 @@ use saddle_wit::exports::saddle::plugin::tool::{Definition, Output};
 use saddle_wit::harness::exports::saddle::plugin::observer::{
     Event as HarnessEvent, Kind as HarnessKind,
 };
+use saddle_wit::precompile_component;
 use saddle_wit::saddle::host::ask::{self, Host as AskHost, Outcome as AskOutcome, Question};
 use saddle_wit::saddle::host::budgets::{self as budgets_interface, Host as BudgetsHost};
 use saddle_wit::saddle::host::context_contribute::{self, Contribution, Host as ContextHost};
@@ -62,7 +64,7 @@ use wasmtime::component::types::{Component as ComponentType, ComponentExtern, Co
 use wasmtime::component::{
     Component, ComponentNamedList, HasSelf, InstancePre, Lift, Linker, Lower, ResourceTable,
 };
-use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline};
+use wasmtime::{Engine, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 pub const MAX_FILE_BYTES: usize = budgets::DEFAULTS.range_bytes;
@@ -1197,29 +1199,20 @@ impl Drop for Runtime {
     }
 }
 
+enum Origin {
+    Compiled,
+    Bundled(Option<Component>),
+}
+
 #[derive(Clone)]
 pub struct Loader(Arc<Runtime>);
 
-fn compiler_config(budgets: &Budgets, target: &str) -> Result<Config, Error> {
-    let mut config = Config::new();
-    config
-        .wasm_component_model(true)
-        .consume_fuel(true)
-        .epoch_interruption(true);
-    config.max_wasm_stack(budgets.plugin_stack_bytes);
-    config
-        .target(target)
-        .map_err(runtime("selecting target ISA"))?;
-    Ok(config)
-}
-
 impl Loader {
     pub fn precompile_for_target(bytes: &[u8], target: &str) -> Result<Vec<u8>, Error> {
-        let engine = Engine::new(&compiler_config(&Budgets::default(), target)?)
-            .map_err(runtime("creating package compiler"))?;
-        engine
-            .precompile_component(bytes)
-            .map_err(runtime("compiling bundled component"))
+        precompile_component(bytes, target).map_err(|error| Error::Runtime {
+            stage: "precompiling bundled component",
+            detail: error.to_string(),
+        })
     }
 
     #[allow(
@@ -1238,9 +1231,22 @@ impl Loader {
         if bytes.len() > limits.budgets.plugin_component_bytes {
             return Err(Error::Size(limits.budgets.plugin_component_bytes));
         }
-        let component = unsafe { Component::deserialize(&self.0.engine, native) }
-            .map_err(runtime("loading bundled component"))?;
-        self.prepare_component(manifest, agent, requested, bytes, limits, Some(component))
+        let component = if native.is_empty() {
+            None
+        } else {
+            Some(
+                unsafe { Component::deserialize(&self.0.engine, native) }
+                    .map_err(runtime("loading bundled component"))?,
+            )
+        };
+        self.prepare_component(
+            manifest,
+            agent,
+            requested,
+            bytes,
+            limits,
+            Origin::Bundled(component),
+        )
     }
 
     pub fn new() -> Result<Self, Error> {
@@ -1249,7 +1255,12 @@ impl Loader {
 
     pub fn with_budgets(budgets: &Budgets) -> Result<Self, Error> {
         budgets.validate().map_err(Error::Refused)?;
-        let config = compiler_config(budgets, env!("SADDLE_BUILD_TARGET"))?;
+        let config = compiler_config(budgets, env!("SADDLE_BUILD_TARGET")).map_err(|error| {
+            Error::Runtime {
+                stage: "building component engine configuration",
+                detail: error.to_string(),
+            }
+        })?;
         let engine = Engine::new(&config).map_err(runtime("creating component engine"))?;
         let stop = Arc::new(AtomicBool::new(false));
         let clock_stop = stop.clone();
@@ -1283,7 +1294,7 @@ impl Loader {
         bytes: &[u8],
         limits: Limits,
     ) -> Result<Prepared<H>, Error> {
-        self.prepare_component(manifest, agent, requested, bytes, limits, None)
+        self.prepare_component(manifest, agent, requested, bytes, limits, Origin::Compiled)
     }
 
     fn prepare_component<H: HostServices>(
@@ -1293,7 +1304,7 @@ impl Loader {
         requested: &Grants,
         bytes: &[u8],
         mut limits: Limits,
-        compiled: Option<Component>,
+        origin: Origin,
     ) -> Result<Prepared<H>, Error> {
         limits.budgets.plugin_memory_bytes = limits.memory_bytes;
         limits.budgets.plugin_fuel = limits.fuel;
@@ -1317,7 +1328,10 @@ impl Loader {
         let grants = delegate::read_tool(agent, requested)?;
         let scopes = grants.scopes();
         let engine = &self.0.engine;
-        let embedded = compiled.is_some();
+        let (bundled, compiled) = match origin {
+            Origin::Compiled => (false, None),
+            Origin::Bundled(compiled) => (true, compiled),
+        };
         let component = match compiled {
             Some(component) => component,
             None => {
@@ -1329,7 +1343,7 @@ impl Loader {
         let exports = interfaces(Direction::Export, ty.exports(engine))?;
         let imports = imports.iter().map(String::as_str);
         let exports = exports.iter().map(String::as_str);
-        let checked = if embedded {
+        let checked = if bundled {
             check_embedded_component(&scopes, imports, exports, &manifest.id)
         } else {
             check_component(&scopes, imports, exports)
@@ -2462,6 +2476,40 @@ mod tests {
         assert!(why.contains("pinned `standard-saddle-check`"), "{why}");
         unsafe {
             loader.prepare_embedded::<NoHost>(&manifest, &agent, &plugin, &bytes, &native, limits)
+        }
+        .unwrap();
+    }
+
+    #[test]
+    fn a_bundled_artifact_without_precompilation_keeps_the_embedded_identity_check() {
+        let (_dir, agent, plugin) = grants(GRANTS);
+        let bytes = wat::parse_str(READER.replacen(
+            "(component",
+            r#"(component
+  (import "saddle:host/diagnostics@0.1.0" (instance
+    (export "check" (func (result (result string (error string)))))))"#,
+            1,
+        ))
+        .unwrap();
+        let loader = Loader::new().unwrap();
+        let mut manifest = manifest();
+        let limits = Limits::default();
+
+        let why = refusal(unsafe {
+            loader.prepare_embedded::<NoHost>(
+                &manifest,
+                &agent,
+                &plugin,
+                &bytes,
+                &[],
+                limits.clone(),
+            )
+        });
+        assert!(why.contains("pinned `standard-saddle-check`"), "{why}");
+
+        manifest.id = PluginId::new("standard-saddle-check").unwrap();
+        unsafe {
+            loader.prepare_embedded::<NoHost>(&manifest, &agent, &plugin, &bytes, &[], limits)
         }
         .unwrap();
     }

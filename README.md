@@ -26,6 +26,10 @@ install -m 0755 target/release/saddle ~/.cargo/bin/saddle
 `cargo build` builds, componentizes and precompiles the standard tools automatically; nothing else
 needs preparing. `cargo nextest run` runs the test suite.
 
+From crates.io, `cargo install saddle-cli` installs the same binary without a checkout (D205). That
+build carries the components themselves rather than their precompilation, so each standard tool is
+compiled once at first use.
+
 ## First run
 
 Saddle writes first-run defaults and keeps its state outside the workspace:

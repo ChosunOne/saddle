@@ -14,7 +14,7 @@ use serde_json::json;
 
 use crate::reference;
 
-const REFERENCE: &str = include_str!("../../../docs/settings.md");
+const REFERENCE: &str = include_str!("../docs/settings.md");
 
 pub struct ConfigHelp;
 

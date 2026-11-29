@@ -1,9 +1,12 @@
 [package]
 name = "saddle-loader"
+description = "Loads a WASI component under a declared scope set: bounded delegation, a checked import binding and narrow host services"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
 publish.workspace = true
 
 [dependencies]

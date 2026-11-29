@@ -2210,6 +2210,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
+name = "macro-string"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e7b3a5bbb2f63aaa223a671ea1bd0e7bc16bd30ce387324cf63995deaddbbd2"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "maybe-owned"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3453,6 +3464,7 @@ name = "saddle-sdk"
 version = "0.0.1"
 dependencies = [
  "saddle-limits",
+ "saddle-wit",
  "serde_json",
  "wit-bindgen 0.63.0",
 ]
@@ -3462,7 +3474,7 @@ name = "saddle-standard"
 version = "0.0.1"
 dependencies = [
  "saddle-cap",
- "saddle-loader",
+ "saddle-wit",
  "sha2 0.11.2",
  "wit-component 0.263.0",
 ]
@@ -3487,6 +3499,8 @@ dependencies = [
 name = "saddle-wit"
 version = "0.0.1"
 dependencies = [
+ "saddle-limits",
+ "thiserror 2.0.21",
  "wasmtime",
 ]
 
@@ -5838,6 +5852,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "16a008a0d6b4840677326beb4edbeb210a2f1b7d0183fb7cc33f466b90fd7fb6"
 dependencies = [
  "anyhow",
+ "macro-string",
  "prettyplease",
  "proc-macro2",
  "quote",

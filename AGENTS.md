@@ -13,6 +13,9 @@ layer.
 `docs/plugins.md` is the tool surface a person uses: the delegation table, the budgets, the mutation
 contracts and how to build and install a third-party component, and `docs/settings.md` is the
 configuration reference a person edits by hand and `config_help` returns to any session (D171).
+Both of those live in `crates/saddle-tools/docs/` and are symlinked from `docs/`, because the guest
+that compiles them is built from that crate and a published tarball can hold only its own files
+(D205).
 
 This file is one of the instruction files saddle loads into its own prompt (the workspace root
 `AGENTS.md`; `crates/saddle/src/context.rs`, D32). Keep it accurate — a stale instruction file is worse than none,
@@ -22,14 +25,14 @@ because it is followed.
 
 | crate | owns |
 | --- | --- |
-| `crates/saddle-standard` | automatically builds, componentizes and precompiles immutable shipped WASI tools; embeds source/digests and matching native artifacts, with no runtime authority or writable native cache (D147) |
+| `crates/saddle-standard` | automatically builds, componentizes and precompiles immutable shipped WASI tools; embeds source/digests and, in the workspace, matching native artifacts, with no runtime authority or writable native cache (D147); keeps the committed component snapshot its published tarball builds from (D205) |
 | `crates/saddle-limits` | typed runtime resource/presentation budgets shared by host, loader and guests; no authority, filesystem or Wasmtime dependency (D145) |
 | `crates/saddle-cap` | scopes, roots, grants, policy and manifest parsing, the typed interface/eligibility catalogue and component import check (D150), the exec lowering, and the narrowing of a delegated principal's reach (D105, D126). No wasmtime dependency. |
 | `crates/saddle-policy` | per-call decisions (`engine`) and the hash-chained audit log (`audit`) |
-| `crates/saddle-wit` | canonical read-tool WIT and generated host bindings (D127) |
+| `crates/saddle-wit` | canonical read-tool WIT, generated host bindings (D127), and the engine configuration components are precompiled for, exported to `saddle-sdk` through links metadata (D205) |
 | `crates/saddle-loader` | actual component inspection, bounded delegation, typed checked-import binding with exhaustive adapters (D150), fresh bounded instances and a narrow host-services trait, without a dependency on the binary's session (D126, D127) |
 | `crates/saddle-sdk` | guest bindings generated from the same WIT, so a guest can call only the host services it imports; no `std::fs` authority, no ambient filesystem or socket (D12, D127, D140) |
-| `crates/saddle-tools` | standard guest tools: text/image reads, pagination, listing, traversal/search, transcript queries, write/edit/patch, shell and background-task workflows, HTTP/search, and the configuration reference compiled from `docs/settings.md` (D171) and the plugin guide compiled from `docs/plugins.md` (D204); uses runtime-gated SDK services, not native filesystem/database access. Mutations and reads cover policy roots and delegated D66 directories; guests emit minimal human-only hunks and guarded preimages (D131–D147) |
+| `crates/saddle-tools` | standard guest tools: text/image reads, pagination, listing, traversal/search, transcript queries, write/edit/patch, shell and background-task workflows, HTTP/search, and the configuration reference compiled from `docs/settings.md` (D171) and the plugin guide compiled from `docs/plugins.md` (D204) — both files live in this crate so a published tarball can build the guests that embed them (D205); uses runtime-gated SDK services, not native filesystem/database access. Mutations and reads cover policy roots and delegated D66 directories; guests emit minimal human-only hunks and guarded preimages (D131–D147) |
 | `crates/saddle-ignore` | authority-free ignore-file parsing, shared by skill discovery, the editor's file-name completion and the guest search components (D68, D133) |
 | `crates/saddle-sandbox` | applies a sandbox spec to the current process and execs the target, including the command's own network namespace and the relay in it (D79); starts a long-lived child whose stdin and stdout belong to the caller, with the spec on fd 3 (D106); also builds the `saddle-sandbox` helper binary used by its own tests |
 | `crates/saddle` | the binary, package `saddle-cli` and binary `saddle` (D203): tool dispatch, model providers, the model loop, the TUI |
@@ -250,8 +253,9 @@ is not evidence that an invented boundary matches the requested design.
 ## Commands
 
 Building the executable requires Rust's `wasm32-unknown-unknown` target. Normal Cargo builds/tests
-automatically build/componentize/precompile standard guests in a separate target directory. No
-manual `target/*-plugin` preparation is needed for standard tests or end users (D147).
+automatically build/componentize/precompile standard guests in a separate target directory, and
+refresh `crates/saddle-standard/artifacts/` in the tree, which a published tarball builds from
+(D205). No manual `target/*-plugin` preparation is needed for standard tests or end users (D147).
 
 Use **`cargo nextest`** to run tests, not `cargo test`: one process per test, run in parallel, so a
 test cannot see another one's state and a leak is caught here rather than in CI. On a suite this
@@ -271,7 +275,14 @@ cargo clippy --all-targets                   # must stay clean
 cargo dylint --all --workspace -- --all-targets  # source style lints; needs its pinned nightly
 cargo deny check                             # dependency policy: advisories, licences, bans, sources
 cargo audit                                  # the same lockfile against RustSec alone
+cargo publish --dry-run -p saddle-cap        # packages, builds and verifies one tarball
 ```
+
+Publishing runs bottom-up in the order D205 lists (`saddle-ignore`, `saddle-limits`, `saddle-wit`,
+`saddle-cap`, `saddle-policy`, `saddle-sdk`, `saddle-sandbox`, `saddle-tools`, `saddle-standard`,
+`saddle-loader`, `saddle-cli`), because a crate whose dependency is not in the index yet cannot even
+be packaged: its requirement resolves against the registry and the package needs a lockfile. A dry
+run proves the tarball; the upload is a person's, with their own token.
 
 The development profile carries no debug information (`[profile.dev]`: `debug = 0`,
 `strip = "debuginfo"` in the root manifest), because no debugger is ever attached: a panic's
@@ -289,8 +300,8 @@ check, and the answer is a decision in `docs/plan.md`, not a line in `deny.toml`
 
 Both fetch RustSec's advisory database on every run, so each wants the network. Nothing in the tree
 runs them for you: a person runs them before a release and after a dependency changes. The
-workspace crates are `publish = false`, which is what lets `wildcards = "deny"` mean a registry
-requirement: their own path dependencies are exempt. An advisory that cannot be fixed from this
+workspace crates are published (D205), and the `version` beside every `path` requirement is what
+makes it a registry requirement, which is what lets `wildcards = "deny"` mean what it says. An advisory that cannot be fixed from this
 repository is ignored by name with its reason in `deny.toml`, and the same id goes into
 `.cargo/audit.toml` — the two lists are kept in step, and a warning that an entry is unused says it
 is time to remove both. Duplicate versions are warnings, not failures: the pinned wasmtime (D14)

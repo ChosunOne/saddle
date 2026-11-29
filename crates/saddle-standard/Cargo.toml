@@ -1,14 +1,17 @@
 [package]
 name = "saddle-standard"
+description = "Builds, componentizes and precompiles the shipped standard WASI tools and embeds each with its manifest and digest"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
 publish.workspace = true
 
 [build-dependencies]
-saddle-loader.workspace = true
 saddle-cap.workspace = true
+saddle-wit = { workspace = true, default-features = false, features = ["precompile"] }
 sha2.workspace = true
 wit-component.workspace = true
 
