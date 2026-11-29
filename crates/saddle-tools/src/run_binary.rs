@@ -22,7 +22,7 @@ impl Tool for RunBinary {
     fn describe() -> Definition {
         Definition {
             name: "run_binary".into(),
-            description: "run an authorized named launch profile with literal arguments, not a shell. The profile fixes the binary, filesystem and network bounds; argv does not include the executable. Configured helpers are allowed by default; set allow_children to false to block further program execution. Foreground only. Available names are listed in the session grants.".into(),
+            description: "run a program through one of this session's named launch profiles: protected configuration that fixes the executable, the helper programs it may start, and the filesystem and network reach its process gets. A profile that declares `ssh-hosts` with its own client config and key is how this session pushes to a remote such as `github.com`, in `git` or `jj`. The executable comes from the profile, so `argv` is its arguments alone, passed literally. Configured helpers are allowed by default; `allow_children: false` blocks any further program execution. Foreground only. Profile names are listed in the session grants.".into(),
             input_schema: json!({"type":"object","properties":{"profile":{"type":"string"},"argv":{"type":"array","items":{"type":"string"}},"timeout_secs":{"type":"integer","minimum":1},"allow_children":{"type":"boolean","default":true}},"required":["profile","argv"],"additionalProperties":false}).to_string(),
         }
     }
