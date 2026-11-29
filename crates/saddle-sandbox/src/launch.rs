@@ -40,10 +40,16 @@ const LIB_DIRS: &[&str] = &[
     "/usr/lib64",
 ];
 const RUNTIME_READ: &[&str] = &[
+    "/etc/ca-certificates",
+    "/etc/hosts",
     "/etc/ld.so.cache",
-    "/etc/ssl/certs",
-    "/etc/pki/tls/certs",
+    "/etc/nsswitch.conf",
     "/etc/pki/ca-trust",
+    "/etc/pki/tls/certs",
+    "/etc/resolv.conf",
+    "/etc/ssl/cert.pem",
+    "/etc/ssl/certs",
+    "/etc/ssl/openssl.cnf",
     "/usr/share/ca-certificates",
     "/usr/share/crypto-policies",
     "/dev/null",

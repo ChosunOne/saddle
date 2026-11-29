@@ -249,6 +249,17 @@ workspace, where the agent can read it, so grant a writable profile only as much
 trusted programs need. If the workspace overlaps Saddle's protected config or state, the launch
 refuses the claim.
 
+A launch reads the system runtime beside the paths a profile names: the loader's libraries,
+`/dev/null`, `/dev/urandom`, and the trust anchors and resolver files a network client reads
+(`/etc/ssl/certs`, `/etc/ca-certificates`, `/etc/pki/tls/certs`, `/etc/pki/ca-trust`,
+`/usr/share/ca-certificates`, `/etc/ssl/cert.pem`, `/etc/ssl/openssl.cnf`, `/etc/nsswitch.conf`,
+`/etc/hosts`, `/etc/resolv.conf`), each canonicalised and required to be system-owned, so a
+symlinked bundle is followed. A path in `read` is pinned instead — no symlink may appear in any
+component of it — which is why a distribution's `cert.pem` link belongs in the runtime set and not
+in a profile. A profile may also name a system file explicitly, but when a program reports
+`Permission denied` for something the runtime set should cover, the fix belongs in that set rather
+than in every profile that runs the program.
+
 `write` names the directories and single files the program may write outside the workspace, for a
 tool that keeps its own cache and lock files in its home — a package manager, say (D206). An entry
 is a directory or one regular file, so a lock file can be claimed without handing over the directory

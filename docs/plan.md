@@ -4618,6 +4618,17 @@ requires a new name. Invalid workspace definitions fail setup rather than fallin
 `check` shows effective definitions and which fields came from the workspace. These paths never
 become roots, ordinary sandbox extras, or file-tool paths.
 
+A launch reads the system runtime on its own, beside whatever a profile names: the loader's
+libraries, `/dev/null` and `/dev/urandom`, and the trust-anchor and resolver files a network client
+reads — `/etc/ssl/certs`, `/etc/ca-certificates`, `/etc/pki/tls/certs`, `/etc/pki/ca-trust`,
+`/usr/share/ca-certificates`, `/etc/ssl/cert.pem`, `/etc/ssl/openssl.cnf`, `/etc/nsswitch.conf`,
+`/etc/hosts`, `/etc/resolv.conf`. Each is canonicalised first, so a distribution's symlinked bundle
+is followed, and each must be owned by root; a profile path is the opposite — pinned with
+`O_NOFOLLOW` at every component — so a symlink is refused there and a claim can never be redirected
+by a link the agent could replace. No profile should have to rediscover that a client needs its CA
+bundle, and a machine whose layout is not in the list gets the `Permission denied` its program
+reports rather than a rule someone guessed.
+
 Configuration and inspection cover `executable`, `read`, `net` and `timeout-secs`. The separate
 `run-binary` scope names exact profiles with `run-binary = [{ profile = "name" }]`. It layers like
 other named grants (D176, D177): `[profiles.<name>]` can grant launches independently of the base,
