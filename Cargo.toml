@@ -96,3 +96,11 @@ rusqlite = { version = "0.43", features = ["bundled", "hooks", "limits"] }
 
 [workspace.metadata.dylint]
 libraries = [{ path = "lints/qualified-paths" }]
+
+# No debugger is ever attached, so the development profile carries no debug information either, and
+# `strip = "debuginfo"` drops the line tables the precompiled standard library would otherwise bring
+# with it. Symbols stay, so a panic's backtrace still names the functions it walked; debug
+# assertions stay on, because they are `debug-assertions` and not debug information.
+[profile.dev]
+debug = 0
+strip = "debuginfo"

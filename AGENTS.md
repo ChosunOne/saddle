@@ -273,6 +273,12 @@ cargo deny check                             # dependency policy: advisories, li
 cargo audit                                  # the same lockfile against RustSec alone
 ```
 
+The development profile carries no debug information (`[profile.dev]`: `debug = 0`,
+`strip = "debuginfo"` in the root manifest), because no debugger is ever attached: a panic's
+backtrace names the functions it walked and not their lines, while `debug-assertions` still applies.
+Add `CARGO_PROFILE_DEV_DEBUG=1 CARGO_PROFILE_DEV_STRIP=none` for the session where a line
+number is what the investigation needs.
+
 `cargo deny` and `cargo audit` are separate installs — `cargo install cargo-deny cargo-audit
 --locked` — and neither is a dependency of the build. They decide what the workspace will accept
 from the registry (D200): `deny.toml` at the root is the gate, `.cargo/audit.toml` repeats only its
