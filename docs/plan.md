@@ -4997,10 +4997,14 @@ A crate built from the registry therefore compiles its components on first use, 
 `prepare_embedded` takes an empty precompilation to mean exactly that: the embedded identity check
 that a shipped tool passes is the same one, and only the compilation differs.
 
-**D206.** A launch profile may name the directories its program writes outside the workspace:
+**D206.** A launch profile may name what its program writes outside the workspace:
 `write = ["~/.cargo/registry"]` in the profile, inheriting, replacing and clearing exactly as
 `read` does, with the same path rules and the same refusal of an entry that names, contains or sits
-inside Saddle's protected config or state. D184 gave a named launch writes only inside the workspace
+inside Saddle's protected config or state. An entry is a directory or one regular file, because
+landlock decides a file's write rights on the file itself: `$CARGO_HOME/.package-cache` is the
+lock `cargo` takes read-write and a rule for `$CARGO_HOME` would hand the token's own file away,
+so claiming the file is the narrower claim and the one the case needs. A file that is neither a
+regular file nor a directory is refused, and so is a `read`-style claim landlock cannot express. D184 gave a named launch writes only inside the workspace
 (D193), which suits a repository tool and not one that keeps its cache and lock files in its home:
 `cargo publish` takes the package-cache lock and refreshes the registry index under `$CARGO_HOME`,
 so no profile could run it at all. The alternatives were worse — the crates.io token in the

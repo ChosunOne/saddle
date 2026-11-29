@@ -356,20 +356,27 @@ fn confine_files(
     }
     for path in &spec.write {
         reject_overlap(path, &guard.protected)?;
-        let dir = open_pinned(path, false).map_err(|error| {
+        let pinned = open_pinned(path, false).map_err(|error| {
             SandboxError::Spec(format!(
                 "opening launch write path {}: {error}",
                 path.display()
             ))
         })?;
-        if !dir.metadata()?.is_dir() {
+        let metadata = pinned.metadata()?;
+        let write = if metadata.is_dir() {
+            AccessFs::from_all(abi)
+        } else if metadata.is_file() {
+            AccessFs::from_file(abi)
+        } else {
             return Err(SandboxError::Spec(format!(
-                "launch write path must be a directory: {}",
+                "launch write path must be a regular file or directory: {}",
                 path.display()
             )));
-        }
-        let write = AccessFs::from_all(abi) & !AccessFs::Execute;
-        rules = rules.add_rule(PathBeneath::new(dir, write)).map_err(ll)?;
+        };
+        let write = write & !AccessFs::Execute;
+        rules = rules
+            .add_rule(PathBeneath::new(pinned, write))
+            .map_err(ll)?;
     }
     let status = rules.restrict_self().map_err(ll)?;
     if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {

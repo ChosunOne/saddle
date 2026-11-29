@@ -149,6 +149,39 @@ fn launch_profile_runtime_is_independent_of_bash_and_revocable() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_named_launch_claiming_one_file_writes_it_and_not_its_neighbour() {
+    if saddle_sandbox::launch_availability().is_err() {
+        return;
+    }
+    let env = Env::new();
+    let claimed = env.outside.path().join("claimed");
+    let neighbour = env.outside.path().join("neighbour");
+    fs::write(&claimed, "before").unwrap();
+    fs::write(&neighbour, "before").unwrap();
+    env.write_config(&format!(
+        "[launch-profiles.tee]\nexecutable = '/usr/bin/tee'\nwrite = [{:?}]\n",
+        claimed.to_str().unwrap(),
+    ));
+    env.write_override("[agent]\nrun-binary = [{profile='tee'}]\n");
+    let (ok, text) = env.tool(
+        "run_binary",
+        json!({"profile":"tee","argv":[claimed.to_str().unwrap()]}),
+    );
+    assert!(ok, "{text}");
+    assert_eq!(fs::read_to_string(&claimed).unwrap(), "");
+    let (ok, text) = env.tool(
+        "run_binary",
+        json!({"profile":"tee","argv":[neighbour.to_str().unwrap()]}),
+    );
+    assert!(
+        !ok && text.contains("Permission denied"),
+        "a file beside the claim was writable: {text}"
+    );
+    assert_eq!(fs::read_to_string(&neighbour).unwrap(), "before");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_named_launch_starts_in_the_workspace_it_claims() {
     if saddle_sandbox::launch_availability().is_err() {
         return;

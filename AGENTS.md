@@ -661,8 +661,9 @@ rather than loosening it.
   roots, file-tool access, or the ordinary exec sandbox. Named launches read the current workspace
   by default; `read-workspace = false` opts out without changing the extra `read` list (D190)
   and `write-workspace = false` removes the D193 write claim. A `write` list names the directories
-  one profile may write outside the workspace, for a tool that keeps its own cache there (D206); it
-  is refused when it touches Saddle's config or state, and it never adds an executable. The launch's
+  and single files one profile may write outside the workspace, for a tool that keeps its own cache
+  and lock files there (D206); it is refused when it touches Saddle's config or state, and it never
+  adds an executable. The launch's
   cwd is that workspace while either claim is held, so a repository tool finds its repository; a
   profile holding neither starts in a private launch directory (D184).
   `ssh-hosts` narrows named-launch CONNECT tunnels on port 22 to exact hosts, and each tunnel
