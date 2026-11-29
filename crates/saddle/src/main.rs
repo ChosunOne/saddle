@@ -1088,6 +1088,7 @@ fn check(dir: &Path, overrides: &config::Overrides) -> Result<ExitCode> {
             };
             println!("  {name}: {:?} ({access})", profile.executable);
             println!("    read = {:?}", profile.read);
+            println!("    write = {:?}", profile.write);
             for (label, enabled) in [
                 ("read-workspace", profile.read_workspace),
                 ("write-workspace", profile.write_workspace),

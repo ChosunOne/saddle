@@ -74,6 +74,7 @@ fn from_source(workspace: &Path, artifacts: &Path, out: &Path) -> Result<(), Box
             workspace.join(source).display()
         );
     }
+    println!("cargo:rerun-if-env-changed=SADDLE_STANDARD_SNAPSHOT");
     let guests = workspace.join("target/standard-guests");
     let status = Command::new(env::var_os("CARGO").ok_or("CARGO is unavailable")?)
         .current_dir(workspace)
@@ -91,6 +92,8 @@ fn from_source(workspace: &Path, artifacts: &Path, out: &Path) -> Result<(), Box
         ])
         .env("CARGO_TARGET_DIR", &guests)
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTFLAGS")
         .status()?;
     if !status.success() {
@@ -139,7 +142,11 @@ fn from_source(workspace: &Path, artifacts: &Path, out: &Path) -> Result<(), Box
         });
     }
     publish(&tools, &examples, out)?;
-    snapshot(&tools, &examples, artifacts)
+    match env::var_os("SADDLE_STANDARD_SNAPSHOT").as_deref() {
+        Some(value) if value == "write" => snapshot(&tools, &examples, artifacts)?,
+        _ => stale(&tools, &examples, artifacts),
+    }
+    Ok(())
 }
 
 fn componentize(module: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
@@ -177,6 +184,41 @@ fn snapshot(tools: &[Built], examples: &[Built], artifacts: &Path) -> Result<(),
         render(tools, examples, "artifacts", false),
     )?;
     Ok(())
+}
+
+fn stale(tools: &[Built], examples: &[Built], artifacts: &Path) {
+    let mut changed = Vec::new();
+    for built in tools.iter().chain(examples) {
+        let matched = match fs::read(artifacts.join(format!("{}.wasm", built.file))) {
+            Ok(committed) => committed == built.wasm,
+            Err(_) => false,
+        };
+        if !matched {
+            changed.push(built.file.as_str());
+        }
+    }
+    let rendered = render(tools, examples, "artifacts", false);
+    let recorded = fs::read_to_string(artifacts.join("artifacts.rs")).unwrap_or_default();
+    if recorded != rendered {
+        changed.push("artifacts.rs");
+    }
+    if changed.is_empty() {
+        return;
+    }
+    let shown = changed
+        .iter()
+        .take(6)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = changed.len().saturating_sub(6);
+    let note = match more {
+        0 => shown,
+        _ => format!("{shown} and {more} more"),
+    };
+    println!(
+        "cargo:warning=the committed standard artifacts do not match this build ({note}); run `SADDLE_STANDARD_SNAPSHOT=write cargo build -p saddle-standard` and commit crates/saddle-standard/artifacts/"
+    );
 }
 
 fn render(tools: &[Built], examples: &[Built], dir: &str, natives: bool) -> String {

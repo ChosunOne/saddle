@@ -17,6 +17,7 @@ pub type Definitions = BTreeMap<String, Definition>;
 pub struct Definition {
     executable: Option<String>,
     read: Option<Vec<String>>,
+    write: Option<Vec<String>>,
     read_workspace: Option<bool>,
     write_workspace: Option<bool>,
     helpers: Option<Vec<String>>,
@@ -30,6 +31,7 @@ pub struct Definition {
 pub struct Resolved {
     pub executable: PathBuf,
     pub read: Vec<PathBuf>,
+    pub write: Vec<PathBuf>,
     pub read_workspace: bool,
     pub write_workspace: bool,
     pub helpers: Vec<PathBuf>,
@@ -68,6 +70,10 @@ pub fn resolve(
             if let Some(read) = fields.read {
                 inherited.read = Some(read);
                 source.push("read");
+            }
+            if let Some(write) = fields.write {
+                inherited.write = Some(write);
+                source.push("write");
             }
             for (value, name) in [
                 (fields.read_workspace, "read-workspace"),
@@ -108,6 +114,9 @@ pub fn resolve(
             if fields.read.is_some() {
                 source.push("read");
             }
+            if fields.write.is_some() {
+                source.push("write");
+            }
             if fields.read_workspace.is_some() {
                 source.push("read-workspace");
             }
@@ -147,6 +156,13 @@ pub fn resolve(
                 .map(|path| check_path(path, protected))
                 .collect::<Result<_>>()
                 .with_context(|| format!("launch-profiles.{name}.read"))?;
+            let write = definition
+                .write
+                .unwrap_or_default()
+                .iter()
+                .map(|path| check_path(path, protected))
+                .collect::<Result<_>>()
+                .with_context(|| format!("launch-profiles.{name}.write"))?;
             let helpers = definition
                 .helpers
                 .unwrap_or_default()
@@ -160,6 +176,7 @@ pub fn resolve(
                 Resolved {
                     executable,
                     read,
+                    write,
                     read_workspace: definition.read_workspace.unwrap_or(true),
                     write_workspace: definition.write_workspace.unwrap_or(true),
                     helpers,
@@ -201,6 +218,7 @@ fn validate(name: &str, fields: &Definition) -> Result<()> {
         .executable
         .iter()
         .chain(fields.read.iter().flatten())
+        .chain(fields.write.iter().flatten())
         .chain(fields.helpers.iter().flatten())
     {
         expand(path).with_context(|| format!("launch-profiles.{name}"))?;
@@ -279,6 +297,7 @@ impl Baselines {
 mod tests {
     use super::{Baselines, resolve};
     use std::fs;
+    use std::slice::from_ref;
     use tempfile::tempdir;
 
     #[test]
@@ -319,6 +338,60 @@ mod tests {
         assert_ne!(
             restarted.expected(&enabled["demo"], &executable).unwrap(),
             original
+        );
+    }
+
+    #[test]
+    fn write_paths_resolve_inherit_and_refuse_protected_directories() {
+        let dir = tempdir().unwrap();
+        let executable = dir.path().join("binary");
+        fs::write(&executable, b"\x7fELF").unwrap();
+        let cache = dir.path().join("cache");
+        let other = dir.path().join("other");
+        let state = dir.path().join("state");
+        for path in [&cache, &other, &state] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let base = format!(
+            "[demo]\nexecutable = {:?}\nwrite = [{:?}]\n",
+            executable.to_str().unwrap(),
+            cache.to_str().unwrap()
+        );
+        let profiles = |overlay: &str| {
+            resolve(
+                toml::from_str(&base).unwrap(),
+                toml::from_str(overlay).unwrap(),
+                &[],
+            )
+            .unwrap()
+        };
+        assert_eq!(from_ref(&cache), profiles("")["demo"].write.as_slice());
+        let replaced = profiles(&format!(
+            "[demo]\nwrite = [{:?}]\n",
+            other.to_str().unwrap()
+        ));
+        assert_eq!(from_ref(&other), replaced["demo"].write.as_slice());
+        assert_eq!(replaced["demo"].workspace_fields, ["write"]);
+        assert!(profiles("[demo]\nwrite = []\n")["demo"].write.is_empty());
+
+        let protected = format!(
+            "[demo]\nexecutable = {:?}\nwrite = [{:?}]\n",
+            executable.to_str().unwrap(),
+            state.to_str().unwrap()
+        );
+        let refused = format!(
+            "{:#}",
+            resolve(
+                toml::from_str(&protected).unwrap(),
+                Default::default(),
+                from_ref(&state),
+            )
+            .unwrap_err()
+        );
+        assert!(refused.contains("launch-profiles.demo.write"), "{refused}");
+        assert!(
+            refused.contains("overlaps protected config/state"),
+            "{refused}"
         );
     }
 }

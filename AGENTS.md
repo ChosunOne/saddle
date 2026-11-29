@@ -253,9 +253,12 @@ is not evidence that an invented boundary matches the requested design.
 ## Commands
 
 Building the executable requires Rust's `wasm32-unknown-unknown` target. Normal Cargo builds/tests
-automatically build/componentize/precompile standard guests in a separate target directory, and
-refresh `crates/saddle-standard/artifacts/` in the tree, which a published tarball builds from
-(D205). No manual `target/*-plugin` preparation is needed for standard tests or end users (D147).
+automatically build/componentize/precompile standard guests in a separate target directory. No
+manual `target/*-plugin` preparation is needed for standard tests or end users (D147). A published
+`saddle-standard` compiles from the committed snapshot in `crates/saddle-standard/artifacts/`
+(D205); a workspace build warns when that snapshot no longer matches what it built, and
+`SADDLE_STANDARD_SNAPSHOT=write cargo build -p saddle-standard` refreshes it — commit the result
+with the guest change that caused it.
 
 Use **`cargo nextest`** to run tests, not `cargo test`: one process per test, run in parallel, so a
 test cannot see another one's state and a leak is caught here rather than in CI. On a suite this
@@ -657,9 +660,11 @@ rather than loosening it.
   and helpers; reload does not refresh an existing baseline (D189). Do not add these paths to
   roots, file-tool access, or the ordinary exec sandbox. Named launches read the current workspace
   by default; `read-workspace = false` opts out without changing the extra `read` list (D190)
-  and `write-workspace = false` removes the D193 write claim. The launch's cwd is that workspace
-  while either claim is held, so a repository tool finds its repository; a profile holding neither
-  starts in a private launch directory (D184).
+  and `write-workspace = false` removes the D193 write claim. A `write` list names the directories
+  one profile may write outside the workspace, for a tool that keeps its own cache there (D206); it
+  is refused when it touches Saddle's config or state, and it never adds an executable. The launch's
+  cwd is that workspace while either claim is held, so a repository tool finds its repository; a
+  profile holding neither starts in a private launch directory (D184).
   `ssh-hosts` narrows named-launch CONNECT tunnels on port 22 to exact hosts, and each tunnel
   still needs a delegated `net` grant with `scheme = "ssh"` (D192). No SSH agent socket is exposed.
 - **`exec` is Linux-only** and needs landlock ABI 3 as a hard requirement. A command now has a network

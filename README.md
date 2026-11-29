@@ -24,7 +24,9 @@ install -m 0755 target/release/saddle ~/.cargo/bin/saddle
 ```
 
 `cargo build` builds, componentizes and precompiles the standard tools automatically; nothing else
-needs preparing. `cargo nextest run` runs the test suite.
+needs preparing. `cargo nextest run` runs the test suite. Changing a standard tool also changes the
+committed snapshot a `cargo install` build compiles from: the build says so, and
+`SADDLE_STANDARD_SNAPSHOT=write cargo build -p saddle-standard` refreshes it.
 
 From crates.io, `cargo install saddle-cli` installs the same binary without a checkout (D205). That
 build carries the components themselves rather than their precompilation, so each standard tool is

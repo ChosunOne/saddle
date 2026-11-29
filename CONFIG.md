@@ -228,6 +228,7 @@ permission to use it are separate, and both are needed.
 [launch-profiles.gh]
 executable = "/usr/bin/gh"
 read = ["~/.config/gh/hosts.yml", "~/.config/gh/config.yml"]
+write = ["~/.config/gh"]
 helpers = []
 verify-sha256 = true
 net = ["api.github.com"]
@@ -241,6 +242,7 @@ timeout-secs = 30
 | --- | --- |
 | `executable` | opened without following symlinks, must be a regular native ELF, and must be outside anything the agent can write. It is the only entry point; `argv` never names a program. |
 | `read` | extra read-only paths inside the launch. Every path must exist. Not a grant to any other tool, and listing a binary here does not make it executable. |
+| `write` | extra directories the launch may create, modify and remove files in, outside the workspace claim (D206). Same path rules and same inherit/replace/clear behaviour as `read`; an entry naming, containing or sitting inside Saddle's protected config or state is refused. It grants writing, never execution: the entry point and helpers must still sit outside agent write reach (D188), so a writable directory cannot introduce a program. |
 | `helpers` | exact executables the program may launch. Empty means the program may not exec anything further. A helper runs in the same sandbox and cannot add reach. `run_binary` allows helpers by default; `"allow_children": false` denies them for one call. |
 | `verify-sha256` | records a session baseline for the entry point and helpers and refuses a launch whose bytes changed. Off by default; `/reload` does not refresh an existing baseline — restart after a verified update. |
 | `net` | exact HTTPS hosts on port 443. Effective only when the caller also holds a matching `net` grant. |
@@ -249,9 +251,10 @@ timeout-secs = 30
 | `timeout-secs` | the profile's own ceiling; the request's deadline can only shorten it. |
 
 **What a launch cannot do.** It cannot run a shell, take the caller's environment, choose a working
-directory in the checkout, write outside the workspace, reach a host the profile does not list, or
-use a program the profile does not list as a helper. It cannot hide a credential from a program it
-can run: treat the grant as trusting the program's whole command surface.
+directory in the checkout, write outside the workspace and the profile's own `write` list, reach a
+host the profile does not list, or use a program the profile does not list as a helper. It cannot
+hide a credential from a program it can run: treat the grant as trusting the program's whole command
+surface.
 
 **Trust model.** The entry point and helpers are trusted by exact path in protected configuration,
 not by Unix ownership, so a user-installed binary is eligible (D188). `verify-sha256` closes the gap

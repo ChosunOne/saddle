@@ -4983,13 +4983,41 @@ calls it, and `saddle-loader` delegates to it, so `saddle-standard` no longer de
 `saddle-loader`. That edge had to go: `saddle-loader`'s tests dev-depend on `saddle-standard`, and
 two crates that depend on each other in either direction cannot both be published. `saddle-standard`
 keeps a snapshot of the components it builds — `crates/saddle-standard/artifacts/`, refreshed by
-every workspace build and committed with the change that alters a guest — and its build script
-compiles from that snapshot when the workspace is absent. The snapshot is the component wasm alone:
+`SADDLE_STANDARD_SNAPSHOT=write cargo build -p saddle-standard` and committed with the change that
+alters a guest — and its build script compiles from that snapshot when the workspace is absent. An
+ordinary workspace build only warns that the committed snapshot no longer matches what it just
+built, and never rewrites it, because the bytes a guest compiles to belong to the toolchain that
+built them: `cargo dylint` checks under a pinned nightly, and a build that refreshed the snapshot by
+itself would turn every such run into megabytes of noise the change did not cause. The guest build
+is stripped of `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` for the same reason — a lint pass over
+the outer workspace must not be what compiles the components that ship. The snapshot is the component wasm alone:
 precompiled natives are tied to the exact wasmtime build, and since a requirement here may move
 across a patch release (D201), shipping them would hand a consumer bytes their engine cannot load.
 A crate built from the registry therefore compiles its components on first use, and
 `prepare_embedded` takes an empty precompilation to mean exactly that: the embedded identity check
 that a shipped tool passes is the same one, and only the compilation differs.
+
+**D206.** A launch profile may name the directories its program writes outside the workspace:
+`write = ["~/.cargo/registry"]` in the profile, inheriting, replacing and clearing exactly as
+`read` does, with the same path rules and the same refusal of an entry that names, contains or sits
+inside Saddle's protected config or state. D184 gave a named launch writes only inside the workspace
+(D193), which suits a repository tool and not one that keeps its cache and lock files in its home:
+`cargo publish` takes the package-cache lock and refreshes the registry index under `$CARGO_HOME`,
+so no profile could run it at all. The alternatives were worse — the crates.io token in the
+environment of every command, which nothing keeps out of reach because only the configured
+providers' key names are scrubbed, or a person running the upload by hand. A token stays where D184
+put it: a profile names the exact credential file in `read`, so it is reachable by that one program
+and never enters the agent's environment.
+
+A write list cannot make a program runnable or plant one. Execution stays exactly `executable` plus
+`helpers`, both required to sit outside agent write reach (D188), so a writable directory adds no
+entry point; what it adds is one trusted program's ability to keep state where it expects to. The
+risk is the one a `[sandbox] write` entry already carries (D66): a directory the agent can also
+write is a directory whose contents that program will read, so a profile that publishes should also
+launch with `allow_children: false` — a toolchain left able to spawn a compiler can run code out of
+a directory the agent controls. `saddle check` prints the effective list, the protected workspace
+file overrides it like any other field, and the audit records the profile by name, whose definition
+is that file.
 
 ## 4. Scope enumeration
 

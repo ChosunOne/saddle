@@ -370,9 +370,10 @@ pub fn launch(
             .cloned()
             .collect(),
         write: profile
-            .write_workspace
-            .then(|| session.setup.workspace.clone())
-            .into_iter()
+            .write
+            .iter()
+            .chain(profile.write_workspace.then_some(&session.setup.workspace))
+            .cloned()
             .collect(),
         net: bridge.as_ref().map(Bridge::spec),
         named_launch: Some(NamedLaunch {

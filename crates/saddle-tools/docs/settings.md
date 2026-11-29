@@ -249,6 +249,16 @@ workspace, where the agent can read it, so grant a writable profile only as much
 trusted programs need. If the workspace overlaps Saddle's protected config or state, the launch
 refuses the claim.
 
+`write` names directories the program may write outside the workspace, for a tool that keeps its own
+cache and lock files in its home — a package manager, say (D206). It inherits, replaces and clears
+exactly as `read` does, follows the same path rules, and refuses an entry that names, contains or
+sits inside Saddle's protected config or state directory. It grants writing and never execution: the
+launch still runs only its `executable` and its `helpers`, and both must sit outside the agent's
+write reach (D188), so a writable directory cannot introduce a program. The reach is still a claim
+about one trusted tool, so keep it to the paths that tool needs, and set `"allow_children": false`
+where the tool does not have to launch anything: a toolchain left able to spawn a compiler can run
+code out of a directory the agent controls.
+
 If the program launches other programs, list the exact binaries in `helpers` (D186). For example,
 Git's `git-remote-https` may be a symlink to `/usr/lib/git-core/git-remote-http`; list the real
 file, not the symlink. A workspace can inherit, replace, or clear `helpers`, just like `read`.
