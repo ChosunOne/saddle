@@ -251,6 +251,7 @@ timeout-secs = 30
 | `ssh-hosts` | exact hosts for port-22 tunnels. Effective only with a matching `scheme = "ssh"` grant, and only through an HTTP CONNECT proxy the program's SSH client is told about. |
 | `unix-sockets` | exact host Unix stream socket paths. The named-launch proxy requires the same path in the delegated `unix-sockets` grant; direct `AF_UNIX` stays blocked. See [the Unix socket setup](docs/settings.md#unix-sockets-for-named-launches). |
 | `unix-listen` | existing directories in which the program may create pathname Unix stream or sequenced-packet listeners. No outgoing connects or ordinary file writes are added. Incompatible with outbound proxy lists. See [the listener setup](docs/settings.md#listening-on-unix-sockets-from-a-named-launch). |
+| `preserve-primary-gid` | for `unix-listen` only, map the existing primary GID to its host number instead of 0. Off by default; adds no group membership or UID mappings. |
 | `read-workspace` / `write-workspace` | on by default. The claims cover the whole workspace, including `.jj`/`.git` metadata, without file-tool exclusions. A write claim never grants execution, so files written there cannot become helpers. |
 | `timeout-secs` | the profile's own ceiling; the request's deadline can only shorten it. |
 

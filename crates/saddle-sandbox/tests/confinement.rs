@@ -29,6 +29,8 @@ use saddle_sandbox::{EXIT_SETUP_FAILED, launch_availability};
 use saddle_sandbox::{SandboxSpec, availability, run, spawn};
 
 const PROBE: &str = "SADDLE_SANDBOX_PROBE";
+#[cfg(target_os = "linux")]
+const LISTENER_GID: &str = "SADDLE_LISTENER_GID";
 const MARK: &str = "probe-result:";
 static NEVER: AtomicBool = AtomicBool::new(false);
 
@@ -48,6 +50,8 @@ fn probe() {
     }
     #[cfg(target_os = "linux")]
     if verb == "unix-listen" {
+        let expected = env::var(LISTENER_GID).unwrap().parse::<u32>().unwrap();
+        assert_eq!(unsafe { libc::getgid() }, expected);
         let root = Path::new(arg);
         let in_dir = root.join("listen");
         assert_eq!(
@@ -416,8 +420,11 @@ fn named_unix_listener_is_reachable_from_host_only_at_its_allowed_path() {
         executable_sha256: None,
         helpers: Vec::new(),
         unix_listen: vec![listen.clone()],
+        preserve_primary_gid: true,
     });
     let helper = Path::new(env!("CARGO_BIN_EXE_saddle-sandbox"));
+    spec.env
+        .push((LISTENER_GID.into(), unsafe { libc::getgid() }.to_string()));
     let socket = listen.join("reply.sock");
     let mut replied = false;
     let output = run(
@@ -456,7 +463,9 @@ fn named_unix_listener_is_reachable_from_host_only_at_its_allowed_path() {
     }
     assert!(replied && output.code == Some(0), "{output:?}");
 
-    spec.named_launch.as_mut().unwrap().unix_listen.clear();
+    let guard = spec.named_launch.as_mut().unwrap();
+    guard.unix_listen.clear();
+    guard.preserve_primary_gid = false;
     spec.env[0].1 = format!("unix:{}", dir.join("host.sock").display());
     let output = run(
         helper,

@@ -1114,6 +1114,10 @@ fn check(dir: &Path, overrides: &config::Overrides) -> Result<ExitCode> {
                 "    unix-listen (socket creation directories) = {:?}",
                 profile.unix_listen
             );
+            println!(
+                "    preserve-primary-gid = {}",
+                profile.preserve_primary_gid
+            );
             if let Some(seconds) = profile.timeout_secs {
                 println!("    timeout-secs = {seconds}");
             }

@@ -27,6 +27,7 @@ pub struct Definition {
     ssh_hosts: Option<Vec<String>>,
     unix_sockets: Option<Vec<String>>,
     unix_listen: Option<Vec<String>>,
+    preserve_primary_gid: Option<bool>,
     timeout_secs: Option<NonZeroU32>,
 }
 
@@ -43,6 +44,7 @@ pub struct Resolved {
     pub ssh_hosts: Vec<String>,
     pub unix_sockets: Vec<String>,
     pub unix_listen: Vec<PathBuf>,
+    pub preserve_primary_gid: bool,
     pub timeout_secs: Option<NonZeroU32>,
     pub workspace_fields: Vec<&'static str>,
 }
@@ -118,6 +120,10 @@ pub fn resolve(
                 inherited.unix_listen = Some(dirs);
                 source.push("unix-listen");
             }
+            if let Some(preserve) = fields.preserve_primary_gid {
+                inherited.preserve_primary_gid = Some(preserve);
+                source.push("preserve-primary-gid");
+            }
             if let Some(timeout) = fields.timeout_secs {
                 inherited.timeout_secs = Some(timeout);
                 source.push("timeout-secs");
@@ -153,6 +159,9 @@ pub fn resolve(
             }
             if fields.unix_listen.is_some() {
                 source.push("unix-listen");
+            }
+            if fields.preserve_primary_gid.is_some() {
+                source.push("preserve-primary-gid");
             }
             if fields.timeout_secs.is_some() {
                 source.push("timeout-secs");
@@ -199,6 +208,10 @@ pub fn resolve(
             {
                 bail!("launch-profiles.{name}.unix-listen cannot be combined with outbound network or socket lists");
             }
+            let preserve_primary_gid = definition.preserve_primary_gid.unwrap_or_default();
+            if preserve_primary_gid && unix_listen.is_empty() {
+                bail!("launch-profiles.{name}.preserve-primary-gid requires a nonempty unix-listen list");
+            }
             let workspace_fields = workspace_fields.remove(&name).unwrap_or_default();
             Ok((
                 name,
@@ -219,6 +232,7 @@ pub fn resolve(
                     ssh_hosts: definition.ssh_hosts.unwrap_or_default(),
                     unix_sockets: definition.unix_sockets.unwrap_or_default(),
                     unix_listen,
+                    preserve_primary_gid,
                     timeout_secs: definition.timeout_secs,
                     workspace_fields,
                 },
@@ -365,6 +379,23 @@ mod tests {
         assert_eq!(changed["server"].workspace_fields, ["unix-listen"]);
         let cleared = resolve_with("[server]\nunix-listen = []", &[]).unwrap();
         assert!(cleared["server"].unix_listen.is_empty());
+        assert!(!resolve_with("", &[]).unwrap()["server"].preserve_primary_gid);
+        let preserve = resolve_with("[server]\npreserve-primary-gid = true", &[]).unwrap();
+        assert!(preserve["server"].preserve_primary_gid);
+        assert_eq!(
+            preserve["server"].workspace_fields,
+            ["preserve-primary-gid"]
+        );
+        let error = resolve_with(
+            "[server]\nunix-listen = []\npreserve-primary-gid = true",
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires a nonempty unix-listen list")
+        );
         for conflict in [
             "net = ['example.org']",
             "ssh-hosts = ['example.org']",

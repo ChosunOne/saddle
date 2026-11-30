@@ -415,6 +415,11 @@ Use the existing exact `run-binary` grant for the profile; no new `[agent]` key 
 cannot be created. Host clients connect to the pathname directly; sandbox privilege and
 executable restrictions are unchanged.
 
+For a server that needs its caller's numeric primary group, set `preserve-primary-gid = true`
+in the same launch profile. The private namespace maps just the existing primary GID to itself
+instead of to 0. It cannot select another group or map another user's UID, and it does not
+enable setuid elevation. The default is `false`; `true` requires a nonempty `unix-listen` list.
+
 ## standard-tools
 
 Each shipped WASI component runs only if `[standard-tools]` selects it, and the scopes listed there

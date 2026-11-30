@@ -4,17 +4,17 @@ use std::mem;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 
-pub fn isolate() -> Result<(), String> {
+pub fn isolate(preserve_primary_gid: bool) -> Result<(), String> {
     let ids = Ids {
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
     };
-    user_namespace(ids)?;
+    user_namespace(ids, preserve_primary_gid)?;
     net_namespace()
 }
 
 pub fn enter(resolvers: &[IpAddr]) -> Result<(), String> {
-    isolate()?;
+    isolate(false)?;
     raise_loopback()?;
     for ip in resolvers {
         if is_loopback(*ip) {
@@ -32,19 +32,30 @@ struct Ids {
     gid: libc::gid_t,
 }
 
-fn user_namespace(ids: Ids) -> Result<(), String> {
+fn primary_gid_map(gid: libc::gid_t, preserve: bool) -> (libc::gid_t, String) {
+    let inner_gid = if preserve { gid } else { 0 };
+    (inner_gid, format!("{inner_gid} {gid} 1\n"))
+}
+
+fn user_namespace(ids: Ids, preserve_primary_gid: bool) -> Result<(), String> {
     if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
         return Err(format!("CLONE_NEWUSER: {}", io::Error::last_os_error()));
     }
-    let _ = fs::write("/proc/self/setgroups", "deny");
+    if preserve_primary_gid {
+        fs::write("/proc/self/setgroups", "deny")
+            .map_err(|e| format!("/proc/self/setgroups: {e}"))?;
+    } else {
+        let _ = fs::write("/proc/self/setgroups", "deny");
+    }
+    let (inner_gid, gid_map) = primary_gid_map(ids.gid, preserve_primary_gid);
     for (file, line) in [
         ("/proc/self/uid_map", format!("0 {} 1\n", ids.uid)),
-        ("/proc/self/gid_map", format!("0 {} 1\n", ids.gid)),
+        ("/proc/self/gid_map", gid_map),
     ] {
         fs::write(file, line).map_err(|e| format!("{file}: {e}"))?;
     }
     let mapped = unsafe { libc::getuid() } == 0;
-    if !mapped {
+    if !mapped || unsafe { libc::getgid() } != inner_gid {
         return Err(
             "the user namespace was entered but not mapped, so the command would run unmapped"
                 .to_owned(),
@@ -209,6 +220,12 @@ fn is_loopback(ip: IpAddr) -> bool {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn preserving_primary_gid_changes_only_its_inner_number() {
+        assert_eq!(primary_gid_map(941, false), (0, "0 941 1\n".into()));
+        assert_eq!(primary_gid_map(941, true), (941, "941 941 1\n".into()));
+    }
 
     #[test]
     fn a_new_address_message_is_one_the_kernel_can_read() {

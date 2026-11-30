@@ -5078,6 +5078,14 @@ A socket permission is not an authentication policy for its protocol: choose who
 the directory and connect, and make the application check peers as needed. Peer IDs seen
 inside the launch are relative to its user namespace: only the mapped UID and GID are available.
 
+**D210.** A named `unix-listen` launch can opt into `preserve-primary-gid = true` when its
+program uses the host's numeric primary GID, for example to set a freshly bound socket's group.
+The private user namespace maps that one existing primary GID to itself rather than to 0. This
+adds no groups, maps no extra UIDs or GIDs, and keeps `setgroups` disabled. The UID mapping and
+all other sandbox rules are unchanged. Missing mappings fail the listening launch closed. The
+option is off by default, is not accepted without `unix-listen`, and is visible in `check` and
+in the launch audit. It cannot make an unmapped approver's peer UID visible or enable setuid.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

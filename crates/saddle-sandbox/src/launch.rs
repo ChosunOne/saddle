@@ -77,13 +77,18 @@ pub(crate) fn enter(spec: &SandboxSpec, guard: &NamedLaunch) -> Result<Infallibl
     }
     env::set_current_dir(&spec.cwd)?;
     let listening = !guard.unix_listen.is_empty();
+    if guard.preserve_primary_gid && !listening {
+        return Err(SandboxError::Spec(
+            "preserve-primary-gid requires unix-listen".into(),
+        ));
+    }
     let networked = if listening {
         if spec.net.is_some() {
             return Err(SandboxError::Spec(
                 "unix-listen cannot use an outbound proxy".into(),
             ));
         }
-        isolate().map_err(|why| {
+        isolate(guard.preserve_primary_gid).map_err(|why| {
             SandboxError::Unavailable(format!(
                 "unix-listen needs a private network namespace: {why}"
             ))
@@ -700,6 +705,7 @@ mod tests {
             executable_sha256: Some(expected),
             helpers: vec![],
             unix_listen: vec![],
+            preserve_primary_gid: false,
         };
         verified_executable(&path, Some(&expected), &guard).unwrap();
         fs::write(&path, b"\x7fELF-modified").unwrap();

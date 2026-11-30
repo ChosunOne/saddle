@@ -55,6 +55,8 @@ pub struct NamedLaunch {
     pub helpers: Vec<(PathBuf, Option<[u8; 32]>)>,
     #[serde(default)]
     pub unix_listen: Vec<PathBuf>,
+    #[serde(default)]
+    pub preserve_primary_gid: bool,
 }
 
 #[derive(Debug, Clone, Default)]

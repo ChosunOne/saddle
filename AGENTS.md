@@ -678,7 +678,9 @@ rather than loosening it.
   (D207). The separate `unix-listen` profile field grants socket-node creation under existing
   directories, with Unix stream and sequenced-packet listeners in a private network namespace
   (D209). It adds no outbound connects, descriptor passing or ordinary writes, cannot be combined
-  with outbound proxy lists, and changes neither ordinary `exec` nor `no_new_privs`.
+  with outbound proxy lists, and changes neither ordinary `exec` nor `no_new_privs`. A listening
+  profile can set `preserve-primary-gid = true` to keep the launch’s existing primary GID number
+  inside the namespace without mapping any extra identities (D210).
 - **`exec` is Linux-only** and needs landlock ABI 3 as a hard requirement. A command now has a network
   of its own (D79): a user and network namespace with no route out, a relay on its loopback, and a proxy
   in this process that decides every connection with the same engine, audit log and `net` grants as
