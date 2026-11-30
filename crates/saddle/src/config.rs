@@ -990,7 +990,13 @@ impl Overrides {
                 "" => {
                     if matches!(
                         scope,
-                        "fs-read" | "fs-write" | "net" | "tool" | "tool-read" | "run-binary"
+                        "fs-read"
+                            | "fs-write"
+                            | "net"
+                            | "tool"
+                            | "tool-read"
+                            | "run-binary"
+                            | "unix-sockets"
                     ) {
                         bail!(
                             "--grant {scope} needs what it grants, as in `--grant {scope}:scratch`"
@@ -1035,6 +1041,7 @@ impl Overrides {
                             }
                             toml::Value::Table(grant)
                         }
+                        "unix-sockets" => toml::Value::String(rest.to_owned()),
                         "run-binary" => {
                             grant.insert("profile".into(), toml::Value::String(rest.to_owned()));
                             toml::Value::Table(grant)

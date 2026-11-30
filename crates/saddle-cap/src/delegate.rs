@@ -106,6 +106,15 @@ pub fn read_tool(agent: &Grants, plugin: &Grants) -> Result<Grants, DelegationEr
         }
         out.net.push(want.clone());
     }
+    for want in &plugin.unix_sockets {
+        if agent.unix_socket_grant(&want.path).is_none() {
+            return Err(DelegationError::Reach(format!(
+                "unix-sockets grant for {:?} exceeds parent reach",
+                want.path
+            )));
+        }
+        out.unix_sockets.push(want.clone());
+    }
     for (want, parent) in [
         (&plugin.tool_read, &agent.tool_read),
         (&plugin.tool_write, &agent.tool_write),
@@ -238,6 +247,29 @@ mod tests {
             grants("[agent]\nexec={}\nnet=[{host='*'}]\n[plugin.reader]\ntool={}\n");
         let bounded = read_tool(&agent, &plugin).unwrap();
         assert!(bounded.exec.is_none() && bounded.net.is_empty());
+    }
+
+    #[test]
+    fn unix_sockets_narrow_to_explicit_exact_plugin_paths() {
+        let (agent, plugin) = grants(
+            "[agent]\nunix-sockets=['/run/a.sock', '/run/b.sock']\n[plugin.reader]\nunix-sockets=['/run/a.sock']",
+        );
+        let bounded = read_tool(&agent, &plugin).unwrap();
+        assert_eq!(bounded.unix_sockets.len(), 1);
+        assert_eq!(
+            bounded.unix_sockets[0].rule.as_str(),
+            "plugin.reader.unix-sockets[0]"
+        );
+        let (agent, plugin) = grants(
+            "[agent]\nunix-sockets=['/run/a.sock']\n[plugin.sibling]\nunix-sockets=['/run/b.sock']\n[plugin.reader]\nunix-sockets=['/run/b.sock']",
+        );
+        assert!(matches!(
+            read_tool(&agent, &plugin),
+            Err(DelegationError::Reach(_))
+        ));
+        let (agent, plugin) =
+            grants("[agent]\nunix-sockets=['/run/a.sock']\n[plugin.reader]\ntool={}");
+        assert!(read_tool(&agent, &plugin).unwrap().unix_sockets.is_empty());
     }
 
     #[test]

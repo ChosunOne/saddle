@@ -233,6 +233,7 @@ helpers = []
 verify-sha256 = true
 net = ["api.github.com"]
 ssh-hosts = []
+unix-sockets = []
 read-workspace = true
 write-workspace = true
 timeout-secs = 30
@@ -247,6 +248,7 @@ timeout-secs = 30
 | `verify-sha256` | records a session baseline for the entry point and helpers and refuses a launch whose bytes changed. Off by default; `/reload` does not refresh an existing baseline — restart after a verified update. |
 | `net` | exact HTTPS hosts on port 443. Effective only when the caller also holds a matching `net` grant. |
 | `ssh-hosts` | exact hosts for port-22 tunnels. Effective only with a matching `scheme = "ssh"` grant, and only through an HTTP CONNECT proxy the program's SSH client is told about. |
+| `unix-sockets` | exact host Unix stream socket paths. The named-launch proxy requires the same path in the delegated `unix-sockets` grant; direct `AF_UNIX` stays blocked. See [the Unix socket setup](docs/settings.md#unix-sockets-for-named-launches). |
 | `read-workspace` / `write-workspace` | on by default. The claims cover the whole workspace, including `.jj`/`.git` metadata, without file-tool exclusions. A write claim never grants execution, so files written there cannot become helpers. |
 | `timeout-secs` | the profile's own ceiling; the request's deadline can only shorten it. |
 

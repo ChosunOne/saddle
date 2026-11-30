@@ -8,3 +8,5 @@ pub fn normalise_host(name: &str) -> String {
 }
 
 pub(crate) mod client;
+
+mod unix;

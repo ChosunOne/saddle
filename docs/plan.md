@@ -5034,12 +5034,27 @@ a directory the agent controls. `saddle check` prints the effective list, the pr
 file overrides it like any other field, and the audit records the profile by name, whose definition
 is that file.
 
+**D207.** Named launches can connect to host Unix stream services by exact path. The protected
+profile's `unix-sockets` list is a ceiling, and each connection needs the same path in the calling
+principal's delegated `unix-sockets` grants. Both lists are empty by default and separate from
+`net`. The named launch proxy recognizes `CONNECT unix:/absolute/path HTTP/1.1`; ordinary exec has
+no Unix proxy operation, and `AF_UNIX` stays blocked in the child. The namespace relay remains a
+byte copier and propagates stream EOF in each direction. The session thread checks and audits the Unix request before the host dials anything.
+Paths name socket nodes, not directories; aliases through symlinks and endpoints under agent-writable
+claims are refused. The host dials the socket node it verified, not a second lookup of the configured
+path. Only stream bytes cross the proxy, never ancillary data or descriptors. There is no bind or
+listen grant and no fallback to direct sockets if the launch proxy is unavailable. The service
+sees the host as the peer; the capability is permission to contact that API, not a restriction on
+what it may do. Keep the service's own authorization in force. This outbound capability does not
+implement `sim`'s approval listener or enable setuid elevation in a sandbox.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |
 | --- | --- | --- | --- |
 | `exec` | running commands and session-owned tasks | `saddle:host/exec`, `saddle:host/exec-tasks` imports | sandbox helper (D18, D19); the network it reaches is `net` (D79) |
 | `run-binary` | permission for an exact launch profile name | `saddle:host/run-binary` import (D184) | per-call policy and strict named-launch sandbox |
+| `unix-sockets` | outbound Unix stream connections to exact host paths | named-launch proxy (D207) | per-connection policy and launch profile ceiling |
 | `fs-read` | reading files under granted roots | `saddle:host/fs-read` import | policy per call |
 | `tool-read` | bounded reads of existing D66 tool paths under explicitly delegated read-only roles | ordinary filesystem-read imports (D139); legacy `saddle:host/tool-paths` | policy per requested/resolved location and current configuration entry (D138) |
 | `tool-write` | mutations of existing D66 tool paths under explicitly delegated write roles | ordinary `saddle:host/fs-write` import (D141) | policy per requested/resolved location and current configuration entry |

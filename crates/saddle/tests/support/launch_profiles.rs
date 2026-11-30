@@ -1,7 +1,15 @@
 use std::fs;
+#[cfg(target_os = "linux")]
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::symlink;
 #[cfg(target_os = "linux")]
+use std::os::unix::net::UnixListener;
+#[cfg(target_os = "linux")]
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::thread;
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -504,4 +512,143 @@ fn launch_profile_workspace_write_is_default_and_can_be_disabled() {
             && text.contains("workspace fields: write-workspace"),
         "{text}"
     );
+}
+
+#[test]
+fn unix_socket_grants_and_launch_ceilings_layer_independently() {
+    let env = Env::new();
+    env.write_config(
+        "[launch-profiles.fixture]\nexecutable = '/usr/bin/cat'\n\
+         unix-sockets = ['/run/fixture.sock']\n",
+    );
+    env.edit_agent(|agent| {
+        agent.insert(
+            "unix-sockets".into(),
+            toml::Value::try_from(json!(["/run/fixture.sock"])).unwrap(),
+        );
+    });
+    let check = |args: &[&str]| {
+        let output = env.saddle(args);
+        assert!(output.status.success(), "{}", stderr(&output));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let text = check(&["check"]);
+    assert!(text.contains("agent.unix-sockets"), "{text}");
+    assert!(
+        text.contains("unix-sockets (outbound stream ceiling) = [\"/run/fixture.sock\"]"),
+        "{text}"
+    );
+    let text = check(&["--revoke", "unix-sockets", "check"]);
+    assert!(!text.contains("agent.unix-sockets"), "{text}");
+    assert!(
+        text.contains("unix-sockets (outbound stream ceiling) = [\"/run/fixture.sock\"]"),
+        "{text}"
+    );
+    env.write_override("[launch-profiles.fixture]\nunix-sockets = []\n");
+    let text = check(&["check"]);
+    assert!(text.contains("agent.unix-sockets"), "{text}");
+    assert!(
+        text.contains("unix-sockets (outbound stream ceiling) = []"),
+        "{text}"
+    );
+    env.write_override("[launch-profiles.fixture]\nunix-sockets = ['/run/*.sock']\n");
+    let output = env.saddle(&["check"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("needs an exact absolute socket path"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unix_socket_tunnels_require_both_grants_and_are_not_exposed_to_bash() {
+    if saddle_sandbox::launch_availability().is_err() {
+        return;
+    }
+    let env = Env::new();
+    let socket = env.home.path().join("echo.sock");
+    let listener = match UnixListener::bind(&socket) {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => return,
+        Err(error) => panic!("bind fixture: {error}"),
+    };
+    listener.set_nonblocking(true).unwrap();
+    let extra = env.home.path().join("keep-proxy-on.sock");
+    let ceiling_only = env.home.path().join("not-granted.sock");
+    let grant_only = env.home.path().join("not-in-profile.sock");
+    env.write_config(&format!(
+        "[launch-profiles.fixture]\nexecutable = '/usr/bin/bash'\n\
+         unix-sockets = [{socket:?}, {extra:?}, {ceiling_only:?}]\n"
+    ));
+    let write_grants = |paths| {
+        env.write_override(&format!(
+            "[agent]\nrun-binary = [{{profile = 'fixture'}}]\nunix-sockets = {paths}\n",
+        ));
+    };
+    write_grants(format!("[{socket:?}, {extra:?}, {grant_only:?}]"));
+    let talk = r#"
+        exec 3<>/dev/tcp/127.0.0.1/3128 || exit 4
+        printf 'CONNECT unix:%s HTTP/1.1\r\n\r\n' "$1" >&3
+        IFS= read -r status <&3 || exit 5
+        printf '%s\n' "$status"
+        if [[ "$status" != 'HTTP/1.1 200 '* ]]; then
+            while IFS= read -r line <&3; do printf '%s\n' "$line"; done
+            exit 6
+        fi
+        while IFS= read -r line <&3 && [[ "$line" != $'\r' ]]; do :; done
+        printf 'ping' >&3
+        IFS= read -r reply <&3 || exit 7
+        printf '%s\n' "$reply"
+    "#;
+    let launch = |path: &Path| {
+        env.tool(
+            "run_binary",
+            json!({"profile":"fixture", "argv":["-c", talk, "bash", path]}),
+        )
+    };
+    let echo = thread::spawn(move || {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut ping = [0; 4];
+                    stream.read_exact(&mut ping).unwrap();
+                    assert_eq!(&ping, b"ping");
+                    stream.write_all(b"host-fixture-pong\n").unwrap();
+                    return;
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < end => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("fixture did not receive a connection: {error}"),
+            }
+        }
+    });
+    let (ok, text) = launch(&socket);
+    if !ok && text.contains("saddle-sandbox: no network for this command") {
+        return;
+    }
+    assert!(ok && text.contains("host-fixture-pong"), "{text}");
+    echo.join().unwrap();
+    let (ok, text) = launch(&ceiling_only);
+    assert!(!ok && text.contains("no unix-sockets grant"), "{text}");
+    let (ok, text) = launch(&grant_only);
+    assert!(
+        !ok && text.contains("outside the named launch socket list"),
+        "{text}"
+    );
+    let command = talk.replace("\"$1\"", &format!("'{}'", socket.display()));
+    let (ok, text) = env.tool("bash", json!({"command": command}));
+    assert!(
+        !ok && !text.contains("200 Connection Established"),
+        "{text}"
+    );
+    write_grants(format!("[{extra:?}, {grant_only:?}]"));
+    let (ok, text) = launch(&socket);
+    assert!(!ok && text.contains("no unix-sockets grant"), "{text}");
 }

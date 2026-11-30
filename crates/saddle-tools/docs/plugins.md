@@ -39,7 +39,7 @@ write = ["fs-read", "fs-write", "tool-read", "tool-write"]
 edit = ["fs-read", "fs-write", "tool-read", "tool-write"]
 patch = ["fs-read", "fs-write", "tool-read", "tool-write"]
 bash = ["exec", "fs-read", "fs-write", "net"]
-run_binary = ["run-binary", "net"]
+run_binary = ["run-binary", "net", "unix-sockets"]
 tasks = ["exec"]
 fetch = ["net"]
 websearch = ["net"]
@@ -98,7 +98,8 @@ agent and delegated to the component. A third-party component uses the `saddle:h
 interface with that scope in its manifest and exact named grants in `[plugin.<id>]`. The SDK's
 `run_binary_with_options` can disable profile-approved helpers for one call; `run_binary` uses the
 default of allowing the configured helpers. Network, if used, is independently delegated and
-narrowed by the profile. See [configuration](settings.md#launch-profiles).
+narrowed by the profile. Outbound `unix-sockets` are independently delegated and use the
+named-launch proxy (D207). See [configuration](settings.md#launch-profiles).
 
 ## Background shell work
 

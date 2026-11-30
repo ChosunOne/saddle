@@ -125,6 +125,28 @@ pub struct LaunchGrant {
     pub profile: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct UnixSocketGrant {
+    pub rule: RuleId,
+    pub path: String,
+}
+
+pub fn validate_unix_socket_path(path: &str) -> Result<(), &'static str> {
+    let Some(tail) = path.strip_prefix('/') else {
+        return Err("expected an absolute Unix socket path");
+    };
+    if tail.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return Err("Unix socket paths must name a file without empty, `.` or `..` components");
+    }
+    if path.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Unix socket paths cannot contain whitespace or control characters");
+    }
+    if path.contains(['*', '?', '[', ']', '{', '}', '\\']) {
+        return Err("Unix socket paths must be exact, not glob patterns or escaped names");
+    }
+    Ok(())
+}
+
 pub fn valid_launch_profile_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -353,6 +375,7 @@ pub struct Grants {
     pub exec: Option<ExecGrant>,
     pub run_binary: Vec<LaunchGrant>,
     pub net: Vec<NetGrant>,
+    pub unix_sockets: Vec<UnixSocketGrant>,
     pub mcp: Vec<McpGrant>,
     pub model_invoke: Option<BudgetGrant>,
     pub plain: BTreeMap<Scope, PlainGrant>,
@@ -390,6 +413,9 @@ impl Grants {
         if !self.net.is_empty() {
             out.insert(Scope::Net);
         }
+        if !self.unix_sockets.is_empty() {
+            out.insert(Scope::UnixSockets);
+        }
         if !self.mcp.is_empty() {
             out.insert(Scope::Mcp);
         }
@@ -403,6 +429,11 @@ impl Grants {
         self.run_binary
             .iter()
             .find(|grant| grant.profile == profile)
+    }
+
+    pub fn unix_socket_grant(&self, path: &str) -> Option<&UnixSocketGrant> {
+        validate_unix_socket_path(path).ok()?;
+        self.unix_sockets.iter().find(|grant| grant.path == path)
     }
 
     pub fn mcp_server(&self, server: &str) -> Option<&McpGrant> {
@@ -448,14 +479,23 @@ fn entry_name(scope: &str) -> Option<&'static str> {
     match scope {
         "fs-read" | "fs-write" => Some("root"),
         "net" => Some("host"),
+        "unix-sockets" => Some("path"),
         "mcp" => Some("server"),
         "run-binary" => Some("profile"),
         _ => None,
     }
 }
 
+fn entry_value<'a>(entry: &'a toml::Value, field: &str) -> Option<&'a str> {
+    if field == "path" {
+        entry.as_str()
+    } else {
+        entry.get(field).and_then(toml::Value::as_str)
+    }
+}
+
 fn names_entry(entry: &toml::Value, field: &str, name: &str) -> bool {
-    match entry.get(field).and_then(toml::Value::as_str) {
+    match entry_value(entry, field) {
         Some(written) if field == "host" => written.eq_ignore_ascii_case(name),
         Some(written) => written == name,
         None => false,
@@ -489,7 +529,10 @@ fn merge_at(
         }
         toml::Value::Array(entries) => {
             let scope = at.rsplit('.').next().unwrap_or(at);
-            let subtracts = entries.iter().any(|e| e.is_str());
+            let subtracts = entries
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .any(|name| scope != "unix-sockets" || name.starts_with(['-', '+']));
             match entry_name(scope).filter(|_| subtracts && !entries.is_empty()) {
                 Some(field) => subtract(at, field, inherited, entries),
                 None => Ok(toml::Value::Array(entries)),
@@ -540,12 +583,15 @@ fn subtract(
         if name.is_empty() {
             return Err(invalid(at, "a -name entry needs a name to subtract"));
         }
+        if field == "path" {
+            validate_unix_socket_path(name).map_err(|msg| invalid(at, msg))?;
+        }
         let before = kept.len();
         kept.retain(|previous| !names_entry(previous, field, name));
         if kept.len() == before {
             let names: Vec<&str> = kept
                 .iter()
-                .filter_map(|previous| previous.get(field).and_then(toml::Value::as_str))
+                .filter_map(|previous| entry_value(previous, field))
                 .collect();
             return Err(invalid(
                 at,
@@ -641,6 +687,8 @@ struct RawGrants {
     #[serde(default)]
     net: Vec<RawNet>,
     #[serde(default)]
+    unix_sockets: Vec<String>,
+    #[serde(default)]
     mcp: Vec<RawMcp>,
     model_invoke: Option<RawBudget>,
     transcript_read: Option<RawTranscriptRead>,
@@ -691,8 +739,7 @@ struct RawNet {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-#[serde(rename_all = "kebab-case")]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct RawMcp {
     server: String,
     #[serde(default)]
@@ -812,6 +859,9 @@ impl Policy {
                     format!("{} = {}://{}:{port}", n.rule, n.scheme.as_str(), n.host),
                     &n.why,
                 ));
+            }
+            for grant in &g.unix_sockets {
+                lines.push(format!("{} = {}", grant.rule, grant.path));
             }
             for m in &g.mcp {
                 let mut line = format!(
@@ -1000,6 +1050,12 @@ fn lower(who: &Principal, raw: RawGrants, roots: &Roots) -> Result<Grants, Polic
         });
     }
 
+    for (i, path) in raw.unix_sockets.into_iter().enumerate() {
+        let rule = RuleId::new(who, Scope::UnixSockets, Some(i));
+        validate_unix_socket_path(&path).map_err(|msg| invalid(&rule, msg))?;
+        grants.unix_sockets.push(UnixSocketGrant { rule, path });
+    }
+
     if let Some(b) = raw.model_invoke {
         if b.cost_per_session
             .is_some_and(|cost| !cost.is_finite() || cost < 0.0)
@@ -1138,9 +1194,13 @@ fn glob(pattern: &str) -> Result<Glob, globset::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HostPattern, PluginId, Policy, Principal, Sessions, check_base, document, merge};
+    use super::{
+        HostPattern, PluginId, Policy, Principal, Sessions, check_base, document, merge,
+        validate_unix_socket_path,
+    };
     use crate::roots::{RelPath, RootName, Roots};
     use crate::scope::Scope;
+    use std::collections::BTreeSet;
 
     fn roots() -> (tempfile::TempDir, Roots) {
         let dir = tempfile::tempdir().unwrap();
@@ -1301,6 +1361,96 @@ exec     = { why = "runs tests" }
             Vec::<String>::new(),
             "also untouched"
         );
+    }
+
+    #[test]
+    fn unix_socket_paths_are_exact_absolute_and_wire_safe() {
+        for path in ["/run/daemon.sock", "/tmp/.hidden/a-b_1.sock", "/run/é.sock"] {
+            assert_eq!(validate_unix_socket_path(path), Ok(()), "{path:?}");
+        }
+        for path in [
+            "",
+            "/",
+            "run/a.sock",
+            "unix:/run/a.sock",
+            "//run/a.sock",
+            "/run//a.sock",
+            "/run/./a.sock",
+            "/run/../a.sock",
+            "/run/a.sock/",
+            "/run/*.sock",
+            "/run/?.sock",
+            "/run/[a].sock",
+            "/run/{a,b}.sock",
+            "/run/\\a.sock",
+            "/run/a b.sock",
+            "/run/a\t.sock",
+            "/run/a\0.sock",
+            "/run/a\r\n.sock",
+            "/run/a\u{7f}.sock",
+        ] {
+            assert!(validate_unix_socket_path(path).is_err(), "{path:?}");
+        }
+        let (_d, roots) = roots();
+        let err = Policy::parse(
+            "version = 1\n[agent]\nunix-sockets = ['/run/./a.sock']",
+            &roots,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("agent.unix-sockets[0]"), "{err}");
+        assert!(
+            Policy::parse(
+                "version = 1\n[agent]\nunix_sockets = ['/run/a.sock']",
+                &roots
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn unix_socket_grants_layer_as_exact_path_strings() {
+        let (_d, roots) = roots();
+        let base = "version = 1\n[agent]\nunix-sockets = ['/run/a.sock', '/run/B.sock']";
+        let layered = |project: &str| Policy::layer(base, project, &roots);
+        let same = layered("version = 1").unwrap();
+        let grants = same.grants(&Principal::Agent).unwrap();
+        assert_eq!(grants.scopes(), BTreeSet::from([Scope::UnixSockets]));
+        assert_eq!(
+            same.describe(),
+            [
+                "agent.unix-sockets[0] = /run/a.sock",
+                "agent.unix-sockets[1] = /run/B.sock"
+            ]
+        );
+
+        for (setting, expected) in [
+            ("['-/run/a.sock']", vec!["/run/B.sock"]),
+            ("['/run/c.sock']", vec!["/run/c.sock"]),
+            ("[]", vec![]),
+        ] {
+            let policy =
+                layered(&format!("version = 1\n[agent]\nunix-sockets = {setting}")).unwrap();
+            let grants = policy.grants(&Principal::Agent).unwrap();
+            assert_eq!(
+                grants
+                    .unix_sockets
+                    .iter()
+                    .map(|g| g.path.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+        for setting in [
+            "['-/run/b.sock']",
+            "['-/run/./a.sock']",
+            "['-/run/a.sock', '/run/c.sock']",
+            "['+/run/c.sock']",
+        ] {
+            assert!(
+                layered(&format!("version = 1\n[agent]\nunix-sockets = {setting}")).is_err(),
+                "{setting}"
+            );
+        }
     }
 
     #[test]

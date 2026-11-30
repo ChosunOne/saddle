@@ -671,7 +671,9 @@ rather than loosening it.
   cwd is that workspace while either claim is held, so a repository tool finds its repository; a
   profile holding neither starts in a private launch directory (D184).
   `ssh-hosts` narrows named-launch CONNECT tunnels on port 22 to exact hosts, and each tunnel
-  still needs a delegated `net` grant with `scheme = "ssh"` (D192). No SSH agent socket is exposed.
+  still needs a delegated `net` grant with `scheme = "ssh"` (D192). `unix-sockets` independently
+  caps outbound Unix stream tunnels at exact paths, each requiring a matching delegated grant
+  (D207). It exposes neither direct `AF_UNIX` nor listening or descriptor passing.
 - **`exec` is Linux-only** and needs landlock ABI 3 as a hard requirement. A command now has a network
   of its own (D79): a user and network namespace with no route out, a relay on its loopback, and a proxy
   in this process that decides every connection with the same engine, audit log and `net` grants as

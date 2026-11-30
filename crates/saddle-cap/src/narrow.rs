@@ -112,7 +112,8 @@ pub fn rules_of(grants: &Grants) -> Vec<&RuleId> {
         .chain(&grants.fs_write)
         .map(|g| &g.rule);
     let hosts = grants.net.iter().map(|g| &g.rule);
-    files.chain(hosts).collect()
+    let sockets = grants.unix_sockets.iter().map(|g| &g.rule);
+    files.chain(hosts).chain(sockets).collect()
 }
 
 #[cfg(test)]
@@ -152,6 +153,7 @@ fs-read  = [{ root = "workspace", exclude = [".env*"] }]
 fs-write = [{ root = "workspace" }]
 exec     = { timeout-secs = 30 }
 net      = [{ host = "*.example.com" }, { host = "api.other.test" }]
+unix-sockets = ["/run/a.sock"]
 "#;
 
     #[test]
@@ -168,6 +170,8 @@ net      = [{ host = "*.example.com" }, { host = "api.other.test" }]
         assert_eq!(narrowed.fs_read.len(), agent.fs_read.len());
         assert_eq!(narrowed.fs_write.len(), agent.fs_write.len());
         assert_eq!(narrowed.net.len(), agent.net.len());
+        assert!(!agent.unix_sockets.is_empty());
+        assert!(narrowed.unix_sockets.is_empty());
         assert!(narrowed.exec.is_some());
         assert!(narrowed.plain.is_empty(), "a server holds no plain scope");
         assert!(narrowed.model_invoke.is_none());

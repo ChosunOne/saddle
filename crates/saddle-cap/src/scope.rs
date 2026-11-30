@@ -13,6 +13,7 @@ pub enum Scope {
     ToolWrite,
     FsWrite,
     Net,
+    UnixSockets,
     TranscriptRead,
     ContextContribute,
     Tool,
@@ -26,7 +27,7 @@ pub enum Scope {
 }
 
 impl Scope {
-    pub const ALL: [Scope; 17] = [
+    pub const ALL: [Scope; 18] = [
         Scope::Exec,
         Scope::RunBinary,
         Scope::FsRead,
@@ -34,6 +35,7 @@ impl Scope {
         Scope::ToolWrite,
         Scope::FsWrite,
         Scope::Net,
+        Scope::UnixSockets,
         Scope::TranscriptRead,
         Scope::ContextContribute,
         Scope::Tool,
@@ -55,6 +57,7 @@ impl Scope {
             Scope::ToolWrite => "tool-write",
             Scope::FsWrite => "fs-write",
             Scope::Net => "net",
+            Scope::UnixSockets => "unix-sockets",
             Scope::TranscriptRead => "transcript-read",
             Scope::ContextContribute => "context-contribute",
             Scope::Tool => "tool",

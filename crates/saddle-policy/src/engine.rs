@@ -42,6 +42,9 @@ pub enum Request<'a> {
         path: &'a str,
         headers: &'a [String],
     },
+    UnixConnect {
+        path: &'a str,
+    },
     ModelInvoke {
         tokens: u64,
     },
@@ -80,6 +83,7 @@ impl Request<'_> {
             Request::Exec { .. } | Request::ExecTask { .. } => Scope::Exec,
             Request::RunBinary { .. } => Scope::RunBinary,
             Request::Net { .. } => Scope::Net,
+            Request::UnixConnect { .. } => Scope::UnixSockets,
             Request::ModelInvoke { .. } | Request::ModelReserve { .. } => Scope::ModelInvoke,
             Request::TranscriptQuery { .. } => Scope::TranscriptRead,
             Request::Plain(s)
@@ -121,6 +125,7 @@ impl Request<'_> {
                 }
                 args
             }
+            Request::UnixConnect { path } => json!({ "path": path }),
             Request::ModelInvoke { tokens } => json!({ "tokens": tokens }),
             Request::ModelReserve { tokens, cost } => {
                 json!({"operation":"model-reserve","tokens":tokens,"cost":cost})
@@ -384,6 +389,13 @@ impl Engine {
             Request::Net {
                 scheme, host, port, ..
             } => decide_net(&grants.net, who, scheme, host, *port),
+            Request::UnixConnect { path } => match grants.unix_socket_grant(path) {
+                Some(grant) => Decision::allow(scope, &grant.rule, ""),
+                None => Decision::deny(
+                    scope,
+                    format!("{who} has no unix-sockets grant for {path:?}"),
+                ),
+            },
             Request::ModelReserve { tokens, cost } => self.reserve_model(who, *tokens, *cost),
             Request::ModelInvoke { tokens } => {
                 let Some(g) = &grants.model_invoke else {
@@ -458,6 +470,44 @@ mod tests {
             port,
             path: "/",
             headers: &[],
+        }
+    }
+
+    #[test]
+    fn unix_connect_is_audited_and_requires_an_exact_path_in_its_own_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = Roots::resolve([(RootName::workspace(), dir.path().into())], &[]).unwrap();
+        let policy = Policy::parse(
+            "version = 1\n[agent]\nunix-sockets = ['/run/a.sock']\nnet = [{ host = '*' }]",
+            &roots,
+        )
+        .unwrap();
+        let engine = Engine::new(policy);
+        let path = "/run/a.sock";
+        let req = Request::UnixConnect { path };
+        assert_eq!(req.args(), json!({ "path": "/run/a.sock" }));
+        let decision = engine.decide(&Principal::Agent, &req);
+        assert!(decision.allow);
+        assert_eq!(decision.scope, Scope::UnixSockets);
+        assert_eq!(decision.rule.unwrap().as_str(), "agent.unix-sockets[0]");
+        assert!(
+            !engine
+                .decide(&Principal::Agent, &Request::Plain(Scope::UnixSockets))
+                .allow
+        );
+        for path in [
+            "/run/b.sock",
+            "/run/A.sock",
+            "/run/./a.sock",
+            "/run//a.sock",
+            "/run/a.sock/",
+            "/run/a.sock/more",
+            "/run/a.sock\n",
+        ] {
+            let d = engine.decide(&Principal::Agent, &Request::UnixConnect { path });
+            assert!(!d.allow, "{path:?}");
+            assert_eq!(d.scope, Scope::UnixSockets);
+            assert!(d.rule.is_none());
         }
     }
 

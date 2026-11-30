@@ -1,6 +1,8 @@
 use crate::net::client::Target;
 use std::str;
 
+use saddle_cap::validate_unix_socket_path;
+
 pub const MAX_HEAD: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9,6 +11,7 @@ pub enum Route {
     Unknown,
     TooLong,
     Tunnel(Target),
+    UnixTunnel { path: String, end: usize },
     Absolute { target: Target, head: Vec<u8> },
     Origin { target: Target, head: Vec<u8> },
 }
@@ -30,6 +33,20 @@ pub fn route(buf: &[u8]) -> Route {
         return Route::Unknown;
     };
     if method == "CONNECT" {
+        if let Some(path) = rest.strip_prefix("unix:") {
+            return if end <= MAX_HEAD
+                && parts.next() == Some("HTTP/1.1")
+                && parts.next().is_none()
+                && validate_unix_socket_path(path).is_ok()
+            {
+                Route::UnixTunnel {
+                    path: path.into(),
+                    end,
+                }
+            } else {
+                Route::Unknown
+            };
+        }
         return match connect_target(rest) {
             Some(target) => Route::Tunnel(target),
             None => Route::Unknown,
@@ -163,6 +180,29 @@ mod tests {
             panic!("not a tunnel");
         };
         assert_eq!(plain.scheme, "http");
+    }
+
+    #[test]
+    fn a_unix_connect_requires_an_exact_http_1_1_socket_path() {
+        let head = "CONNECT unix:/run/example.sock HTTP/1.1\r\n\r\n";
+        assert_eq!(
+            r(&format!("{head}payload")),
+            Route::UnixTunnel {
+                path: "/run/example.sock".into(),
+                end: head.len(),
+            }
+        );
+        for line in [
+            "CONNECT unix:relative.sock HTTP/1.1",
+            "CONNECT unix://run/example.sock HTTP/1.1",
+            "CONNECT unix:/run/../example.sock HTTP/1.1",
+            "CONNECT unix:/run/example.sock HTTP/1.0",
+            "CONNECT unix:/run/example.sock HTTP/1.1 extra",
+            "CONNECT unix:/run/example.sock",
+            "CONNECT unix:/run/bad\0name HTTP/1.1",
+        ] {
+            assert_eq!(r(&format!("{line}\r\n\r\n")), Route::Unknown, "{line}");
+        }
     }
 
     #[test]

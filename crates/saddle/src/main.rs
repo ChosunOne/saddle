@@ -1103,6 +1103,10 @@ fn check(dir: &Path, overrides: &config::Overrides) -> Result<ExitCode> {
             println!("    verify-sha256 = {}", profile.verify_sha256);
             println!("    net (HTTPS/443 ceiling) = {:?}", profile.net);
             println!("    ssh-hosts (SSH/22 ceiling) = {:?}", profile.ssh_hosts);
+            println!(
+                "    unix-sockets (outbound stream ceiling) = {:?}",
+                profile.unix_sockets
+            );
             if let Some(seconds) = profile.timeout_secs {
                 println!("    timeout-secs = {seconds}");
             }

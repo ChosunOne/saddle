@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use saddle_cap::policy::{HostPattern, valid_launch_profile_name};
+use saddle_cap::validate_unix_socket_path;
 use saddle_sandbox::launch_digest;
 use serde::Deserialize;
 
@@ -24,6 +25,7 @@ pub struct Definition {
     verify_sha256: Option<bool>,
     net: Option<Vec<String>>,
     ssh_hosts: Option<Vec<String>>,
+    unix_sockets: Option<Vec<String>>,
     timeout_secs: Option<NonZeroU32>,
 }
 
@@ -38,6 +40,7 @@ pub struct Resolved {
     pub verify_sha256: bool,
     pub net: Vec<String>,
     pub ssh_hosts: Vec<String>,
+    pub unix_sockets: Vec<String>,
     pub timeout_secs: Option<NonZeroU32>,
     pub workspace_fields: Vec<&'static str>,
 }
@@ -105,6 +108,10 @@ pub fn resolve(
                 inherited.ssh_hosts = Some(hosts);
                 source.push("ssh-hosts");
             }
+            if let Some(sockets) = fields.unix_sockets {
+                inherited.unix_sockets = Some(sockets);
+                source.push("unix-sockets");
+            }
             if let Some(timeout) = fields.timeout_secs {
                 inherited.timeout_secs = Some(timeout);
                 source.push("timeout-secs");
@@ -134,6 +141,9 @@ pub fn resolve(
             }
             if fields.ssh_hosts.is_some() {
                 source.push("ssh-hosts");
+            }
+            if fields.unix_sockets.is_some() {
+                source.push("unix-sockets");
             }
             if fields.timeout_secs.is_some() {
                 source.push("timeout-secs");
@@ -188,6 +198,7 @@ pub fn resolve(
                         .map(|host| host.to_ascii_lowercase())
                         .collect(),
                     ssh_hosts: definition.ssh_hosts.unwrap_or_default(),
+                    unix_sockets: definition.unix_sockets.unwrap_or_default(),
                     timeout_secs: definition.timeout_secs,
                     workspace_fields,
                 },
@@ -211,6 +222,13 @@ fn validate(name: &str, fields: &Definition) -> Result<()> {
         if !matches!(HostPattern::parse(host), Ok(HostPattern::Exact(_))) {
             bail!(
                 "launch-profiles.{name}.ssh-hosts needs an exact hostname or IP for SSH on port 22, got {host:?}"
+            );
+        }
+    }
+    for path in fields.unix_sockets.iter().flatten() {
+        if validate_unix_socket_path(path).is_err() {
+            bail!(
+                "launch-profiles.{name}.unix-sockets needs an exact absolute socket path, got {path:?}"
             );
         }
     }

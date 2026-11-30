@@ -1,5 +1,7 @@
 use crate::net;
 use std::io::{self, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
 use std::thread;
 
 use saddle_policy::Request;
@@ -23,10 +25,22 @@ pub struct Upstream {
     pub writer: Box<dyn Write + Send>,
 }
 
+pub struct UnixUpstream {
+    pub stream: UnixStream,
+    pub guest: UnixStream,
+}
+
 pub trait Peer {
     fn decide(&mut self, req: &Request<'_>) -> Result<(), String>;
 
     fn dial(&mut self, host: &str, port: u16) -> io::Result<Upstream>;
+
+    fn dial_unix(&mut self, _path: &str) -> io::Result<UnixUpstream> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "no Unix socket bridge",
+        ))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -48,10 +62,17 @@ pub fn serve(
         guest_write.write_all(&reply)?;
         guest_write.flush()?;
     }
+    let upstream = match plan.upstream {
+        Destination::Tcp(upstream) => upstream,
+        Destination::Unix(upstream) => {
+            relay_unix(guest_read, guest_write, &plan.first, upstream)?;
+            return Ok(outcome);
+        }
+    };
     let Upstream {
         mut reader,
         mut writer,
-    } = plan.upstream;
+    } = upstream;
     if !plan.first.is_empty() {
         writer.write_all(&plan.first)?;
         writer.flush()?;
@@ -64,9 +85,14 @@ pub fn serve(
 }
 
 struct Plan {
-    upstream: Upstream,
+    upstream: Destination,
     first: Vec<u8>,
     reply: Option<Vec<u8>>,
+}
+
+enum Destination {
+    Tcp(Upstream),
+    Unix(UnixUpstream),
 }
 
 enum Step {
@@ -169,6 +195,24 @@ fn decide_http(buf: &[u8], mode: Mode, peer: &mut dyn Peer) -> io::Result<Step> 
             }
             Ok(step)
         }
+        Route::UnixTunnel { path, end } => {
+            if mode != Mode::NamedProxy {
+                return Ok(Step::Refuse(
+                    "unix socket tunnels require a named launch proxy".into(),
+                ));
+            }
+            if let Err(why) = peer.decide(&Request::UnixConnect { path: &path }) {
+                return Ok(Step::Refuse(why));
+            }
+            match peer.dial_unix(&path) {
+                Ok(upstream) => Ok(Step::Go(Plan {
+                    upstream: Destination::Unix(upstream),
+                    first: buf[end..].to_vec(),
+                    reply: Some(b"HTTP/1.1 200 Connection Established\r\n\r\n".to_vec()),
+                })),
+                Err(e) => Ok(Step::Refuse(format!("{path}: {e}"))),
+            }
+        }
         Route::Absolute {
             target,
             head: rewritten,
@@ -203,7 +247,7 @@ fn permit(
     }
     match peer.dial(&target.host, target.port) {
         Ok(upstream) => Ok(Step::Go(Plan {
-            upstream,
+            upstream: Destination::Tcp(upstream),
             first,
             reply: None,
         })),
@@ -245,10 +289,63 @@ fn copy(from: &mut dyn Read, to: &mut dyn Write) {
     let _ = to.flush();
 }
 
+fn relay_unix(
+    guest_read: &mut (impl Read + Send),
+    guest_write: &mut (impl Write + Send),
+    first: &[u8],
+    UnixUpstream { stream, guest }: UnixUpstream,
+) -> io::Result<()> {
+    thread::scope(|s| {
+        s.spawn(|| {
+            let mut writer = &stream;
+            let result = writer
+                .write_all(first)
+                .and_then(|()| copy_bytes(guest_read, &mut writer));
+            let _ = stream.shutdown(if result.is_ok() {
+                Shutdown::Write
+            } else {
+                Shutdown::Both
+            });
+            if result.is_err() {
+                let _ = guest.shutdown(Shutdown::Both);
+            }
+        });
+        let result = copy_bytes(&mut &stream, guest_write);
+        let _ = guest.shutdown(if result.is_ok() {
+            Shutdown::Write
+        } else {
+            Shutdown::Both
+        });
+        if result.is_err() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        result
+    })
+}
+
+fn copy_bytes(from: &mut dyn Read, to: &mut dyn Write) -> io::Result<()> {
+    let mut buf = [0; 8192];
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) => return to.flush(),
+            Ok(n) => to.write_all(&buf[..n])?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[cfg(target_os = "linux")]
+    use std::mem::{size_of, zeroed};
+    #[cfg(target_os = "linux")]
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")]
+    use std::time::Duration;
 
     #[derive(Clone, Default)]
     struct Wire {
@@ -335,6 +432,9 @@ mod tests {
             {
                 self.decided.push(format!("{scheme}://{host}:{port}"));
             }
+            if let Request::UnixConnect { path } = req {
+                self.decided.push(format!("unix:{path}"));
+            }
             self.allowed.clone()
         }
 
@@ -346,6 +446,11 @@ mod tests {
                 reader: Box::new(wire.read_half()),
                 writer: Box::new(wire.write_half()),
             })
+        }
+
+        fn dial_unix(&mut self, path: &str) -> io::Result<UnixUpstream> {
+            self.dialled.push(format!("unix:{path}"));
+            Err(io::Error::other("unexpected unix dial"))
         }
     }
 
@@ -528,6 +633,117 @@ mod tests {
             assert_eq!(outcome.denials, ["test denial"]);
             assert!(reply.starts_with("HTTP/1.1 403"));
         }
+    }
+
+    #[test]
+    fn only_named_proxy_unix_connect_is_sent_to_policy() {
+        for (mode, expected) in [
+            (Mode::Proxy, false),
+            (Mode::Http, false),
+            (Mode::NamedProxy, true),
+        ] {
+            let mut peer = Fake::refusing("test denial");
+            let (outcome, reply) = run(
+                mode,
+                b"CONNECT unix:/run/example.sock HTTP/1.1\r\n\r\n",
+                &mut peer,
+            );
+            assert_eq!(
+                peer.decided,
+                if expected {
+                    vec!["unix:/run/example.sock"]
+                } else {
+                    vec![]
+                }
+            );
+            assert!(peer.dialled.is_empty());
+            assert_eq!(outcome.denials.len(), 1);
+            assert!(reply.starts_with("HTTP/1.1 403"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unix_relay_copies_payload_and_half_closes_without_forwarding_fds() {
+        fn send_fd(stream: &UnixStream, fd: &UnixStream, payload: &mut [u8]) {
+            let mut iovec = libc::iovec {
+                iov_base: payload.as_mut_ptr().cast(),
+                iov_len: payload.len(),
+            };
+            let mut control = [0usize; 8];
+            let mut msg: libc::msghdr = unsafe { zeroed() };
+            msg.msg_iov = &mut iovec;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen =
+                unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) } as usize;
+            unsafe {
+                let header = libc::CMSG_FIRSTHDR(&msg);
+                (*header).cmsg_len = libc::CMSG_LEN(size_of::<libc::c_int>() as u32) as usize;
+                (*header).cmsg_level = libc::SOL_SOCKET;
+                (*header).cmsg_type = libc::SCM_RIGHTS;
+                libc::CMSG_DATA(header)
+                    .cast::<libc::c_int>()
+                    .write_unaligned(fd.as_raw_fd());
+                assert_eq!(
+                    libc::sendmsg(stream.as_raw_fd(), &msg, 0),
+                    payload.len() as isize
+                );
+            }
+        }
+
+        fn read_only_bytes(stream: &UnixStream) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            let mut chunk = [0u8; 8];
+            loop {
+                let mut iovec = libc::iovec {
+                    iov_base: chunk.as_mut_ptr().cast(),
+                    iov_len: chunk.len(),
+                };
+                let mut msg: libc::msghdr = unsafe { zeroed() };
+                msg.msg_iov = &mut iovec;
+                msg.msg_iovlen = 1;
+                let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, 0) };
+                assert!(n >= 0, "{}", io::Error::last_os_error());
+                assert_eq!(
+                    msg.msg_flags & libc::MSG_CTRUNC,
+                    0,
+                    "ancillary data crossed the relay"
+                );
+                if n == 0 {
+                    return bytes;
+                }
+                bytes.extend_from_slice(&chunk[..n as usize]);
+            }
+        }
+
+        let (client, guest) = match UnixStream::pair() {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            other => other.unwrap(),
+        };
+        let (service, stream) = UnixStream::pair().unwrap();
+        let deadline = Some(Duration::from_secs(2));
+        client.set_read_timeout(deadline).unwrap();
+        service.set_read_timeout(deadline).unwrap();
+        guest.set_read_timeout(deadline).unwrap();
+        stream.set_read_timeout(deadline).unwrap();
+        send_fd(&client, &client, &mut b"request".to_owned());
+        client.shutdown(Shutdown::Write).unwrap();
+        thread::scope(|s| {
+            s.spawn(|| {
+                relay_unix(
+                    &mut guest.try_clone().unwrap(),
+                    &mut guest.try_clone().unwrap(),
+                    b"first:",
+                    UnixUpstream { stream, guest },
+                )
+                .unwrap()
+            });
+            assert_eq!(read_only_bytes(&service), b"first:request");
+            send_fd(&service, &service, &mut b"response".to_owned());
+            service.shutdown(Shutdown::Write).unwrap();
+            assert_eq!(read_only_bytes(&client), b"response");
+        });
     }
 
     #[test]

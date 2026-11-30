@@ -17,7 +17,7 @@ use serde_json::json;
 use tempfile::Builder;
 
 use crate::config::sandbox_overrides::resolve_missing;
-use crate::net::bridge::Bridge;
+use crate::net::bridge::{Bridge, NamedCeiling};
 use crate::session::Session;
 use crate::tools::timeout;
 use crate::{cancel, tasks};
@@ -333,17 +333,41 @@ pub fn launch(
     if let Some((key, value)) = session.host_env.iter().find(|(key, _)| key == "HOME") {
         environment.push((key.clone(), value.clone()));
     }
-    let hosts = profile.net.clone();
-    let ssh_hosts = profile.ssh_hosts.clone();
-    let net_granted = session.engine.policy().grants(who).is_some_and(|g| {
-        hosts
+    let mut ceiling = NamedCeiling {
+        https_hosts: profile.net.clone(),
+        ssh_hosts: profile.ssh_hosts.clone(),
+        unix_paths: profile.unix_sockets.iter().map(PathBuf::from).collect(),
+        ..NamedCeiling::default()
+    };
+    let grants = session.engine.policy().grants(who);
+    let unix_granted = grants.is_some_and(|g| {
+        profile
+            .unix_sockets
+            .iter()
+            .any(|path| g.unix_socket_grant(path).is_some())
+    });
+    if unix_granted {
+        ceiling.forbidden_unix_paths = protected.iter().chain(&agent_write).cloned().collect();
+        ceiling.forbidden_unix_paths.extend(claim_paths(
+            session
+                .setup
+                .launch_profiles
+                .values()
+                .flat_map(|profile| profile.write.iter().cloned())
+                .collect(),
+        )?);
+    }
+    let net_granted = grants.is_some_and(|g| {
+        ceiling
+            .https_hosts
             .iter()
             .any(|host| g.net.iter().any(|grant| grant.allows("https", host, 443)))
-            || ssh_hosts
+            || ceiling
+                .ssh_hosts
                 .iter()
                 .any(|host| g.net.iter().any(|grant| grant.allows("ssh", host, 22)))
     });
-    let mut bridge = if net_granted {
+    let mut bridge = if net_granted || unix_granted {
         let bridge =
             Bridge::start_named(dir.path()).context("starting named-launch network proxy")?;
         let proxy = format!("http://127.0.0.1:{PROXY_PORT}");
@@ -410,7 +434,7 @@ pub fn launch(
                 stop.store(true, Ordering::Relaxed);
             }
             if let Some(bridge) = bridge.as_mut() {
-                match bridge.service_bounded(session, who, Some(call), Some((&hosts, &ssh_hosts))) {
+                match bridge.service_bounded(session, who, Some(call), Some(ceiling.as_ref())) {
                     Ok(notes) => denials.extend(
                         notes
                             .into_iter()

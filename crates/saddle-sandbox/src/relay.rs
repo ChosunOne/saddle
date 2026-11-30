@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::net::TcpStream;
-use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, UdpSocket};
 use std::os::fd::RawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -143,9 +143,11 @@ fn carry(guest: TcpStream, socket: &Path, dialect: &str) -> io::Result<()> {
         s.spawn(move || {
             let mut back = back;
             let _ = io::copy(&mut from_host, &mut back);
+            let _ = back.shutdown(Shutdown::Write);
         });
         let mut guest = guest;
         let _ = io::copy(&mut guest, &mut host);
+        let _ = host.shutdown(Shutdown::Write);
     });
     Ok(())
 }

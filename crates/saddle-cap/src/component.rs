@@ -213,7 +213,8 @@ impl Interface {
     }
 }
 pub fn runtime_supports_scope(scope: Scope) -> bool {
-    Interface::all().any(|i| i.implemented() && i.requirement().mentions(scope))
+    scope == Scope::UnixSockets
+        || Interface::all().any(|i| i.implemented() && i.requirement().mentions(scope))
 }
 pub fn classify(direction: Direction, name: &str) -> Result<Interface, String> {
     let n = InterfaceName::parse(name).ok_or("not a `namespace:package/interface@version` name")?;

@@ -358,6 +358,39 @@ real paths for all profile paths (for example `/usr/bin/cat` instead of `/bin/ca
 symlink). Named launches require Linux with Landlock ABI 6; the initial-executable-only mode
 also requires seccomp user notification.
 
+### Unix sockets for named launches
+
+List each exact host socket path in both the protected grant and launch profile. Add `unix-sockets`
+to the tool's delegation (keep `net` too if the launch needs HTTPS or SSH):
+
+```toml
+[agent]
+run-binary = [{ profile = "client" }]
+unix-sockets = ["/run/example/service.sock"]
+
+[standard-tools]
+run_binary = ["run-binary", "unix-sockets"]
+
+[launch-profiles.client]
+executable = "/usr/local/bin/example-client"
+unix-sockets = ["/run/example/service.sock"]
+```
+
+The client sends `CONNECT unix:/run/example/service.sock HTTP/1.1` followed by a blank line to the
+launch proxy at `127.0.0.1:3128`. Once the proxy responds with `200`, the connection carries stream
+bytes in both directions. The client must support this transport; its own `AF_UNIX` calls remain
+blocked. This does not expose sockets to `bash`, grant `bind`/`listen`, use `net` grants, or fall back
+to direct socket access if the proxy cannot start. Paths must be absolute, without spaces, wildcards,
+`.` or `..` components, or symlinks. Put the socket outside the agent's writable roots and sandbox
+write claims. The host connects as the broker, so the service sees the broker's peer credentials;
+file descriptors and other ancillary data are not forwarded. Only grant a service whose API the
+client is meant to use.
+
+Protected permission and workspace profiles can replace or clear the grant list, or subtract an
+entry with `unix-sockets = ["-/run/example/service.sock"]`. `--revoke unix-sockets` removes the entire
+grant for one run. A protected workspace launch profile can replace or clear its socket ceiling
+independently.
+
 ## standard-tools
 
 Each shipped WASI component runs only if `[standard-tools]` selects it, and the scopes listed there

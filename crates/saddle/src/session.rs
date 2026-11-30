@@ -217,15 +217,20 @@ impl Setup {
             if (doc.contains_key("launch-profiles")
                 || doc
                     .get("agent")
-                    .and_then(|agent| agent.get("run-binary"))
+                    .and_then(|agent| {
+                        agent
+                            .get("run-binary")
+                            .or_else(|| agent.get("unix-sockets"))
+                    })
                     .is_some()
                 || doc
                     .get("plugin")
                     .and_then(toml::Value::as_table)
                     .is_some_and(|plugins| {
-                        plugins
-                            .values()
-                            .any(|plugin| plugin.get("run-binary").is_some())
+                        plugins.values().any(|plugin| {
+                            plugin.get("run-binary").is_some()
+                                || plugin.get("unix-sockets").is_some()
+                        })
                     }))
                 && !doc
                     .get("workspace")
