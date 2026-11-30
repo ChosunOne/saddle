@@ -5048,6 +5048,15 @@ sees the host as the peer; the capability is permission to contact that API, not
 what it may do. Keep the service's own authorization in force. This outbound capability does not
 implement `sim`'s approval listener or enable setuid elevation in a sandbox.
 
+**D208.** A live send between workers adds a short team-bus notice for the lead. Notices coalesce
+into a count since the last notice, without message bodies. The interactive UI shows the count
+on its next idle update or model request; the model gets it at its next request. Each sees it once independently.
+The notice alone does not start a model turn: the lead can ignore it, or use `agent` with action
+`bus` to see the recent messages. A bus read is a snapshot, never a wait, and should not be polled.
+The recipient still receives the send directly. The lead's own sends and failed sends do not add a
+notice. Saved outbox `post` (D194) is separate: it neither puts an entry on the live bus nor notifies
+anyone. Worker completion notices still wake the lead as in D195.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

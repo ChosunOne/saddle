@@ -33,6 +33,13 @@ pub struct BusMessage {
     pub text: String,
 }
 
+#[derive(Default)]
+struct Bus {
+    messages: VecDeque<BusMessage>,
+    unannounced: usize,
+    unshown: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueueState {
     Pending,
@@ -128,7 +135,7 @@ pub struct Handle {
 #[derive(Clone, Default)]
 pub struct Steering {
     shared: Arc<Mutex<BTreeMap<String, Peer>>>,
-    bus: Arc<Mutex<VecDeque<BusMessage>>>,
+    bus: Arc<Mutex<Bus>>,
     queue: Arc<Mutex<Queue>>,
 }
 
@@ -173,7 +180,7 @@ impl Steering {
     pub fn bus(&self) -> Vec<BusMessage> {
         self.bus
             .lock()
-            .map(|bus| bus.iter().cloned().collect())
+            .map(|bus| bus.messages.iter().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -320,7 +327,7 @@ impl Handle {
 
 pub struct Manager {
     shared: Arc<Mutex<BTreeMap<String, Peer>>>,
-    bus: Arc<Mutex<VecDeque<BusMessage>>>,
+    bus: Arc<Mutex<Bus>>,
     queue: Arc<Mutex<Queue>>,
     completions: Arc<Mutex<VecDeque<Completion>>>,
     dropped: Arc<Mutex<usize>>,
@@ -483,6 +490,26 @@ impl Manager {
         out
     }
 
+    pub fn bus_notice(&self, model: bool) -> Option<String> {
+        if !self.owns {
+            return None;
+        }
+        let mut bus = self.bus.lock().ok()?;
+        let count = mem::take(if model {
+            &mut bus.unannounced
+        } else {
+            &mut bus.unshown
+        });
+        let messages = match count {
+            0 => return None,
+            1 => "one new worker message".into(),
+            _ => format!("{count} new worker messages"),
+        };
+        Some(format!(
+            "{messages} on the team bus; use agent with action bus if relevant"
+        ))
+    }
+
     pub fn stop_all(&mut self) -> usize {
         if !self.owns {
             return 0;
@@ -554,13 +581,17 @@ impl Manager {
             return Err(format!("{to} has finished; start a new worker"));
         }
         if let Ok(mut bus) = self.bus.lock() {
-            bus.push_back(BusMessage {
+            bus.messages.push_back(BusMessage {
                 from: from.to_owned(),
                 to: to.to_owned(),
                 text: text.chars().take(BUS_CHARS).collect(),
             });
-            while bus.len() > BUS_MESSAGES {
-                bus.pop_front();
+            while bus.messages.len() > BUS_MESSAGES {
+                bus.messages.pop_front();
+            }
+            if !self.owns {
+                bus.unannounced = bus.unannounced.saturating_add(1);
+                bus.unshown = bus.unshown.saturating_add(1);
             }
         }
         Ok(format!("delivered to {to}"))
@@ -749,6 +780,7 @@ impl Manager {
         let Ok(bus) = self.bus.lock() else {
             return "the message bus is unavailable".into();
         };
+        let bus = &bus.messages;
         if bus.is_empty() {
             return "no messages on the team bus yet".into();
         }
@@ -1406,6 +1438,37 @@ mod tests {
             &text[..40.min(text.len())]
         );
         assert!(text.contains(" of 20 messages)"), "{text}");
+    }
+
+    #[test]
+    fn worker_sends_coalesce_into_independent_one_time_lead_bus_notices() {
+        let lead = with_peers(vec![("b", "idle", false)]);
+        let worker = lead.child();
+        assert!(lead.bus_notice(true).is_none());
+        lead.say("lead", "b", "lead already knows this").unwrap();
+        assert!(worker.say("a", "missing", "undelivered").is_err());
+        assert!(lead.bus_notice(true).is_none());
+        worker.say("a", "b", "first private payload").unwrap();
+        worker.say("a", "b", "second private payload").unwrap();
+        assert!(
+            !lead.pending(),
+            "bus traffic alone must not start a model turn"
+        );
+        assert!(worker.bus_notice(true).is_none());
+        let note = lead.bus_notice(false).unwrap();
+        assert!(note.contains("2 new worker messages"), "{note}");
+        assert!(note.contains("action bus"), "{note}");
+        assert!(!note.contains("payload"), "{note}");
+        assert!(lead.bus_notice(false).is_none());
+        assert_eq!(lead.bus_notice(true).as_deref(), Some(note.as_str()));
+        assert!(lead.bus_notice(true).is_none());
+        assert!(lead.bus_text().contains("a → b: second private payload"));
+        worker.say("a", "b", "third payload").unwrap();
+        assert!(
+            lead.bus_notice(true)
+                .unwrap()
+                .contains("one new worker message")
+        );
     }
 
     #[test]

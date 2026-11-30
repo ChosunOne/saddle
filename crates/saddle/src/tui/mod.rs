@@ -284,6 +284,9 @@ fn work(
         for note in session.team.notices(false) {
             let _ = events.send(AgentEvent::Note(note));
         }
+        if let Some(note) = session.team.bus_notice(false) {
+            let _ = events.send(AgentEvent::Note(note));
+        }
         let views = session.tasks.views();
         if views != shown_tasks {
             ui.tasks(&views);

@@ -840,6 +840,11 @@ lead is idle, in a follow-up turn of its own, the same way a finished background
 (which also says the worker is waiting) and answers with `send`, which wakes it. A stop the lead asked for is not announced, and
 an identical rest is one notice until it is read.
 
+A worker-to-worker `send` adds a short bus notice for the lead, without the message text. The UI
+shows it on its next idle update or model request, and the lead model sees it at its next request. Multiple sends
+can appear as one count. This does not start a turn on its own. Use `agent` with action `bus` only
+if the notice is relevant: it reads a snapshot and never waits for new messages. Do not poll it.
+
 The bus board shows who spoke to whom and each message in full, wrapped and scrollable; the audit
 records the target and a hash, never the words, and the full text is in the receiving conversation. Commands
 that must not overlap go on one queue per team:
@@ -870,8 +875,8 @@ sessions that have had a first prompt appear. A saved conversation is not necess
 use a distinct team label for a new run. Reads follow the sender's current branch. A rewind
 can remove a post from future reads but does not retract a copy already read by a peer.
 
-These are pull-based outboxes, not private DMs. A post does not start a turn, interrupt or
-acknowledge delivery. Reading another conversation needs workspace transcript reach; a
+These are pull-based outboxes, not private DMs. A saved `post` does not appear on the live bus,
+notify anyone, start a turn, interrupt or acknowledge delivery. Reading another conversation needs workspace transcript reach; a
 `self` grant does not become workspace reach by joining a team. Existing configurations
 are unchanged; `saddle tools --config` shows the shipped delegation entries. Budgets are
 per session, not a pooled team allowance.

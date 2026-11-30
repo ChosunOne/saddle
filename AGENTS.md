@@ -105,7 +105,9 @@ queue** (D196); tab and the arrows move through the list, enter opens one to ste
 `PgUp`/`PgDn` walk the selected transcript's turns and a board's full text, and interrupts or stops
 one turn while the rest keep running. `agent` also takes `enqueue`, `claim`,
 `finish`, `queue` and `bus`: a claimed command is run by that member's own `bash` under its own
-grants, and the queue only orders the work. `start` also takes `provider` and `model` as separate arguments — empty provider is the lead's
+grants, and the queue only orders the work. Worker-to-worker sends add a short, coalesced bus notice
+for the lead at its next model request, without starting an idle turn (D208). `bus` reads a snapshot;
+do not poll it. Saved `post` is separate and sends no notice. `start` also takes `provider` and `model` as separate arguments — empty provider is the lead's
 own, empty model is that provider's configured model, both empty keeps the lead's — and the
 worker's `status` and the page name the provider and model in force. A worker cannot send to the lead; when it comes to
 rest (idle, interrupted or failed) the lead is handed a notice naming it — mid-turn at its next

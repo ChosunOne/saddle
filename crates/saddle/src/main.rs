@@ -540,6 +540,9 @@ fn converse(
         for note in session.team.notices(false) {
             out.info(&note);
         }
+        if let Some(note) = session.team.bus_notice(false) {
+            out.info(&note);
+        }
         let line = match input.recv_timeout(Duration::from_millis(50)) {
             Ok(line) => line?,
             Err(RecvTimeoutError::Timeout) => {
