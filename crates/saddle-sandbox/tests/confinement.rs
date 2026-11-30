@@ -6,6 +6,12 @@ use std::io::Read;
 use std::io::Result;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
+#[cfg(target_os = "linux")]
+use std::os::linux::net::SocketAddrExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::net::SocketAddr;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -15,7 +21,11 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+#[cfg(target_os = "linux")]
+use saddle_cap::sandbox::NamedLaunch;
 use saddle_cap::sandbox::{SYSTEM_READ, SYSTEM_WRITE};
+#[cfg(target_os = "linux")]
+use saddle_sandbox::{EXIT_SETUP_FAILED, launch_availability};
 use saddle_sandbox::{SandboxSpec, availability, run, spawn};
 
 const PROBE: &str = "SADDLE_SANDBOX_PROBE";
@@ -34,6 +44,38 @@ fn probe() {
             writeln!(out, "{MARK}echo {}", line.unwrap()).unwrap();
             out.flush().unwrap();
         }
+        process::exit(0);
+    }
+    #[cfg(target_os = "linux")]
+    if verb == "unix-listen" {
+        let root = Path::new(arg);
+        let in_dir = root.join("listen");
+        assert_eq!(
+            UnixStream::connect(root.join("host.sock"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EPERM)
+        );
+        assert_eq!(
+            UnixListener::bind(root.join("write/outside.sock"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EACCES)
+        );
+        assert_eq!(
+            fs::write(in_dir.join("file"), b"no")
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EACCES)
+        );
+        let abstract_addr = abstract_addr(root);
+        let _abstract_listener = UnixListener::bind_addr(&abstract_addr).unwrap();
+        let listener = UnixListener::bind(in_dir.join("reply.sock")).unwrap();
+        let (mut client, _) = listener.accept().unwrap();
+        let mut byte = [0; 1];
+        client.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'?']);
+        client.write_all(b"!").unwrap();
         process::exit(0);
     }
     let result: Result<String> = match verb {
@@ -335,5 +377,99 @@ fn cancel_kills_the_command_and_its_children() {
         start.elapsed() < Duration::from_secs(3),
         "{:?}",
         start.elapsed()
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn abstract_addr(root: &Path) -> SocketAddr {
+    SocketAddr::from_abstract_name(root.as_os_str().as_bytes()).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn named_unix_listener_is_reachable_from_host_only_at_its_allowed_path() {
+    if launch_availability().is_err() {
+        return;
+    }
+    let f = Fixture::new();
+    let dir = f.granted.path().canonicalize().unwrap();
+    let listen = dir.join("listen");
+    let write = dir.join("write");
+    fs::create_dir(&listen).unwrap();
+    fs::create_dir(&write).unwrap();
+    let _host = match UnixListener::bind(dir.join("host.sock")) {
+        Ok(host) => host,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            eprintln!(
+                "unix-listen runtime test skipped: outer sandbox blocks host socket creation"
+            );
+            return;
+        }
+        Err(e) => panic!("could not create host fixture socket: {e}"),
+    };
+    let mut spec = f.spec(&format!("unix-listen:{}", dir.display()));
+    spec.read.clear();
+    spec.write = vec![write];
+    spec.named_launch = Some(NamedLaunch {
+        protected: Vec::new(),
+        agent_write: Vec::new(),
+        executable_sha256: None,
+        helpers: Vec::new(),
+        unix_listen: vec![listen.clone()],
+    });
+    let helper = Path::new(env!("CARGO_BIN_EXE_saddle-sandbox"));
+    let socket = listen.join("reply.sock");
+    let mut replied = false;
+    let output = run(
+        helper,
+        &[],
+        &spec,
+        Duration::from_secs(5),
+        8192,
+        &NEVER,
+        &mut || {
+            if !replied && let Ok(mut client) = UnixStream::connect(&socket) {
+                assert_eq!(
+                    UnixStream::connect_addr(&abstract_addr(&dir))
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::ConnectionRefused,
+                );
+                client
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                client.write_all(b"?").unwrap();
+                let mut byte = [0; 1];
+                client.read_exact(&mut byte).unwrap();
+                assert_eq!(byte, [b'!']);
+                replied = true;
+            }
+        },
+    )
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("unix-listen needs a private network namespace:") {
+        assert_eq!(output.code, Some(EXIT_SETUP_FAILED), "{output:?}");
+        assert!(!socket.exists());
+        eprintln!("unix-listen runtime test skipped: {stderr}");
+        return;
+    }
+    assert!(replied && output.code == Some(0), "{output:?}");
+
+    spec.named_launch.as_mut().unwrap().unix_listen.clear();
+    spec.env[0].1 = format!("unix:{}", dir.join("host.sock").display());
+    let output = run(
+        helper,
+        &[],
+        &spec,
+        Duration::from_secs(5),
+        8192,
+        &NEVER,
+        &mut || {},
+    )
+    .unwrap();
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("probe-result:err 1"),
+        "{output:?}"
     );
 }

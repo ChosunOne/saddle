@@ -5057,6 +5057,27 @@ The recipient still receives the send directly. The lead's own sends and failed 
 notice. Saved outbox `post` (D194) is separate: it neither puts an entry on the live bus nor notifies
 anyone. Worker completion notices still wake the lead as in D195.
 
+**D209.** `unix-listen` lets a named launch create pathname Unix stream and sequenced-packet
+listeners in existing directories selected by its protected launch profile. It is a profile
+field, not another grant or an argument: the caller must already have the exact `run-binary`
+grant. An empty list is the default. A protected workspace override can inherit, replace, or
+clear it. The kernel grants `MakeSock` on pinned, non-symlink directories and their subtrees,
+not on a future filename. No protected config/state overlap is allowed. When the list is in
+use, ordinary launch write claims no longer grant `MakeSock`; the listener list alone controls
+where socket nodes can be created. The list does not authorize ordinary file writes or unlinking.
+
+This adds a listener-only exception to D207's direct `AF_UNIX` block, not a change to ordinary
+exec. The launch must enter a private network namespace before `AF_UNIX` is enabled. Abstract
+addresses therefore remain local to the namespace; pathname listeners can be reached directly
+by host clients with normal filesystem permissions. No proxy, helper service, or socket activation
+is involved. Seccomp refuses `connect`, datagram and non-Unix sockets, addressed sends and
+ancillary-data syscalls; accepted connections use ordinary byte or packet I/O. A listening
+profile cannot also request outbound proxy access. Namespace failure refuses the launch. No
+change to execution restrictions, `no_new_privs`, tool filesystem grants, or privilege handling.
+A socket permission is not an authentication policy for its protocol: choose who can traverse
+the directory and connect, and make the application check peers as needed. Peer IDs seen
+inside the launch are relative to its user namespace: only the mapped UID and GID are available.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

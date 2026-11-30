@@ -53,6 +53,8 @@ pub struct NamedLaunch {
     pub executable_sha256: Option<[u8; 32]>,
     #[serde(default)]
     pub helpers: Vec<(PathBuf, Option<[u8; 32]>)>,
+    #[serde(default)]
+    pub unix_listen: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default)]

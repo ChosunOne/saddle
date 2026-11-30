@@ -26,6 +26,7 @@ pub struct Definition {
     net: Option<Vec<String>>,
     ssh_hosts: Option<Vec<String>>,
     unix_sockets: Option<Vec<String>>,
+    unix_listen: Option<Vec<String>>,
     timeout_secs: Option<NonZeroU32>,
 }
 
@@ -41,6 +42,7 @@ pub struct Resolved {
     pub net: Vec<String>,
     pub ssh_hosts: Vec<String>,
     pub unix_sockets: Vec<String>,
+    pub unix_listen: Vec<PathBuf>,
     pub timeout_secs: Option<NonZeroU32>,
     pub workspace_fields: Vec<&'static str>,
 }
@@ -112,6 +114,10 @@ pub fn resolve(
                 inherited.unix_sockets = Some(sockets);
                 source.push("unix-sockets");
             }
+            if let Some(dirs) = fields.unix_listen {
+                inherited.unix_listen = Some(dirs);
+                source.push("unix-listen");
+            }
             if let Some(timeout) = fields.timeout_secs {
                 inherited.timeout_secs = Some(timeout);
                 source.push("timeout-secs");
@@ -144,6 +150,9 @@ pub fn resolve(
             }
             if fields.unix_sockets.is_some() {
                 source.push("unix-sockets");
+            }
+            if fields.unix_listen.is_some() {
+                source.push("unix-listen");
             }
             if fields.timeout_secs.is_some() {
                 source.push("timeout-secs");
@@ -180,6 +189,16 @@ pub fn resolve(
                 .map(|path| check_path(path, protected))
                 .collect::<Result<_>>()
                 .with_context(|| format!("launch-profiles.{name}.helpers"))?;
+            let unix_listen: Vec<_> = definition.unix_listen.iter().flatten()
+                .map(|path| check_path(path, protected))
+                .collect::<Result<_>>()
+                .with_context(|| format!("launch-profiles.{name}.unix-listen"))?;
+            if !unix_listen.is_empty()
+                && [&definition.net, &definition.ssh_hosts, &definition.unix_sockets]
+                    .into_iter().flatten().any(|list| !list.is_empty())
+            {
+                bail!("launch-profiles.{name}.unix-listen cannot be combined with outbound network or socket lists");
+            }
             let workspace_fields = workspace_fields.remove(&name).unwrap_or_default();
             Ok((
                 name,
@@ -199,6 +218,7 @@ pub fn resolve(
                         .collect(),
                     ssh_hosts: definition.ssh_hosts.unwrap_or_default(),
                     unix_sockets: definition.unix_sockets.unwrap_or_default(),
+                    unix_listen,
                     timeout_secs: definition.timeout_secs,
                     workspace_fields,
                 },
@@ -238,6 +258,7 @@ fn validate(name: &str, fields: &Definition) -> Result<()> {
         .chain(fields.read.iter().flatten())
         .chain(fields.write.iter().flatten())
         .chain(fields.helpers.iter().flatten())
+        .chain(fields.unix_listen.iter().flatten())
     {
         expand(path).with_context(|| format!("launch-profiles.{name}"))?;
     }
@@ -315,8 +336,49 @@ impl Baselines {
 mod tests {
     use super::{Baselines, resolve};
     use std::fs;
+    use std::path::PathBuf;
     use std::slice::from_ref;
     use tempfile::tempdir;
+
+    #[test]
+    fn listener_directories_layer_and_cannot_combine_with_outbound_access() {
+        let dir = tempdir().unwrap();
+        let listen = dir.path().join("listen");
+        let other = dir.path().join("other");
+        let base =
+            format!("[server]\nexecutable = '/usr/bin/server'\nunix-listen = [{listen:?}]\n");
+        let resolve_with = |overlay: &str, protected: &[PathBuf]| {
+            resolve(
+                toml::from_str(&base).unwrap(),
+                toml::from_str(overlay).unwrap(),
+                protected,
+            )
+        };
+        assert_eq!(
+            resolve_with("", &[]).unwrap()["server"]
+                .unix_listen
+                .as_slice(),
+            from_ref(&listen)
+        );
+        let changed = resolve_with(&format!("[server]\nunix-listen = [{other:?}]"), &[]).unwrap();
+        assert_eq!(changed["server"].unix_listen, [other]);
+        assert_eq!(changed["server"].workspace_fields, ["unix-listen"]);
+        let cleared = resolve_with("[server]\nunix-listen = []", &[]).unwrap();
+        assert!(cleared["server"].unix_listen.is_empty());
+        for conflict in [
+            "net = ['example.org']",
+            "ssh-hosts = ['example.org']",
+            "unix-sockets = ['/run/host.sock']",
+        ] {
+            let error = resolve_with(&format!("[server]\n{conflict}"), &[]).unwrap_err();
+            assert!(
+                error.to_string().contains("cannot be combined"),
+                "{error:#}"
+            );
+        }
+        let error = resolve_with("", &[listen]).unwrap_err();
+        assert!(format!("{error:#}").contains("overlaps protected config/state"));
+    }
 
     #[test]
     fn launch_digest_baselines_are_opt_in_and_survive_reload() {

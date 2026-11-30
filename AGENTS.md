@@ -675,7 +675,10 @@ rather than loosening it.
   `ssh-hosts` narrows named-launch CONNECT tunnels on port 22 to exact hosts, and each tunnel
   still needs a delegated `net` grant with `scheme = "ssh"` (D192). `unix-sockets` independently
   caps outbound Unix stream tunnels at exact paths, each requiring a matching delegated grant
-  (D207). It exposes neither direct `AF_UNIX` nor listening or descriptor passing.
+  (D207). The separate `unix-listen` profile field grants socket-node creation under existing
+  directories, with Unix stream and sequenced-packet listeners in a private network namespace
+  (D209). It adds no outbound connects, descriptor passing or ordinary writes, cannot be combined
+  with outbound proxy lists, and changes neither ordinary `exec` nor `no_new_privs`.
 - **`exec` is Linux-only** and needs landlock ABI 3 as a hard requirement. A command now has a network
   of its own (D79): a user and network namespace with no route out, a relay on its loopback, and a proxy
   in this process that decides every connection with the same engine, audit log and `net` grants as

@@ -391,6 +391,30 @@ entry with `unix-sockets = ["-/run/example/service.sock"]`. `--revoke unix-socke
 grant for one run. A protected workspace launch profile can replace or clear its socket ceiling
 independently.
 
+### Listening on Unix sockets from a named launch
+
+`unix-listen` is a separate launch profile field for programs that **bind and listen** themselves:
+
+```toml
+[launch-profiles.my-server]
+executable = "/usr/local/bin/my-server"
+unix-listen = ["/run/user/1000/my-server"]
+```
+
+Create the directory first, use its real path (no symlinks), and choose its permissions for the
+host clients you want to accept. The program chooses socket filenames within the directory or
+its subdirectories; Saddle does not bind on its behalf. This permits Unix stream and
+sequenced-packet listeners, not outbound `connect()`, datagrams, or descriptor passing. It
+neither lets the program list or write ordinary files there nor remove stale socket entries;
+those operations still need the corresponding `read` or `write` claim. In a listening launch,
+a plain `write` claim cannot create sockets outside `unix-listen`.
+
+Use the existing exact `run-binary` grant for the profile; no new `[agent]` key is required.
+`unix-listen = []` clears it. It cannot be combined with nonempty `net`, `ssh-hosts`, or
+`unix-sockets` lists. A private Linux network namespace is required and setup fails if it
+cannot be created. Host clients connect to the pathname directly; sandbox privilege and
+executable restrictions are unchanged.
+
 ## standard-tools
 
 Each shipped WASI component runs only if `[standard-tools]` selects it, and the scopes listed there

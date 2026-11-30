@@ -4,13 +4,17 @@ use std::mem;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 
-pub fn enter(resolvers: &[IpAddr]) -> Result<(), String> {
+pub fn isolate() -> Result<(), String> {
     let ids = Ids {
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
     };
     user_namespace(ids)?;
-    net_namespace()?;
+    net_namespace()
+}
+
+pub fn enter(resolvers: &[IpAddr]) -> Result<(), String> {
+    isolate()?;
     raise_loopback()?;
     for ip in resolvers {
         if is_loopback(*ip) {

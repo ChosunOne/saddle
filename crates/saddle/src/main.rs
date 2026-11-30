@@ -1110,6 +1110,10 @@ fn check(dir: &Path, overrides: &config::Overrides) -> Result<ExitCode> {
                 "    unix-sockets (outbound stream ceiling) = {:?}",
                 profile.unix_sockets
             );
+            println!(
+                "    unix-listen (socket creation directories) = {:?}",
+                profile.unix_listen
+            );
             if let Some(seconds) = profile.timeout_secs {
                 println!("    timeout-secs = {seconds}");
             }

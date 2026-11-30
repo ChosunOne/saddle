@@ -241,17 +241,21 @@ pub fn launch(
     } = request;
     let request = Request::RunBinary { profile: &name };
     let decision = session.engine.decide(who, &request);
-    session.audit.decision_for_call_details(
-        who,
-        &request,
-        &decision,
-        call,
-        json!({"operation":"run-binary","allow_children":allow_children}),
-    )?;
+    let profile = session.setup.launch_profiles.get(&name);
+    let mut details = json!({"operation":"run-binary","allow_children":allow_children});
+    if decision.allow
+        && let Some(profile) = profile
+        && !profile.unix_listen.is_empty()
+    {
+        details["unix_listen"] = json!(profile.unix_listen);
+    }
+    session
+        .audit
+        .decision_for_call_details(who, &request, &decision, call, details)?;
     if !decision.allow {
         return Ok(Err(format!("denied: {}", decision.explanation)));
     }
-    let Some(profile) = session.setup.launch_profiles.get(&name) else {
+    let Some(profile) = profile else {
         return Ok(Err("denied: launch profile is undefined".into()));
     };
     if let Err(why) = launch_availability() {
@@ -405,6 +409,7 @@ pub fn launch(
             agent_write,
             executable_sha256,
             helpers,
+            unix_listen: profile.unix_listen.clone(),
         }),
     };
     let helper = env::current_exe().context("locating the saddle binary")?;

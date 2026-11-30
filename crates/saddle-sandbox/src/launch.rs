@@ -29,7 +29,10 @@ use saddle_cap::sandbox::NamedLaunch;
 use sha2::{Digest, Sha256};
 
 use crate::linux::start_network;
+use crate::namespaces::isolate;
 use crate::{SandboxError, SandboxSpec, launch_availability};
+
+const SOCK_TYPE_MASK: u64 = 0xf;
 
 const LIB_DIRS: &[&str] = &[
     "/lib",
@@ -73,14 +76,29 @@ pub(crate) fn enter(spec: &SandboxSpec, guard: &NamedLaunch) -> Result<Infallibl
         }
     }
     env::set_current_dir(&spec.cwd)?;
-    let networked = start_network(spec);
+    let listening = !guard.unix_listen.is_empty();
+    let networked = if listening {
+        if spec.net.is_some() {
+            return Err(SandboxError::Spec(
+                "unix-listen cannot use an outbound proxy".into(),
+            ));
+        }
+        isolate().map_err(|why| {
+            SandboxError::Unavailable(format!(
+                "unix-listen needs a private network namespace: {why}"
+            ))
+        })?;
+        false
+    } else {
+        start_network(spec)
+    };
     let helpers = guard
         .helpers
         .iter()
         .map(|(path, expected)| verified_executable(path, expected.as_ref(), guard))
         .collect::<Result<Vec<_>, _>>()?;
     confine_files(spec, guard, &executable, &helpers)?;
-    confine_syscalls(networked)?;
+    confine_syscalls(networked, listening)?;
     if !helpers.is_empty() {
         seal_filters()?;
         return exec(path, &executable, &argv, &envp);
@@ -379,9 +397,30 @@ fn confine_files(
                 path.display()
             )));
         };
-        let write = write & !AccessFs::Execute;
+        let mut write = write & !AccessFs::Execute;
+        if !guard.unix_listen.is_empty() {
+            write &= !AccessFs::MakeSock;
+        }
         rules = rules
             .add_rule(PathBeneath::new(pinned, write))
+            .map_err(ll)?;
+    }
+    for path in &guard.unix_listen {
+        reject_overlap(path, &guard.protected)?;
+        let pinned = open_pinned(path, false).map_err(|error| {
+            SandboxError::Spec(format!(
+                "opening unix-listen directory {}: {error}",
+                path.display()
+            ))
+        })?;
+        if !pinned.metadata()?.is_dir() {
+            return Err(SandboxError::Spec(format!(
+                "unix-listen path must be a directory: {}",
+                path.display()
+            )));
+        }
+        rules = rules
+            .add_rule(PathBeneath::new(pinned, AccessFs::MakeSock))
             .map_err(ll)?;
     }
     let status = rules.restrict_self().map_err(ll)?;
@@ -406,10 +445,48 @@ fn reject_overlap(path: &Path, forbidden: &[PathBuf]) -> Result<(), SandboxError
     Ok(())
 }
 
-fn confine_syscalls(networked: bool) -> Result<(), SandboxError> {
+fn confine_syscalls(networked: bool, listening: bool) -> Result<(), SandboxError> {
     let sc = |error: seccompiler::BackendError| SandboxError::Seccomp(error.to_string());
     let mut rules = BTreeMap::new();
-    let socket = if networked {
+    let non_unix = SeccompCondition::new(
+        0,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::Ne,
+        libc::AF_UNIX as u64,
+    )
+    .map_err(sc)?;
+    let mut socketpair = vec![SeccompRule::new(vec![non_unix]).map_err(sc)?];
+    let socket = if listening {
+        for syscall in [
+            libc::SYS_connect,
+            libc::SYS_recvmsg,
+            libc::SYS_recvmmsg,
+            libc::SYS_sendmsg,
+            libc::SYS_sendmmsg,
+        ] {
+            rules.insert(syscall, Vec::new());
+        }
+        let addressed_send =
+            SeccompCondition::new(4, SeccompCmpArgLen::Qword, SeccompCmpOp::Ne, 0).map_err(sc)?;
+        rules.insert(
+            libc::SYS_sendto,
+            vec![SeccompRule::new(vec![addressed_send]).map_err(sc)?],
+        );
+        for kind in 0..=SOCK_TYPE_MASK {
+            if kind == libc::SOCK_STREAM as u64 || kind == libc::SOCK_SEQPACKET as u64 {
+                continue;
+            }
+            let other_type = SeccompCondition::new(
+                1,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::MaskedEq(SOCK_TYPE_MASK),
+                kind,
+            )
+            .map_err(sc)?;
+            socketpair.push(SeccompRule::new(vec![other_type]).map_err(sc)?);
+        }
+        socketpair.clone()
+    } else if networked {
         vec![
             SeccompRule::new(vec![
                 SeccompCondition::new(
@@ -433,21 +510,7 @@ fn confine_syscalls(networked: bool) -> Result<(), SandboxError> {
         Vec::new()
     };
     rules.insert(libc::SYS_socket, socket);
-    rules.insert(
-        libc::SYS_socketpair,
-        vec![
-            SeccompRule::new(vec![
-                SeccompCondition::new(
-                    0,
-                    SeccompCmpArgLen::Dword,
-                    SeccompCmpOp::Ne,
-                    libc::AF_UNIX as u64,
-                )
-                .map_err(sc)?,
-            ])
-            .map_err(sc)?,
-        ],
-    );
+    rules.insert(libc::SYS_socketpair, socketpair);
     for syscall in [
         libc::SYS_io_uring_setup,
         libc::SYS_io_uring_enter,
@@ -636,6 +699,7 @@ mod tests {
             agent_write: vec![],
             executable_sha256: Some(expected),
             helpers: vec![],
+            unix_listen: vec![],
         };
         verified_executable(&path, Some(&expected), &guard).unwrap();
         fs::write(&path, b"\x7fELF-modified").unwrap();
