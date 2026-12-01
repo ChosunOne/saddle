@@ -27,6 +27,7 @@ use saddle_wit::precompile_component;
 use saddle_wit::saddle::host::ask::{self, Host as AskHost, Outcome as AskOutcome, Question};
 use saddle_wit::saddle::host::budgets::{self as budgets_interface, Host as BudgetsHost};
 use saddle_wit::saddle::host::context_contribute::{self, Contribution, Host as ContextHost};
+use saddle_wit::saddle::host::decisions::{self, Host as DecisionsHost};
 use saddle_wit::saddle::host::diagnostics::{self, Host as DiagnosticsHost};
 use saddle_wit::saddle::host::exec::{self, Command, Host as ExecHost, Reply as ExecReply};
 use saddle_wit::saddle::host::exec_tasks::{self, Host as TasksHost, Task};
@@ -178,6 +179,7 @@ pub enum Service {
     PersistApply(Vec<PersistChange>),
     Worker(WorkerOperation),
     Model(ModelRequest),
+    Decision(String),
     PublishPanel(Panel),
     ClearPanel,
 }
@@ -187,6 +189,7 @@ pub enum ServiceReply {
     Value(Option<Vec<u8>>),
     Applied(bool),
     Model(ModelReply),
+    Decision(String),
     Unit,
 }
 
@@ -531,6 +534,18 @@ impl<H: HostServices> ModelHost for State<H> {
     ) -> Result<Result<ModelReply, String>, wasmtime::Error> {
         trap_body(|| match self.service(Service::Model(request))? {
             Ok(ServiceReply::Model(value)) => Ok(Ok(value)),
+            Err(why) => Ok(Err(why)),
+            _ => Err(anyhow!("wrong typed extension reply")),
+        })
+    }
+}
+impl<H: HostServices> DecisionsHost for State<H> {
+    fn evaluate(
+        &mut self,
+        request_json: String,
+    ) -> Result<Result<String, String>, wasmtime::Error> {
+        trap_body(|| match self.service(Service::Decision(request_json))? {
+            Ok(ServiceReply::Decision(value)) => Ok(Ok(value)),
             Err(why) => Ok(Err(why)),
             _ => Err(anyhow!("wrong typed extension reply")),
         })
@@ -1496,6 +1511,9 @@ fn bind_host<H: HostServices>(
         HostInterface::Workers => workers::add_to_linker::<_, HasSelf<_>>(linker, |state| state),
         HostInterface::ModelInvoke => {
             model_invoke::add_to_linker::<_, HasSelf<_>>(linker, |state| state)
+        }
+        HostInterface::Decisions => {
+            decisions::add_to_linker::<_, HasSelf<_>>(linker, |state| state)
         }
         HostInterface::Ui => ui::add_to_linker::<_, HasSelf<_>>(linker, |state| state),
         HostInterface::Ask => ask::add_to_linker::<_, HasSelf<_>>(linker, |state| state),

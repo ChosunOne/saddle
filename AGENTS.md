@@ -79,11 +79,12 @@ intercepts `__sandbox` before clap parses anything — that is the helper proces
 first in `main`.
 
 `saddle decide` (D216) sends explicitly supplied stdin JSON to the OpenAI API-key provider's
-`/decisions` endpoint and prints the JSON result. It is not a model-selectable tool, does not open
-a workspace session, and does not change the conversational provider or act on the answers.
+`/decisions` endpoint and prints the JSON result without opening a session. The separately selected
+shipped `decide` tool (D217) sends only explicit text and questions through that endpoint. It
+requires delegated `model-invoke` authority and does not switch models or act on the answers.
 
 The ordinary tool names are `read`, `write`, `edit`, `patch`, `ls`, `find`, `grep`, `bash`, `run_binary`, `tasks`,
-`fetch`, `websearch`, `agent`, `swarm`, `session_query`, `config_help`, `plugin_help`, `saddle_check` and `ask` (`tools::NAMES`); each runs a
+`fetch`, `websearch`, `agent`, `swarm`, `decide`, `session_query`, `config_help`, `plugin_help`, `saddle_check` and `ask` (`tools::NAMES`); each runs a
 shipped WASI component chosen by the protected `[standard-tools]` table, and the binary holds no native implementation of any
 of them (D146, D147). `config_help` is `docs/settings.md` compiled into a guest that imports only the
 budgets snapshot, so its entry delegates no scope: `config_help = []` (D171); `plugin_help` is

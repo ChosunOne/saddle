@@ -132,6 +132,7 @@ catalogue!(HostInterface {
     ContextContribute => ("saddle:host/context-contribute", Requirement::Scope(Scope::ContextContribute), true),
     Workers => ("saddle:host/workers", Requirement::Scope(Scope::Tool), true),
     ModelInvoke => ("saddle:host/model-invoke", Requirement::Scope(Scope::ModelInvoke), true),
+    Decisions => ("saddle:host/decisions", Requirement::Scope(Scope::ModelInvoke), true),
     Ask => ("saddle:host/ask", Requirement::Scope(Scope::Tool), true),
     Diagnostics => ("saddle:host/diagnostics", Requirement::PinnedTool("standard-saddle-check"), true),
     Widgets => ("saddle:widgets/types", Requirement::Ambient, true),
@@ -455,6 +456,15 @@ mod tests {
         .unwrap();
         assert_eq!(checked.imports, [Interface::Wasi(WasiInterface::IoError)]);
         assert!(checked.exports.is_empty());
+    }
+
+    #[test]
+    fn decisions_import_requires_model_invoke_scope() {
+        let imports = ["saddle:host/decisions@0.1.0"];
+        let refusal = check_component(&BTreeSet::from([Scope::Tool]), imports, []).unwrap_err();
+        assert!(refusal[0].reason.contains("`model-invoke`"));
+        let checked = check_component(&BTreeSet::from([Scope::ModelInvoke]), imports, []).unwrap();
+        assert_eq!(checked.imports, [Interface::Host(HostInterface::Decisions)]);
     }
 
     #[test]

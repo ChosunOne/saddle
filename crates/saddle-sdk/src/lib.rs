@@ -11,6 +11,7 @@ wit_bindgen::generate!({
 });
 
 pub use exports::saddle::plugin::tool::{Definition, Guest as Tool, Output};
+pub use saddle::host::decisions;
 pub use saddle::host::diagnostics;
 pub use saddle::host::exec::{Command, Reply as ExecReply, run as execute};
 pub use saddle::host::exec_tasks::{

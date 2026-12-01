@@ -385,13 +385,17 @@ fn decision_input(env: &Env, input: &str) -> Output {
     child.wait_with_output().unwrap()
 }
 
-fn decision_env(base: &str) -> Env {
-    let env = Env::new(Api::Openai, base);
+fn configure_decisions_provider(env: &Env, base: &str, key_env: &str) {
     let path = env.xdg.path().join("config/saddle/config.toml");
     let config = fs::read_to_string(&path).unwrap();
     fs::write(path, format!(
-        "{config}\n[providers.openai]\nbase-url = \"{base}/v1/\"\napi-key-env = \"SADDLE_TEST_KEY\"\nmodel = \"ignored-chat-model\"\n"
+        "{config}\n[providers.openai]\nbase-url = \"{base}/v1/\"\napi-key-env = \"{key_env}\"\nmodel = \"ignored-chat-model\"\n"
     )).unwrap();
+}
+
+fn decision_env(base: &str) -> Env {
+    let env = Env::new(Api::Openai, base);
+    configure_decisions_provider(&env, base, "SADDLE_TEST_KEY");
     env
 }
 
@@ -480,6 +484,172 @@ fn decisions_report_input_and_provider_errors_without_retrying() {
         serde_json::from_str::<Value>(body).unwrap()["model"],
         "explicit-model"
     );
+}
+
+#[test]
+fn shipped_decide_requires_opt_in_and_a_model_invoke_budget() {
+    let input = json!({
+        "input": "A customer reports two charges of $25 for one order.",
+        "questions": [
+            {"type":"choice", "name":"area", "instructions":"Which area?",
+             "choices":[{"value":"billing"}, {"value":"other"}]},
+            {"type":"score", "name":"severity", "instructions":"How severe?",
+             "levels":[{"label":"low"}, {"label":"high"}]},
+            {"type":"predicate", "name":"refund", "instructions":"Is a refund authorized?"}
+        ]
+    });
+    let response = json!({
+        "model": "gpt-6-luna",
+        "answers": [
+            {"type":"choice", "name":"area", "choice":"billing", "confidence":0.95,
+             "probabilities":[{"value":"billing", "probability":0.95}, {"value":"other", "probability":0.05}]},
+            {"type":"score", "name":"severity", "score":0.8, "confidence":0.85},
+            {"type":"refusal", "name":"refund", "refusal":"Insufficient evidence"}
+        ],
+        "usage": {"input_tokens":42}
+    });
+    let decisions = HttpServer::new(vec![http_reply(200, "", &response.to_string())]);
+    let mut replies = vec![sse_response(&openai_sse("No tool configured.", &[]))];
+    for id in ["low-budget", "allowed", "revoked"] {
+        replies.push(sse_response(&openai_sse(
+            "",
+            &[(id, "decide", input.clone())],
+        )));
+        replies.push(sse_response(&openai_sse("Done.", &[])));
+    }
+    let (base, chat) = serve(replies);
+    let env = Env::new(Api::Openai, &base);
+    configure_decisions_provider(&env, &decisions.url, "SADDLE_TEST_DECISIONS_KEY");
+    let grant = "[agent]\nmodel-invoke = { tokens-per-session = 100000 }\n";
+    env.write_override(grant);
+
+    let mut child = env
+        .command(&["run", "--json"])
+        .env("SADDLE_TEST_DECISIONS_KEY", "decisions-secret")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let wait_for = |count| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while chat.lock().unwrap().len() < count {
+            assert!(
+                Instant::now() < deadline,
+                "expected {count} mock chat requests"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    child.stdin.as_mut().unwrap().write_all(b"first\n").unwrap();
+    wait_for(1);
+    assert!(decisions.seen.lock().unwrap().is_empty());
+
+    let path = env.xdg.path().join("config/saddle/config.toml");
+    let mut config: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    config["standard-tools"].as_table_mut().unwrap().insert(
+        "decide".into(),
+        toml::Value::Array(vec!["model-invoke".into()]),
+    );
+    fs::write(path, toml::to_string(&config).unwrap()).unwrap();
+    env.write_override("[agent]\nmodel-invoke = { tokens-per-session = 1 }\n");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"/reload\ntry with one token\n")
+        .unwrap();
+    wait_for(3);
+    assert!(decisions.seen.lock().unwrap().is_empty());
+
+    env.write_override(grant);
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"/reload\ntry with the grant\n")
+        .unwrap();
+    wait_for(5);
+    assert_eq!(decisions.seen.lock().unwrap().len(), 1);
+
+    env.write_override("");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/reload\ntry after revocation\n/quit\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+
+    let chat = chat.lock().unwrap();
+    assert_eq!(chat.len(), 7);
+    let advertised = |turn: usize| {
+        assert_eq!(chat[turn].body["model"], "mock-model");
+        chat[turn].body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "decide")
+    };
+    assert!(!advertised(0), "a model grant must not opt in to decide");
+    assert!(advertised(1));
+    assert!(advertised(3));
+    let low_budget = result_text(&chat[2].body, "low-budget");
+    assert!(
+        low_budget.contains("model token budget exceeded"),
+        "{low_budget}"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(result_text(&chat[4].body, "allowed")).unwrap(),
+        response
+    );
+    let statuses: Vec<_> = text(&out.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["type"] == "result")
+        .map(|event| event["ok"].as_bool().unwrap())
+        .collect();
+    assert_eq!(
+        statuses,
+        [false, true, false],
+        "low-budget, allowed, revoked"
+    );
+
+    let seen = decisions.seen.lock().unwrap();
+    let [wire] = seen.as_slice() else {
+        panic!("expected exactly one Decisions request: {seen:?}");
+    };
+    let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+    let head = head.to_ascii_lowercase();
+    assert!(
+        head.starts_with("post /v1/decisions http/1.1\r\n"),
+        "{head}"
+    );
+    assert!(
+        head.lines()
+            .any(|line| line == "authorization: bearer decisions-secret"),
+        "{head}"
+    );
+    assert!(
+        head.lines()
+            .any(|line| line == "content-type: application/json"),
+        "{head}"
+    );
+    let mut expected = input;
+    expected["model"] = json!("gpt-6-luna");
+    assert_eq!(serde_json::from_str::<Value>(body).unwrap(), expected);
+
+    let artifact = saddle_standard::artifact("decide").unwrap();
+    let rows = records(&env.audit_log());
+    let principal = format!("plugin.{}", artifact.id);
+    assert!(rows.iter().any(|row| row["principal"] == principal
+        && row["args"]["operation"] == "load"
+        && row["args"]["sha256"] == artifact.sha256
+        && row["allow"] == true));
+    assert!(rows.iter().any(|row| row["principal"] == principal
+        && row["args"]["operation"] == "decide-complete"
+        && row["args"]["usage"]["input"] == 42));
 }
 
 fn strings(v: &Value, out: &mut String) {

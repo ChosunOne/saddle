@@ -1,3 +1,4 @@
+mod decisions;
 mod model;
 pub use model::Used as ModelUsage;
 pub mod panel;
@@ -53,7 +54,7 @@ pub fn scope(service: &Service) -> Scope {
     match service {
         Service::Contribute(_) => Scope::ContextContribute,
         Service::PersistGet(_) | Service::PersistApply(_) => Scope::Persist,
-        Service::Model(_) | Service::Worker(_) => Scope::ModelInvoke,
+        Service::Model(_) | Service::Worker(_) | Service::Decision(_) => Scope::ModelInvoke,
         Service::PublishPanel(_) | Service::ClearPanel => Scope::Ui,
     }
 }
@@ -76,6 +77,10 @@ pub fn execute(
         ),
         Service::Worker(op) => ("worker", team::arguments(op)),
         Service::Model(_) => ("invoke", json!({})),
+        Service::Decision(input) => (
+            "decide",
+            json!({"input_bytes":input.len(),"input_sha256":sha256_hex(input.as_bytes())}),
+        ),
         Service::PublishPanel(_) => ("publish", json!({})),
         Service::ClearPanel => ("clear", json!({})),
     };
@@ -84,13 +89,23 @@ pub fn execute(
         operation,
         arguments: &arguments,
     };
-    let mut decision = if matches!(service, Service::Model(_) | Service::Worker(_)) {
+    let mut decision = if matches!(
+        service,
+        Service::Model(_) | Service::Worker(_) | Service::Decision(_)
+    ) {
         session
             .engine
             .decide(who, &Request::ModelInvoke { tokens: 0 })
     } else {
         session.engine.decide(who, &request)
     };
+    if matches!(service, Service::Decision(_))
+        && (!matches!(who, Principal::Plugin(id) if id.as_str() == "standard-decide")
+            || !session.setup.standard_tools.contains_key("decide"))
+    {
+        decision.allow = false;
+        decision.explanation = "only the shipped decide tool can evaluate decisions".into();
+    }
     if !invoking || cancel::requested() || Instant::now() >= deadline || timeout::expired() {
         decision.allow = false;
         decision.explanation =
@@ -116,6 +131,10 @@ pub fn execute(
         }
         Service::Model(request) => model::invoke(session, who, &origin.call_id, request, deadline)
             .map(|result| result.map(ServiceReply::Model)),
+        Service::Decision(input) => {
+            decisions::evaluate(session, who, &origin.call_id, &input, deadline)
+                .map(|result| result.map(ServiceReply::Decision))
+        }
         Service::PublishPanel(value) => {
             match panel::validate(&origin.principal, value, &session.setup.tool_limits) {
                 Ok(panel) => {

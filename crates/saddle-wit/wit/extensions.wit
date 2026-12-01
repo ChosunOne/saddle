@@ -24,6 +24,10 @@ interface model-invoke {
     invoke: func(request: request) -> result<reply, string>;
 }
 
+interface decisions {
+    evaluate: func(request-json: string) -> result<string, string>;
+}
+
 interface ui {
     use saddle:widgets/types@0.1.0.{panel};
     publish: func(panel: panel) -> result<_, string>;

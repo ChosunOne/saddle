@@ -30,6 +30,7 @@ const NAMES: &[&str] = &[
     "plugin_help",
     "ask",
     "saddle_check",
+    "decide",
 ];
 
 const EXAMPLES: &[&str] = &["reader", "hooks", "event_listener", "features"];

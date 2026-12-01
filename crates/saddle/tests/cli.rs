@@ -519,7 +519,7 @@ fn ask_reaches_a_person_and_says_when_there_is_none() {
 }
 
 #[test]
-fn first_run_includes_and_enables_shipped_tools_without_manual_configuration() {
+fn first_run_enables_default_shipped_tools_without_manual_configuration() {
     let env = Env::new();
     fs::remove_file(env.policy_path()).unwrap();
     let (ok, text) = env.tool("read", serde_json::json!({"path":"README"}));
@@ -530,7 +530,7 @@ fn first_run_includes_and_enables_shipped_tools_without_manual_configuration() {
     assert_eq!(config["standard-tools"], recommended["standard-tools"]);
     assert_eq!(
         config["standard-tools"].as_table().unwrap().len(),
-        saddle_standard::ARTIFACTS.len()
+        saddle_standard::ARTIFACTS.len() - 1
     );
     assert!(config["agent"].get("net").is_none());
 
@@ -538,6 +538,11 @@ fn first_run_includes_and_enables_shipped_tools_without_manual_configuration() {
     assert!(listing.status.success(), "{}", stderr(&listing));
     let listing = String::from_utf8_lossy(&listing.stdout);
     for artifact in saddle_standard::ARTIFACTS {
+        if artifact.name == "decide" {
+            assert!(config["standard-tools"].get(artifact.name).is_none());
+            assert!(!listing.contains(artifact.id), "{listing}");
+            continue;
+        }
         assert!(config["standard-tools"].get(artifact.name).is_some());
         let status = if matches!(artifact.name, "fetch" | "websearch" | "run_binary") {
             "standard tool unavailable:"
@@ -566,8 +571,9 @@ fn shipped_tool_inventory_and_delegation_template_do_not_modify_existing_config(
     let config: toml::Table = String::from_utf8_lossy(&template.stdout).parse().unwrap();
     assert_eq!(
         config["standard-tools"].as_table().unwrap().len(),
-        saddle_standard::ARTIFACTS.len()
+        saddle_standard::ARTIFACTS.len() - 1
     );
+    assert!(config["standard-tools"].get("decide").is_none());
     assert_eq!(fs::read(env.policy_path()).unwrap(), before);
 }
 

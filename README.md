@@ -75,6 +75,14 @@ values, and usage. Check those answers before acting on them; Saddle does not ru
 agent sessions based on the response. If you override `base-url` in `[providers.openai]`, the
 command uses that endpoint instead and it must support `/decisions`.
 
+To make `decide` available to an agent, add `decide = ["model-invoke"]` to the existing
+`[standard-tools]` table in your protected `config.toml`. The session also needs an agent
+`model-invoke` grant. Start a new session or reload the configuration. The agent tool accepts
+text and predicate, choice, or score questions; it sends only those arguments, not the session
+transcript. It uses the OpenAI API key even when the agent chats through another provider.
+Calls count against the session's model token budget. If the grant has a `cost-per-session`
+ceiling, the tool refuses the call because it cannot estimate the Decisions API price.
+
 ## Configure
 
 Grants live in protected configuration, **never in the checkout** — a sandboxed command can write

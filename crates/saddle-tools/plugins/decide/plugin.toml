@@ -1,0 +1,4 @@
+id = "decide"
+version = "0.1.0"
+component = "decide.component.wasm"
+scopes = ["tool", "model-invoke"]

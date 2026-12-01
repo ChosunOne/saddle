@@ -99,3 +99,7 @@ crate-type = ["cdylib"]
 [[example]]
 name = "saddle_check"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "decide"
+crate-type = ["cdylib"]

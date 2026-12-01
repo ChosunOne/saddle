@@ -1,6 +1,8 @@
 pub mod ask;
 pub mod bash;
 pub mod config_help;
+#[cfg(any(target_arch = "wasm32", test))]
+pub mod decide;
 mod diff;
 pub mod fetch;
 pub mod listing;

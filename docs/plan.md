@@ -5147,6 +5147,22 @@ resolution (environment before saved login), never the ChatGPT subscription cred
 request has a 60-second deadline, no redirects or retries, and an 8 MiB response limit; stdin is
 limited to 64 MiB.
 
+**D217.** The shipped `decide` tool is an opt-in way for an agent to query OpenAI Decisions. It
+requires an explicit `decide = ["model-invoke"]` entry under protected `[standard-tools]` and the
+agent's current `model-invoke` grant; neither a worker grant by itself nor general `net` access
+enables it. The `saddle:host/decisions` adapter additionally checks the shipped tool's identity.
+Only text evidence and bounded predicate, choice, and score questions are accepted. The model is
+`gpt-6-luna`; guests cannot choose an endpoint, credentials, or remotely fetched input, and the
+host never attaches the session transcript or runs an action based on the result. The existing
+protected OpenAI API-key provider supplies the endpoint and authentication, independently of the
+session's chat provider. Results are bounded JSON including refusals and usage. Admission uses the
+same parent/plugin token ledger as explicit model calls, reserving serialized input bytes plus
+framing and settling from provider-reported usage. Unmetered/failed calls retain the reservation;
+cost-ceiling grants refuse admission because no Decisions price estimate is available. Audit records
+include the principal, call id, input length/hash and admission/usage, not evidence or credentials.
+The request inherits the tool deadline, sends once without redirects or retries, and never assumes
+local cancellation can recall remote processing. The standalone CLI keeps its full JSON surface.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |
