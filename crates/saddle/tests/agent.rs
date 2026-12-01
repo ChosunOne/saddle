@@ -1068,6 +1068,8 @@ fn a_one_shot_run_waits_for_a_task_it_will_be_woken_by() {
         1 => {
             let started = result_text(body, "start");
             assert!(started.contains("will be resumed"), "{started}");
+            assert!(started.contains("end your turn now"), "{started}");
+            assert!(started.contains("Do not poll or call wait"), "{started}");
             sse_response(&openai_sse("started", &[]))
         }
         2 => {
@@ -1174,6 +1176,7 @@ fn a_declined_wake_ends_the_run_and_wait_arms_one_later() {
         2 => {
             let armed = result_text(body, "armed");
             assert!(armed.contains("armed:"), "{armed}");
+            assert!(armed.contains("end your turn now"), "{armed}");
             sse_response(&openai_sse("started", &[]))
         }
         3 => {

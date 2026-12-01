@@ -117,8 +117,10 @@ launch is `bash` with `background: true`:
 {"command":"cargo nextest run", "background":true, "timeout_secs":300}
 ```
 
-It returns a task id promptly. Continue working with file tools, then inspect or cancel the task with
-`tasks` — every call in the next block is a `tasks` call:
+It returns a task id promptly. With wake enabled, do independent work if useful; otherwise end
+your turn. Do not poll or call `wait`. Saddle starts a follow-up turn when the task finishes if
+you are idle. After the completion notice, read the result with `tasks` action `status`. You can
+also list or cancel tasks if needed:
 
 ```json
 {"action":"status", "task_id":"task-<id>"}
@@ -126,9 +128,8 @@ It returns a task id promptly. Continue working with file tools, then inspect or
 {"action":"cancel", "task_id":"task-<id>"}
 ```
 
-The completion of a task started here **resumes the agent**, so the work it began does not have to be
-polled: `background: true, "wake": false` declines that, and `tasks`' `action: "wait"` arms a task
-later (D174):
+`background: true, "wake": false` opts out of resumption. Call `tasks` with `action: "wait"`
+once only if you want to arm that wake later (D174):
 
 ```json
 {"action":"wait", "task_id":"task-<id>"}

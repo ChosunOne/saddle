@@ -193,7 +193,9 @@ existing `exec` grant, and a task is held by the principal that asked — the ag
 `standard-*` tool started it, so `bash` and `tasks` are one holder (D182). A task's completion
 resumes the agent unless the launch said `wake: false`, and `tasks` `action: "wait"` arms one
 later — `exec-tasks.set-wake`, additive, authorized and audited like inspect and cancel (D174). `wait` answers at once and never blocks the call, and a one-shot `saddle run` waits for a
-task it will be woken by instead of exiting and killing it (D174). A call that runs no command names
+task it will be woken by instead of exiting and killing it (D174). With wake enabled, do independent
+work or end your turn; do not poll or call `wait`. After the completion notice, use `status` to read
+the output. A call that runs no command names
 its action and task in the transcript's header — `$ status task-7f3a` — because the header is the
 call's detail and a poll has no command to show (D181).
 D159 keeps running task launch blocks on the theme's pending background with a spinner and updates

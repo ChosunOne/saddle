@@ -4366,6 +4366,8 @@ is.
   belongs to the session, so no tool call blocks on a command and the model keeps working while it
   runs. The follow-up carries the same host-owned notification as before (D159) — an id and a state,
   never the command's output — and the model reads the output through `status`.
+  Tool guidance tells the model to do independent work or end its turn rather than polling or
+  calling `wait` on a task already set to wake. Read `status` after the completion notice.
 - **One-shot runs stay open for it.** `saddle run` has no idle tick, so before this a background task
   was killed by the process leaving. A run now services the session until every task that will wake
   the agent has finished, runs the follow-up turn, and repeats while the conversation leaves more of

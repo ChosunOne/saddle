@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 #[cfg(target_arch = "wasm32")]
-use crate::bash::{format_task, state};
+use crate::bash::{WAKE_INSTRUCTIONS, format_task, state};
 
 pub struct Tasks;
 
@@ -48,11 +48,12 @@ fn invoke_task(args: Arguments) -> Result<(String, bool), String> {
             let id = args.task_id.ok_or("wait requires task_id")?;
             let task = wake_task(&id, true)?;
             let mut text = format_task(&task);
-            text.push_str(if task.running {
-                "\narmed: the session will be resumed when this finishes; the notification carries no output, so read it with action: status"
+            if task.running {
+                text.push_str("\nwake armed:");
+                text.push_str(WAKE_INSTRUCTIONS);
             } else {
-                "\nit has already finished, so there is nothing to wait for; its output is above"
-            });
+                text.push_str("\nit has already finished, so there is nothing to wait for; its output is above");
+            }
             Ok((text, true))
         }
         Action::Status | Action::Cancel => {
@@ -78,17 +79,14 @@ impl Tool for Tasks {
     fn describe() -> Definition {
         Definition {
             name: "tasks".into(),
-            description: "report on, stop or wait for a background task that bash started with \
-                          background=true. Every task id is the session's, and it is held by the \
-                          principal that started it, so another plugin cannot read or cancel it. \
-                          action=status says how it stands (running, \
-                          or finished with its exit code) and shows the bounded output so far; a \
-                          finished task keeps answering until the session drops the record. \
-                          action=list names every task of this session with how each stands, and \
-                          carries no output. action=cancel stops the process group and answers with \
-                          the ending, waiting a moment for it to be reaped. action=wait arms the \
-                          session to be resumed when the task finishes, or says it already has. \
-                          Anything this reports is bounded by the exec budgets."
+            description: "manage background tasks started by bash. With wake enabled (the default), \
+                          do independent work or end your turn; do not poll. Saddle resumes you at \
+                          completion. Then call action=status for the exit status and bounded output. \
+                          action=wait is nonblocking: use it once to enable a wake for a running task \
+                          started with wake=false, then end your turn if you have no independent work. \
+                          action=list shows tasks and states without output. action=cancel stops the \
+                          process group and briefly waits for cleanup. Only the task's owning principal \
+                          can access it; finished results remain available until evicted."
                 .into(),
             input_schema: json!({
                 "type": "object",

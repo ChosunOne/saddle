@@ -52,13 +52,18 @@ fn invoke_task(args: Arguments) -> Result<(String, bool), String> {
     let started = start_task(&request)?;
     let task = wake_task(&started.id, wake)?;
     let mut text = format_task(&task);
-    text.push_str(if wake {
-        "\nthe session will be resumed when this finishes; read it with the tasks tool (action: status)"
-    } else {
-        "\nthe session will not be resumed when this finishes; arm it with the tasks tool (action: wait) or read it with action: status"
-    });
+    if task.running {
+        text.push_str(if wake {
+            WAKE_INSTRUCTIONS
+        } else {
+            "\nthe session will not be resumed when this finishes. To request a wake, call tasks with action: wait once."
+        });
+    }
     Ok((text, true))
 }
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) const WAKE_INSTRUCTIONS: &str = "\nthe session will be resumed when this finishes. Do independent work if useful; otherwise end your turn now. Do not poll or call wait. After the completion notice, use tasks with action: status to read the result.";
 
 pub fn format_reply(reply: &ExecReply) -> (String, bool) {
     let text = render(reply, true);
@@ -126,7 +131,7 @@ impl Tool for Bash {
     fn describe() -> Definition {
         Definition {
             name:"bash".into(),
-            description:"run sh -c in the workspace through the delegated exec sandbox. Filesystem/environment/net reach comes from this plugin's runtime grants and protected sandbox configuration, not the agent's broader grants; network uses the policy proxy or falls back to none. background=true starts a session-owned task and returns its id promptly; the tasks tool then reports, stops or waits on it, and the session resumes you when it finishes unless wake=false, so you can do other work meanwhile. Independent commands can overlap; wait for tasks before running commands that use the same outputs or modify the same files. Tasks stop on session exit/reload. Timeout bounds the task lifetime, never raises grants or configured limits. Capture is bounded per stream; presentation is host-configurable. Cancellation kills the process group.".into(),
+            description:"run sh -c through the delegated exec sandbox. Filesystem, environment and network reach come from this plugin's runtime grants and protected sandbox settings; network uses the policy proxy or falls back to none. background=true returns a session-owned task id promptly. With wake enabled (the default), do independent work or end your turn now. Do not poll or call tasks.wait: Saddle resumes you at completion. Then call tasks with action=status for the result. Do not launch dependent commands or commands that edit the same files before completion. Tasks stop on session exit/reload. Timeout bounds task lifetime without raising grants or limits. Capture is bounded per stream. Cancellation kills the process group.".into(),
             input_schema:json!({"type":"object","properties":{"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1},"background":{"type":"boolean"},"wake":{"type":"boolean","description":"with background: whether the session resumes you when the task finishes (default true)"}},"required":["command"],"additionalProperties":false}).to_string(),
         }
     }
