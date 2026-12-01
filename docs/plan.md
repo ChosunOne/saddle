@@ -5133,6 +5133,18 @@ five lines of the preview; ctrl+o expands it. The final tool result replaces the
 than appending a duplicate. Previews are human-only and transient: no extra model messages, saved
 transcript entries, or changes to launch authority. Programs must flush their own buffered output.
 
+**D216.** `saddle decide` is a standalone user command for OpenAI's non-streaming Decisions API,
+not a conversation provider, an agent tool, or an automatic routing step. It takes the API's JSON
+request on stdin, defaults only a missing `model` to `gpt-6-luna`, and leaves question-specific
+validation and semantics to the provider. It writes the complete JSON result to stdout, preserving
+typed answers, probabilities, refusals, and usage without treating an individual refusal as a
+request failure. Transport, HTTP, and malformed response errors use stderr and the normal CLI
+failure status. It does not open a workspace session, read workspace evidence, or record a turn.
+It uses the protected `[providers.openai]` endpoint and API-key settings with the existing key
+resolution (environment before saved login), never the ChatGPT subscription credential. The HTTP
+request has a 60-second deadline, no redirects or retries, and an 8 MiB response limit; stdin is
+limited to 64 MiB.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

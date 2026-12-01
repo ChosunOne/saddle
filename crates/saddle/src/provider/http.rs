@@ -816,7 +816,7 @@ fn backoff(attempt: u32, retry_after: Option<u64>) -> Duration {
     Duration::from_secs(secs)
 }
 
-fn error_message(text: &str) -> String {
+pub(super) fn error_message(text: &str) -> String {
     let parsed: Option<Value> = serde_json::from_str(text).ok();
     let message = parsed.as_ref().and_then(|v| {
         let direct = v["error"]["message"]

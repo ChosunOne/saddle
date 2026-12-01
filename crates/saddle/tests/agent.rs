@@ -368,6 +368,120 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+fn decision_input(env: &Env, input: &str) -> Output {
+    let mut child = env
+        .command(&["decide"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn decision_env(base: &str) -> Env {
+    let env = Env::new(Api::Openai, base);
+    let path = env.xdg.path().join("config/saddle/config.toml");
+    let config = fs::read_to_string(&path).unwrap();
+    fs::write(path, format!(
+        "{config}\n[providers.openai]\nbase-url = \"{base}/v1/\"\napi-key-env = \"SADDLE_TEST_KEY\"\nmodel = \"ignored-chat-model\"\n"
+    )).unwrap();
+    env
+}
+
+#[test]
+fn decisions_send_one_json_request_and_preserve_answers() {
+    let response = json!({
+        "model": "gpt-6-luna",
+        "answers": [
+            {"type": "choice", "name": "area", "choice": "billing", "confidence": 0.95,
+             "probabilities": [{"value": "billing", "probability": 0.96}, {"value": "other", "probability": 0.04}]},
+            {"type": "predicate", "name": "duplicate", "probability": 0.9},
+            {"type": "score", "name": "severity", "score": 0.8, "confidence": 0.85,
+             "probabilities": [{"value": 0, "label": "low", "probability": 0.2}, {"value": 1, "label": "high", "probability": 0.8}]},
+            {"type": "refusal", "name": "escalate", "refusal": "Unable to decide"}
+        ],
+        "usage": {"input_tokens": 42}
+    });
+    let server = HttpServer::new(vec![http_reply(200, "", &response.to_string())]);
+    let env = decision_env(&server.url);
+    let mut request = json!({
+        "input": [{"role": "user", "content": [{"type": "input_json", "data": {"charges": [25, 25]}}]}],
+        "questions": [
+            {"type": "choice", "name": "area", "instructions": "Which area?", "choices": [{"value": "billing"}, {"value": "other"}]},
+            {"type": "predicate", "name": "duplicate", "instructions": "Was there a duplicate charge?"},
+            {"type": "score", "name": "severity", "instructions": "How severe?", "levels": [{"label": "low"}, {"label": "high"}]},
+            {"type": "predicate", "name": "escalate", "instructions": "Should a person review this ticket?"}
+        ],
+        "prompt_cache_key": "demo"
+    });
+    let output = decision_input(&env, &request.to_string());
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        response
+    );
+    let seen = server.seen.lock().unwrap();
+    let [wire] = seen.as_slice() else {
+        panic!("expected exactly one request: {seen:?}")
+    };
+    let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+    let head = head.to_ascii_lowercase();
+    assert!(
+        head.starts_with("post /v1/decisions http/1.1\r\n"),
+        "{head}"
+    );
+    assert!(
+        head.lines()
+            .any(|l| l == "authorization: bearer test-secret"),
+        "{head}"
+    );
+    assert!(
+        head.lines().any(|l| l == "content-type: application/json"),
+        "{head}"
+    );
+    request["model"] = json!("gpt-6-luna");
+    assert_eq!(serde_json::from_str::<Value>(body).unwrap(), request);
+}
+
+#[test]
+fn decisions_report_input_and_provider_errors_without_retrying() {
+    let server = HttpServer::new(vec![http_reply(
+        429,
+        "",
+        r#"{"error":{"message":"decisions quota exceeded"}}"#,
+    )]);
+    let env = decision_env(&server.url);
+    let invalid = decision_input(&env, r#"{"input":"evidence","questions":[]}"#);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(invalid.stdout.is_empty());
+    assert!(text(&invalid.stderr).contains("decision questions"));
+    assert!(server.seen.lock().unwrap().is_empty());
+
+    let output = decision_input(
+        &env,
+        r#"{"model":"explicit-model","input":"evidence","questions":[{"type":"predicate","instructions":"Does it apply?"}]}"#,
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(
+        text(&output.stderr).contains("openai decisions returned 429: decisions quota exceeded")
+    );
+    let seen = server.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let (_, body) = seen[0].split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap()["model"],
+        "explicit-model"
+    );
+}
+
 fn strings(v: &Value, out: &mut String) {
     match v {
         Value::String(s) => {

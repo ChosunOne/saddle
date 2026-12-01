@@ -8,6 +8,7 @@ use std::fmt::Formatter;
 use std::fmt::Result as FmtResult;
 use std::time::SystemTime;
 mod anthropic;
+pub(crate) mod decisions;
 mod http;
 pub(crate) mod oauth;
 mod openai;

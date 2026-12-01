@@ -49,6 +49,32 @@ saddle                         # the full-screen interface
 `/permissions` edits this workspace's grants from inside the interface, and `a` there adds one by
 typing it (`net api.example.com`, `root scratch`, `exec`, …). `--grant`/`--revoke` do it for one run.
 
+## Ask a decision model
+
+`saddle decide` calls the [OpenAI Decisions API](https://developers.openai.com/api/docs/guides/decisions)
+without starting an agent session. Set `OPENAI_API_KEY` or run `saddle login openai` first;
+a ChatGPT subscription login does not work for this endpoint.
+
+```sh
+saddle decide <<'JSON'
+{
+  "input": "I was charged twice for the same order.",
+  "questions": [{
+    "type": "predicate",
+    "name": "duplicate_charge",
+    "instructions": "Does the customer report a duplicate charge?"
+  }]
+}
+JSON
+```
+
+The command sends the supplied JSON to `/v1/decisions` and defaults an omitted `model` to
+`gpt-6-luna`, independently of the agent's model. You can batch predicate, choice, and score
+questions. The full JSON response goes to stdout, including any per-question refusals, confidence
+values, and usage. Check those answers before acting on them; Saddle does not run tools or route
+agent sessions based on the response. If you override `base-url` in `[providers.openai]`, the
+command uses that endpoint instead and it must support `/decisions`.
+
 ## Configure
 
 Grants live in protected configuration, **never in the checkout** — a sandboxed command can write

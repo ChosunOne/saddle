@@ -1,6 +1,7 @@
 use crate::mcp::Exposure;
+use crate::provider::decisions;
 use saddle_policy::audit;
-use serde_json::to_value as json_value;
+use serde_json::{to_value as json_value, to_writer as write_json};
 use std::env;
 use std::fs;
 use std::io;
@@ -40,7 +41,7 @@ mod tools;
 mod transcript;
 mod tui;
 
-use std::io::{BufRead, IsTerminal, Write, stdin};
+use std::io::{BufRead, IsTerminal, Read, Write, stdin};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -119,6 +120,8 @@ enum Cmd {
         #[command(flatten)]
         agent: AgentArgs,
     },
+    #[command(about = "Send a Decisions API request (JSON on stdin) and print the JSON response")]
+    Decide,
     Check,
     Tool {
         name: String,
@@ -212,6 +215,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
         return verify(log);
     }
     let paths = paths::Paths::from_env()?;
+    if matches!(&cli.cmd, Some(Cmd::Decide)) {
+        return decide(&paths);
+    }
     let migrated: Vec<PathBuf> =
         config::migrate(&paths.user_config(), &paths.policies_dir()).unwrap_or_default();
     let mut created: Vec<String> = defaults::ensure(&paths)?
@@ -293,6 +299,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Some(Cmd::Login { provider }) => login(&provider, &paths),
         Some(Cmd::Logout { provider }) => logout(&provider, &paths),
         Some(Cmd::Session { cmd }) => session_cmd(cmd, &paths),
+        Some(Cmd::Decide) => unreachable!("handled above"),
         Some(Cmd::Audit { .. }) => unreachable!("handled above"),
     }
 }
@@ -1317,6 +1324,33 @@ fn usage_line(quota: &provider::Quota, spent: Option<f64>, now: SystemTime) -> S
     } else {
         parts.join(", ")
     }
+}
+
+fn decide(paths: &paths::Paths) -> Result<ExitCode> {
+    const MAX_REQUEST: u64 = 64 * 1024 * 1024;
+    if stdin().is_terminal() {
+        bail!(
+            "pass a Decisions API request as JSON on stdin, e.g. `saddle decide < decision.json`"
+        );
+    }
+    let mut bytes = Vec::new();
+    stdin()
+        .lock()
+        .take(MAX_REQUEST + 1)
+        .read_to_end(&mut bytes)
+        .context("reading the decision request from stdin")?;
+    if bytes.len() as u64 > MAX_REQUEST {
+        bail!("decision request exceeds 64 MiB");
+    }
+    let request = decisions::request(&bytes)?;
+    let user = UserConfig::load(&paths.user_config())?;
+    let config = provider::endpoint("openai", &user.providers)?;
+    let auth = auth::AuthStore::load(&paths.auth_store())?;
+    let response = decisions::create(&config, auth.key("openai"), &request)?;
+    let mut out = io::stdout().lock();
+    write_json(&mut out, &response)?;
+    writeln!(out)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn login(provider_name: &str, paths: &paths::Paths) -> Result<ExitCode> {
