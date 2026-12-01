@@ -167,6 +167,11 @@ enum PluginCmd {
 #[derive(Subcommand)]
 enum McpCmd {
     List,
+    #[command(about = "Serve explicitly selected Saddle tools over local MCP stdio")]
+    Serve {
+        #[arg(long = "tool", required = true)]
+        tools: Vec<String>,
+    },
     Auth {
         server: String,
     },
@@ -1490,6 +1495,17 @@ fn mcp_cmd(
 ) -> Result<ExitCode> {
     match cmd {
         McpCmd::List => mcp_list(dir, session, paths, overrides),
+        McpCmd::Serve { tools } => {
+            let workspace = paths::find_workspace(&dir.canonicalize()?);
+            let picked = gate_workspace(paths, &workspace, session)?;
+            let mut session =
+                Session::open_with(dir, Some(picked.as_deref().unwrap_or(session)), overrides)?;
+            let result =
+                mcp::server::serve(&mut session, &tools, stdin().lock(), io::stdout().lock());
+            session.close()?;
+            result?;
+            Ok(ExitCode::SUCCESS)
+        }
         McpCmd::Auth { server } => mcp_auth(dir, session, paths, overrides, &server),
         McpCmd::Logout { server } => mcp_logout(paths, &server),
         McpCmd::Call {

@@ -5189,6 +5189,16 @@ existing D84 clients and base URL conventions. A new server's model probe uses o
 for that server, not a stored credential for the same name. The provider becomes the current
 session's choice, not the default for new sessions (D91).
 
+**D221.** `saddle mcp serve --tool NAME` is a user-started, local stdio MCP server for a small set
+of shipped tools. The explicit export list is an availability filter, never a grant. One ordinary
+Saddle workspace session owns the connection, resolves the protected policy and plugins, and
+dispatches calls through the normal tool and audit path. Changing policy requires reconnecting.
+Only bounded JSON-RPC tool discovery and calls are served, with text results; no shell tools,
+third-party plugins, callbacks to the caller, network listener, or attachment to a running TUI.
+An official Claude Code `-p` process can drive this session with its built-ins disabled. Saddle
+does not launch or confine that process, handle its credentials, or participate in billing. This
+does not add a CLI-backed chat provider. The direct Anthropic API path remains unchanged.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

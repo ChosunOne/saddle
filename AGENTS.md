@@ -74,9 +74,11 @@ Inside `crates/saddle/src`:
 | `tui/` | the full-screen UI: app state, rendering (a prompt is markdown in the user's colour, D81; tables are fitted to the width, D83), editor, login (a key or an OAuth sign-in, D85; the searchable model picker `/model` opens, D88), selection (a drag copies the transcript's text or the open dialog's, D87, and a formula it covers as the TeX it was drawn from, D166), settings, session list, `permissions` (the grants editor, D45), `tree` (the message tree, full screen, D54, D168; the branch ends have no default key and take one from `[keys]`, D169; a move that would leave replies behind asks before summarizing them, D167), `image` (drawing a picture: kitty and iTerm2, D59; a formula is pinned to its cells and the cursor is saved around every placement, D165; never where a menu or dialog is drawn, D161), `math` (a formula typeset by Typst and placed as a picture in the cells the layout reserved — a block's own rows at one image pixel per screen pixel, or one row of a line of text, on its baseline, D165 — sized to the text's lowercase letters and scaled by `[ui] math-scale`; `$…$` and `$$…$$` are LaTeX, translated to Typst's math syntax, and a fence tagged `typst-math` is Typst's own notation, so no body is ever read as both; the source where it cannot be drawn, and presentation only — the stored text, a copy and the request a model is sent all carry the TeX, the copy in `\(…\)`/`\[…\]`, or in the fence that asked for it, D166), `status` (the `[ui] status` template, D36), `theme` (the colour roles, D71), `catppuccin` (the four built-in flavours, D76), `palette` (pi's role vocabulary, colour forms and the palette derived from the terminal, D72, D73), `terminal` (asking the terminal for its colours and its cell size, D73, D59), `syntax` (code blocks: syntect's grammars, nine roles, the theme's colours, D80), `themes` (the `/theme` picker, D74), `grant` (writing one change into this workspace's policy file, D45), `keys` (the few moves with no default key, read from `[keys]` in `config.toml`, D169), `files` (the `@` file-name completion's own enumeration, which is not an agent tool) and `browser` (opening the link a sign-in shows, D86) |
 
 `crates/saddle/src/main.rs` dispatches subcommands (`tools`, `plugin install|list|call`, `run`,
-`decide`, `check`, `tool`, `mcp list|auth|logout|call`, `login`, `logout`, `session`, `audit verify`) and
+`decide`, `check`, `tool`, `mcp list|auth|logout|call|serve`, `login`, `logout`, `session`, `audit verify`) and
 intercepts `__sandbox` before clap parses anything — that is the helper process path, and it must stay
-first in `main`.
+first in `main`. `saddle mcp serve` exports explicitly selected shipped tools over stdio in its own
+policy session (D221), for clients such as the official Claude Code CLI. It doesn't launch or
+sandbox the client and doesn't connect to an existing Saddle conversation.
 
 `saddle decide` (D216, D218) sends explicitly supplied stdin JSON to OpenAI `/decisions` or
 TypeSafe `/systemone` and prints the native result without opening a session. The separately
@@ -160,8 +162,8 @@ failed or unmetered requests retain reservations. UI panels use closed widgets i
 not model messages, and rendering is read-only. `plugins/services` owns these host effects; the SDK's
 `examples/features.rs` exercises their separate APIs. Each requires its own runtime delegation and
 manifest ceiling. Reload preserves model spending and KV while clearing queued contributions/panels.
-Persistent instances and automatic updates remain deferred; no repository auto-loading or
-plugin-to-MCP adapter exists. MCP
+Persistent instances and automatic updates remain deferred; there is no repository auto-loading or
+general plugin-to-MCP adapter. MCP
 prompts, MCP resources, `codemode` and images in a tool result are refused rather than missing
 (D119) — a boundary that is written down, not an omission.
 

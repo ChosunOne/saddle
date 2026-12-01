@@ -121,6 +121,46 @@ For an Anthropic-compatible server, choose `anthropic` and enter the base URL **
 trailing `/v1`: Saddle appends `/v1/models` for discovery and `/v1/messages` for chat. If the
 server does not offer model discovery, enter its model ID manually.
 
+### Use Saddle tools from Claude Code
+
+Use an official, separately installed Claude Code binary with your own Claude Console API key
+or supported cloud credential. Saddle does not handle Claude Code sign-in, subscription tokens,
+or model billing. See Anthropic's [Claude Code legal guidance](https://code.claude.com/docs/en/legal-and-compliance)
+and [Commercial Terms](https://www.anthropic.com/legal/commercial-terms) before distributing or
+hosting an integration.
+
+Save an MCP configuration in a trusted location outside the workspace. Substitute the absolute
+paths to your Saddle binary and workspace:
+
+```json
+{
+  "mcpServers": {
+    "saddle": {
+      "command": "/absolute/path/to/saddle",
+      "args": ["-C", "/absolute/path/to/workspace", "mcp", "serve", "--tool", "read", "--tool", "grep"]
+    }
+  }
+}
+```
+
+Launch Claude Code from a trusted directory. With an API key or cloud credentials configured in
+Claude Code, this uses its documented headless mode and selects only the two listed tools:
+
+```sh
+printf '%s\n' 'Use the Saddle tools to summarize README.md.' |
+  claude --bare -p --tools '' --strict-mcp-config \
+    --mcp-config /absolute/path/to/saddle-mcp.json \
+    --permission-mode dontAsk --allowedTools 'mcp__saddle__read,mcp__saddle__grep'
+```
+
+The bridge opens **one separate Saddle policy session** for the connection, not an existing TUI
+session. It exports only the selected, enabled tools from `read`, `ls`, `find`, `grep`, `write`,
+`edit`, `patch`, and `decide`. Each tool runs through Saddle's ordinary grants, limits, and audit;
+restart the connection to pick up policy changes. Results use text; shell tools are not exported.
+`--bare` avoids project hooks and uses API/cloud auth instead of a Claude.ai login. These flags
+control Claude Code's tool catalogue, **not** its OS permissions: the bridge does not sandbox the
+Claude Code process. Use separate OS confinement if you need to enforce that boundary.
+
 Grants live in protected configuration, **never in the checkout** — a sandboxed command can write
 everything its roots allow, so a policy file in the repository would be no protection at all.
 

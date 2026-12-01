@@ -3588,3 +3588,71 @@ fn implicit_include_bases_cannot_follow_symlinks_to_unrelated_data() {
     ]);
     assert!(!out.status.success());
 }
+
+#[test]
+fn mcp_stdio_bridge_dispatches_only_exported_tools_through_policy() {
+    let env = Env::new();
+    env.write_policy(POLICY.replace(
+        "root = \"workspace\", why = \"reads the repo\"",
+        "root = \"workspace\", exclude = [\".env*\"], why = \"reads the repo\"",
+    ));
+    let run = || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_saddle"))
+            .arg("-C")
+            .arg(env.ws.path())
+            .args(["mcp", "serve", "--tool", "read"])
+            .env("HOME", env.home.path())
+            .env("XDG_STATE_HOME", env.xdg.path().join("state"))
+            .env("XDG_CONFIG_HOME", env.xdg.path().join("config"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        for message in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read","arguments":{"path":"README"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read","arguments":{"path":".env"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"write","arguments":{"path":"README","content":"changed"}}}),
+        ] {
+            writeln!(input, "{message}").unwrap();
+        }
+        drop(input);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let rows = run();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0]["result"]["protocolVersion"], "2025-06-18");
+    let tools = rows[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "read");
+    assert_eq!(rows[2]["result"]["isError"], false);
+    assert!(
+        rows[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("hello")
+    );
+    assert_eq!(rows[3]["result"]["isError"], true);
+    assert_eq!(rows[4]["error"]["message"], "tool not exported");
+    assert_eq!(
+        fs::read_to_string(env.ws.path().join("README")).unwrap(),
+        "hello\n"
+    );
+    env.write_policy(POLICY.replace(
+        "root = \"workspace\", why = \"reads the repo\"",
+        "root = \"workspace\", exclude = [\".env*\", \"README\"], why = \"reads the repo\"",
+    ));
+    let denied = run();
+    assert_eq!(denied[2]["result"]["isError"], true);
+    assert!(!env.audit().contains("TOKEN=1"));
+}
