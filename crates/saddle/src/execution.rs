@@ -2,15 +2,16 @@ use saddle_limits as budgets;
 use std::env::{self, join_paths};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use saddle_cap::sandbox::{ExecRequest, NamedLaunch, PROXY_PORT, SandboxSpec, lower_exec};
 use saddle_cap::{Location, Principal, RelPath, RootName, Scope};
 use saddle_policy::{Kind, Request};
-use saddle_sandbox::{Capture, Output, launch_availability, run_observed};
+use saddle_sandbox::{Capture, Output, launch_availability, run_observed, spawn};
 use saddle_wit::saddle::host::exec::Reply;
 use saddle_wit::saddle::host::run_binary::{Launch, Reply as LaunchReply};
 use serde_json::json;
@@ -227,6 +228,100 @@ pub fn execute(
     Ok(Ok(reply))
 }
 
+pub const CLAUDE_PROFILE: &str = "claude-code";
+
+pub fn claude_launch(session: &mut Session, argv: &[String], cwd: &Path) -> Result<Child> {
+    let request = Request::RunBinary {
+        profile: CLAUDE_PROFILE,
+    };
+    let who = Principal::Agent;
+    let decision = session.engine.decide(&who, &request);
+    session.audit.decision_for_call_details(
+        &who,
+        &request,
+        &decision,
+        "claude-code-provider",
+        json!({"operation":"claude-code-provider","execution":"host","argv":argv,"cwd":cwd}),
+    )?;
+    if !decision.allow {
+        bail!(
+            "claude code requires the exact `run-binary claude-code` grant: {}",
+            decision.explanation
+        );
+    }
+    let Some(profile) = session.setup.launch_profiles.get(CLAUDE_PROFILE) else {
+        bail!("claude code launch profile is not configured");
+    };
+    if !profile.host_execution || profile.read_workspace || profile.write_workspace {
+        bail!("claude code requires a host launch profile with no workspace claims");
+    }
+    let paths = |paths: Vec<PathBuf>| -> Result<Vec<PathBuf>> {
+        paths.iter().map(|path| resolve_missing(path)).collect()
+    };
+    let executable_sha256 = session
+        .launch_baselines
+        .expected(profile, &profile.executable)
+        .map_err(|why| anyhow!(why))?;
+    let program = profile
+        .executable
+        .to_str()
+        .context("claude code executable path is not utf-8")?;
+    if program
+        .len()
+        .saturating_add(argv.iter().map(String::len).sum::<usize>())
+        > budgets::exec_argument_bytes()
+    {
+        bail!("claude code launch exceeds argument bounds");
+    }
+    let protected = paths(session.setup.paths.protected())?;
+    let agent_write = paths(
+        session
+            .setup
+            .extras
+            .write
+            .iter()
+            .cloned()
+            .chain(session.roots().iter().map(|(_, p)| p.to_path_buf()))
+            .chain(
+                session
+                    .setup
+                    .launch_profiles
+                    .values()
+                    .flat_map(|profile| profile.write.iter().cloned()),
+            )
+            .collect(),
+    )?;
+    let mut environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
+    if let Some(home) = session.host_env.iter().find(|(key, _)| key == "HOME") {
+        environment.push(home.clone());
+    }
+    spawn(
+        &env::current_exe()?,
+        &[HELPER_ARG],
+        &SandboxSpec {
+            argv: [program.to_owned()]
+                .into_iter()
+                .chain(argv.iter().cloned())
+                .collect(),
+            cwd: cwd.to_owned(),
+            env: environment,
+            read: Vec::new(),
+            write: Vec::new(),
+            net: None,
+            named_launch: Some(NamedLaunch {
+                protected,
+                agent_write,
+                executable_sha256,
+                helpers: Vec::new(),
+                unix_listen: Vec::new(),
+                preserve_primary_gid: false,
+                host_execution: true,
+            }),
+        },
+    )
+    .context("starting the authorized claude code launch")
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "launch carries the audited invocation and an optional display sink"
@@ -246,6 +341,19 @@ pub fn launch(
         argv,
         ..
     } = request;
+    if name == CLAUDE_PROFILE {
+        session.audit.event(
+            Kind::Decision,
+            Some(who),
+            Some(Scope::RunBinary),
+            Some(false),
+            json!({"call_id":call,"operation":"run-binary","profile":name}),
+            "the claude-code launch profile is reserved for provider turns",
+        )?;
+        return Ok(Err(
+            "denied: the claude-code launch profile is reserved for provider turns".into(),
+        ));
+    }
     let request = Request::RunBinary { profile: &name };
     let decision = session.engine.decide(who, &request);
     let profile = session.setup.launch_profiles.get(&name);

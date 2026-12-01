@@ -258,6 +258,16 @@ pub struct ModelInfo {
 }
 
 pub fn list_models(p: &Provider) -> Result<Vec<ModelInfo>, ModelsError> {
+    if p.config.api == Api::ClaudeCode {
+        return Ok(super::CLAUDE_CODE_MODELS
+            .iter()
+            .map(|id| ModelInfo {
+                id: (*id).to_owned(),
+                context_window: None,
+                price: None,
+            })
+            .collect());
+    }
     let served = served(list_from_endpoint(p)?, p.config.api)?;
     Ok(served)
 }
@@ -277,6 +287,7 @@ pub fn listing_url(config: &ProviderConfig) -> String {
     let base = config.base_url.trim_end_matches('/');
     match config.api {
         Api::Openai | Api::Anthropic => format!("{base}/models"),
+        Api::ClaudeCode => String::new(),
         Api::OpenaiResponses => {
             format!("{base}/models?client_version={}", responses::CLIENT_VERSION)
         }
@@ -295,6 +306,11 @@ fn list_from_endpoint(p: &Provider) -> Result<Vec<ModelInfo>, ModelsError> {
     let headers = p.request_headers();
     let mut request = match config.api {
         Api::Openai => agent.get(format!("{base}/models")),
+        Api::ClaudeCode => {
+            return Err(ModelsError::Failed(
+                "Claude Code has no HTTP model endpoint".into(),
+            ));
+        }
         Api::OpenaiResponses => agent.get(listing_url(config)),
         Api::Anthropic => agent
             .get(format!("{base}/v1/models?limit=1000"))

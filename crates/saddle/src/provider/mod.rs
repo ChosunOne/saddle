@@ -51,6 +51,7 @@ pub enum Api {
     Openai,
     #[serde(rename = "openai-responses")]
     OpenaiResponses,
+    ClaudeCode,
 }
 
 #[derive(Debug, Clone)]
@@ -421,6 +422,7 @@ pub fn reasoning_text(part: &Part) -> Option<String> {
             .as_str()
             .or(block["reasoning"].as_str())?,
         Api::OpenaiResponses => return reasoning_summary(block),
+        Api::ClaudeCode => return None,
     };
     (!text.is_empty()).then(|| text.to_owned())
 }
@@ -613,6 +615,8 @@ impl Error for Cancelled {}
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ProviderEntry {
+    #[serde(skip)]
+    pub(crate) claude_code_enabled: bool,
     pub api: Option<Api>,
     pub base_url: Option<String>,
     pub model: Option<String>,
@@ -729,6 +733,89 @@ fn presets() -> BTreeMap<&'static str, ProviderEntry> {
     ])
 }
 
+pub const CLAUDE_CODE: &str = "claude-code";
+pub const CLAUDE_CODE_MODELS: &[&str] = &["sonnet", "opus", "haiku"];
+pub const CLAUDE_CODE_SETUP: &str =
+    "Configure [launch-profiles.claude-code] in your protected user config";
+pub const CLAUDE_CODE_AUTH: &str =
+    "In your terminal, run `claude auth login`; verify with `claude auth status`.";
+
+fn validate_claude_model(model: &str) -> Result<()> {
+    if !CLAUDE_CODE_MODELS.contains(&model) {
+        bail!("Claude Code model must be sonnet, opus, or haiku");
+    }
+    Ok(())
+}
+
+fn validate_claude_entry(entry: &ProviderEntry) -> Result<()> {
+    if entry.api.is_some()
+        || entry.base_url.is_some()
+        || entry.api_key_env.is_some()
+        || entry.max_tokens.is_some()
+        || entry.context_window.is_some()
+        || entry.effort.is_some()
+        || entry.pricing.is_some()
+        || entry.usage_url.is_some()
+        || entry.search_url.is_some()
+        || !entry.headers.is_empty()
+        || entry.cache_retention.is_some()
+        || entry.cache_affinity.is_some()
+        || entry.key_header.is_some()
+        || entry.auth.is_some()
+        || entry.oauth.is_some()
+    {
+        bail!("[providers.claude-code] only accepts `model`");
+    }
+    if let Some(model) = &entry.model {
+        validate_claude_model(model)?;
+    }
+    Ok(())
+}
+
+fn claude_code_endpoint(entry: &ProviderEntry) -> Result<ProviderConfig> {
+    validate_claude_entry(entry)?;
+    if !entry.claude_code_enabled {
+        bail!(CLAUDE_CODE_SETUP);
+    }
+    let model = entry.model.as_deref().unwrap_or(CLAUDE_CODE_MODELS[0]);
+    Ok(ProviderConfig {
+        api: Api::ClaudeCode,
+        base_url: String::new(),
+        model: model.to_owned(),
+        api_key_env: None,
+        max_tokens: None,
+        context_window: None,
+        effort: None,
+        price: None,
+        usage_url: None,
+        search_url: None,
+        headers: BTreeMap::new(),
+        key_header: None,
+        cache_retention: CacheRetention::Short,
+        cache_affinity: false,
+        auth: Auth::ApiKey,
+        oauth: None,
+    })
+}
+
+fn validate_http_provider(name: &str, entry: &ProviderEntry) -> Result<()> {
+    if entry.api == Some(Api::ClaudeCode) {
+        bail!("[providers.{name}]: Claude Code requires [launch-profiles.claude-code], not `api`");
+    }
+    Ok(())
+}
+
+pub fn validate_entries(user: &BTreeMap<String, ProviderEntry>) -> Result<()> {
+    for (name, entry) in user {
+        if name == CLAUDE_CODE {
+            validate_claude_entry(entry)?;
+        } else {
+            validate_http_provider(name, entry)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn resolve(
     name: &str,
     user: &BTreeMap<String, ProviderEntry>,
@@ -744,13 +831,22 @@ pub fn resolve(
                  --model, or set `model` under [providers.{name}]"
             )
         })?;
+    if config.api == Api::ClaudeCode {
+        validate_claude_model(&model)?;
+    }
     Ok(ProviderConfig { model, ..config })
 }
 
 pub fn endpoint(name: &str, user: &BTreeMap<String, ProviderEntry>) -> Result<ProviderConfig> {
+    if name == CLAUDE_CODE {
+        return claude_code_endpoint(user.get(name).context(CLAUDE_CODE_SETUP)?);
+    }
     let presets = presets();
     let preset = presets.get(name);
     let mine = user.get(name);
+    if let Some(entry) = mine {
+        validate_http_provider(name, entry)?;
+    }
     if preset.is_none() && mine.is_none() {
         let known: Vec<&str> = presets.keys().copied().collect();
         bail!(
@@ -848,6 +944,7 @@ pub fn catalog(user: &BTreeMap<String, ProviderEntry>) -> Vec<(String, ProviderE
         let base = base.cloned().unwrap_or_default();
         let Some(m) = mine else { return base };
         ProviderEntry {
+            claude_code_enabled: m.claude_code_enabled,
             api: m.api.or(base.api),
             base_url: m.base_url.clone().or(base.base_url),
             model: m.model.clone().or(base.model),
@@ -876,7 +973,10 @@ pub fn catalog(user: &BTreeMap<String, ProviderEntry>) -> Vec<(String, ProviderE
         .collect();
     out.extend(
         user.iter()
-            .filter(|(name, _)| !presets.contains_key(name.as_str()))
+            .filter(|(name, entry)| {
+                !presets.contains_key(name.as_str())
+                    && (name.as_str() != CLAUDE_CODE || entry.claude_code_enabled)
+            })
             .map(|(name, e)| (name.clone(), merge(None, Some(e)))),
     );
     out
@@ -1022,6 +1122,7 @@ pub fn request_headers(config: &ProviderConfig, key: Option<&str>) -> Vec<(Strin
     let default = match config.api {
         Api::Anthropic => "x-api-key",
         Api::Openai | Api::OpenaiResponses => "authorization",
+        Api::ClaudeCode => return headers,
     };
     let name = config
         .key_header
@@ -1044,7 +1145,7 @@ pub fn request_headers(config: &ProviderConfig, key: Option<&str>) -> Vec<(Strin
 }
 
 pub fn available_key(config: &ProviderConfig, stored_key: Option<&str>) -> Option<String> {
-    if config.auth == Auth::Oauth {
+    if config.api == Api::ClaudeCode || config.auth == Auth::Oauth {
         return None;
     }
     config
@@ -1299,6 +1400,7 @@ impl Provider {
             Api::Anthropic => anthropic::complete(self, conv, sink),
             Api::Openai => openai::complete(self, conv, sink),
             Api::OpenaiResponses => responses::complete(self, conv, sink),
+            Api::ClaudeCode => bail!("experimental Claude Code model turns are not available"),
         }
     }
 }

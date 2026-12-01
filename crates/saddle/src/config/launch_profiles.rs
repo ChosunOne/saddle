@@ -10,6 +10,7 @@ use saddle_sandbox::launch_digest;
 use serde::Deserialize;
 
 use super::sandbox_overrides::resolve_missing;
+use crate::provider::CLAUDE_CODE;
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -62,8 +63,17 @@ pub struct Resolved {
 pub fn validate_global(definitions: &Definitions) -> Result<()> {
     for (name, definition) in definitions {
         validate(name, definition)?;
-        if definition.executable.is_none() {
+        let Some(executable) = &definition.executable else {
             bail!("launch-profiles.{name} needs an executable");
+        };
+        if name == CLAUDE_CODE {
+            if definition.execution != Some(Execution::Host) || !Path::new(executable).is_absolute()
+            {
+                bail!(
+                    "launch-profiles.{name} requires host execution and an absolute executable path"
+                );
+            }
+            validate_host(name, definition)?;
         }
     }
     Ok(())
@@ -76,6 +86,9 @@ pub fn resolve(
 ) -> Result<BTreeMap<String, Resolved>> {
     let mut workspace_fields = BTreeMap::new();
     for (name, fields) in overlay {
+        if name == CLAUDE_CODE {
+            bail!("launch-profiles.{name} is reserved for protected user configuration");
+        }
         validate(&name, &fields)?;
         let mut source = Vec::new();
         if let Some(inherited) = base.get_mut(&name) {
@@ -190,13 +203,8 @@ pub fn resolve(
     base.into_iter()
         .map(|(name, definition)| {
             let host_execution = definition.execution == Some(Execution::Host);
-            let sandbox_lists = [&definition.read, &definition.write, &definition.helpers, &definition.net,
-                    &definition.ssh_hosts, &definition.unix_sockets, &definition.unix_listen]
-                    .into_iter().flatten().any(|list| !list.is_empty());
-            let sandbox_flags = [definition.read_workspace, definition.write_workspace, definition.preserve_primary_gid]
-                        .into_iter().flatten().any(|enabled| enabled);
-            if host_execution && (sandbox_lists || sandbox_flags) {
-                bail!("launch-profiles.{name}.execution = 'host' cannot use sandbox claims or helpers");
+            if host_execution {
+                validate_host(&name, &definition)?;
             }
             let executable = definition
                 .executable
@@ -266,6 +274,33 @@ pub fn resolve(
             ))
         })
         .collect()
+}
+
+fn validate_host(name: &str, definition: &Definition) -> Result<()> {
+    let sandbox_lists = [
+        &definition.read,
+        &definition.write,
+        &definition.helpers,
+        &definition.net,
+        &definition.ssh_hosts,
+        &definition.unix_sockets,
+        &definition.unix_listen,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|list| !list.is_empty());
+    let sandbox_flags = [
+        definition.read_workspace,
+        definition.write_workspace,
+        definition.preserve_primary_gid,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|enabled| enabled);
+    if sandbox_lists || sandbox_flags {
+        bail!("launch-profiles.{name}.execution = 'host' cannot use sandbox claims or helpers");
+    }
+    Ok(())
 }
 
 fn validate(name: &str, fields: &Definition) -> Result<()> {
@@ -380,6 +415,25 @@ mod tests {
     use std::path::PathBuf;
     use std::slice::from_ref;
     use tempfile::tempdir;
+
+    #[test]
+    fn claude_code_rejects_workspace_launch_profiles_and_overrides() {
+        let base = "[claude-code]\nexecution = 'host'\nexecutable = '/usr/bin/claude'\n";
+        for (global, workspace) in [("", base), (base, "[claude-code]\ntimeout-secs = 30\n")] {
+            let error = resolve(
+                toml::from_str(global).unwrap(),
+                toml::from_str(workspace).unwrap(),
+                &[],
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("reserved for protected user configuration"),
+                "{error}"
+            );
+        }
+    }
 
     #[test]
     fn listener_directories_layer_and_cannot_combine_with_outbound_access() {

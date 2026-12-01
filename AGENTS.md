@@ -76,7 +76,10 @@ Inside `crates/saddle/src`:
 `crates/saddle/src/main.rs` dispatches subcommands (`tools`, `plugin install|list|call`, `run`,
 `decide`, `check`, `tool`, `mcp list|auth|logout|call|serve`, `login`, `logout`, `session`, `audit verify`) and
 intercepts `__sandbox` before clap parses anything — that is the helper process path, and it must stay
-first in `main`. `saddle mcp serve` exports explicitly selected shipped tools over stdio in its own
+first in `main`. `mcp serve` exports a selected shipped-tool subset over stdio (D221). The
+experimental `claude-code` provider (D222) streams foreground turns through the official CLI with
+the D213 protected profile and exact grant; its MCP relay dispatches in the current session.
+Claude Code handles its own authentication and has host access, not Saddle sandbox confinement. `saddle mcp serve` exports explicitly selected shipped tools over stdio in its own
 policy session (D221), for clients such as the official Claude Code CLI. It doesn't launch or
 sandbox the client and doesn't connect to an existing Saddle conversation.
 

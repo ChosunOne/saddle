@@ -2644,6 +2644,19 @@ fn draw_login(
             )));
             " Log in ".to_owned()
         }
+        Stage::ClaudeSetup => {
+            lines.push(Line::from(
+                "Experimental Claude Code (external login)".bold(),
+            ));
+            for text in [provider::CLAUDE_CODE_SETUP, provider::CLAUDE_CODE_AUTH] {
+                for line in wrap_text(text, inner) {
+                    lines.push(Line::from(Span::styled(line, dim(theme))));
+                }
+            }
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled("esc back", dim(theme))));
+            login_title(login)
+        }
         Stage::Fill => {
             let (fields, at) = (&login.fields, login.at);
             for (i, f) in fields.iter().enumerate().take(at + 1) {
@@ -2802,10 +2815,12 @@ fn draw_login(
         } => {
             lines.push(Line::from("Choose a model".bold()));
             if let Some(note) = note {
-                lines.push(Line::from(Span::styled(
-                    keep_tail(note, inner),
-                    Style::new().fg(theme.warning),
-                )));
+                for line in wrap_text(note, inner) {
+                    lines.push(Line::from(Span::styled(
+                        line,
+                        Style::new().fg(theme.warning),
+                    )));
+                }
             }
             let visible = keep_tail(filter, inner.saturating_sub(10));
             cursor = Some((lines.len(), 10 + visible.width()));

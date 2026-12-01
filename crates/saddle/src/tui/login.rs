@@ -3,7 +3,7 @@ use std::mem;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::provider::decisions::Backend;
-use crate::provider::{Api, ModelsError};
+use crate::provider::{self, Api, ModelsError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
@@ -103,6 +103,7 @@ pub enum Purpose {
 pub enum Stage {
     Pick,
     Fill,
+    ClaudeSetup,
     Checking {
         id: u64,
     },
@@ -242,6 +243,32 @@ impl Login {
             self.error = None;
             return Outcome::ListAll(id);
         }
+        if self.choice().name == provider::CLAUDE_CODE {
+            self.fields.clear();
+            self.error = None;
+            self.draft = None;
+            let Some(model) = self.choice().model.as_deref() else {
+                self.stage = Stage::ClaudeSetup;
+                return Outcome::Stay;
+            };
+            let selected = provider::CLAUDE_CODE_MODELS
+                .iter()
+                .position(|m| *m == model)
+                .unwrap_or(0);
+            self.stage = Stage::Models {
+                models: provider::CLAUDE_CODE_MODELS
+                    .iter()
+                    .map(|m| Pick {
+                        provider: provider::CLAUDE_CODE.into(),
+                        model: (*m).into(),
+                    })
+                    .collect(),
+                filter: String::new(),
+                selected,
+                note: Some(provider::CLAUDE_CODE_AUTH.into()),
+            };
+            return Outcome::Stay;
+        }
         if self.choices[self.selected].oauth {
             if self.choices[self.selected].has_key {
                 return self.ask_models();
@@ -380,6 +407,11 @@ impl Login {
                 KeyCode::Enter if !self.choices.is_empty() => return self.choose(),
                 _ => {}
             },
+            Stage::ClaudeSetup => {
+                if key.code == KeyCode::Esc {
+                    self.back();
+                }
+            }
             Stage::Fill => match key.code {
                 KeyCode::Esc if self.at > 0 => {
                     self.at -= 1;
@@ -528,6 +560,9 @@ impl Login {
             FieldKind::Name if value == Backend::Typesafe.name() => Some(format!(
                 "{value} is reserved for decisions; pick another name"
             )),
+            FieldKind::Name if value == provider::CLAUDE_CODE => {
+                Some(format!("{value} is reserved; pick another name"))
+            }
             FieldKind::Name if self.builtin.iter().any(|b| b == value) => {
                 Some(format!("{value} is a built-in provider; pick another name"))
             }
@@ -754,7 +789,7 @@ fn pick_of(models: &[Pick], filter: &str, selected: usize, current: Option<&str>
         return Some((**pick).clone());
     }
     let model = filter.trim();
-    if model.is_empty() {
+    if model.is_empty() || current == Some(provider::CLAUDE_CODE) {
         return None;
     }
     Some(Pick {

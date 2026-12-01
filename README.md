@@ -121,7 +121,43 @@ For an Anthropic-compatible server, choose `anthropic` and enter the base URL **
 trailing `/v1`: Saddle appends `/v1/models` for discovery and `/v1/messages` for chat. If the
 server does not offer model discovery, enter its model ID manually.
 
-### Use Saddle tools from Claude Code
+### Use a Claude subscription in Saddle (experimental)
+
+On Linux, Saddle can stream the official Claude Code CLI into its own transcript. Install Claude
+Code separately and, if needed, run `claude auth login` in your terminal. `claude auth status`
+checks the login. Saddle does not read Claude Code's credentials or relay its HTTP requests.
+
+In Saddle's **protected user config**, define the named launch profile. Use the real absolute
+path to the native binary, not a symlink (for example, use `readlink -f "$(command -v claude)"`):
+
+```toml
+[launch-profiles.claude-code]
+executable = "/absolute/path/to/the/official/claude"
+execution = "host"
+verify-sha256 = true
+timeout-secs = 300
+```
+
+The workspace needs the exact `run-binary claude-code` grant. The profile is reserved for the
+provider; the model cannot invoke it through `run_binary`. This is a **host launch**: the
+Claude Code process has normal OS access. Saddle launches it outside the workspace with built-in
+tools disabled. This is not OS confinement and does not override administrator-managed Claude
+Code policy. Calls routed through MCP use the current Saddle session's permissions and audit log.
+The bridge offers only enabled `read`, `ls`, `find`, `grep`, `write`, `edit`, `patch`, and `decide`,
+not shell tools or third-party plugins.
+
+Restart Saddle and use `/login` or `/model` to pick `claude-code` and `sonnet`, `opus`, or `haiku`.
+If you aren't signed in, Saddle points you back to `claude auth login`. Each foreground turn starts
+with a new Claude Code process and bounded text history; image input, Saddle compaction, and
+background model turns are not supported with this provider.
+
+[Anthropic says](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)
+that `claude -p` draws from subscription limits when signed in with a Claude plan. This is not
+a billing guarantee or an Anthropic endorsement. Check your plan, usage settings, and
+[Anthropic's integration terms](https://code.claude.com/docs/en/legal-and-compliance) before using
+or offering it. Saddle does not intermediate billing or fall back to an API key.
+
+### Use Saddle tools from a separately launched Claude Code process
 
 Use an official, separately installed Claude Code binary with your own Claude Console API key
 or supported cloud credential. Saddle does not handle Claude Code sign-in, subscription tokens,

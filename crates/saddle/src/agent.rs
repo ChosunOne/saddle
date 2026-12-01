@@ -1,16 +1,22 @@
+use crate::claude_code::{self, AuthStatus, Event as ClaudeEvent};
+use crate::execution::{CLAUDE_PROFILE, claude_launch};
 use crate::file_read;
+use crate::mcp::server::{LocalBridge, Protocol as McpProtocol, SUPPORTED as CLAUDE_TOOLS};
+use crate::provider::Api;
 use crate::provider::Image;
 use crate::provider::Price;
 use crate::skills;
 use crate::tasks;
 use crate::team::Render;
 use saddle_policy::audit;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::env;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process;
 use std::slice;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -20,6 +26,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::mpsc::TryRecvError;
 use std::thread::{self, Builder};
 use std::time::Duration;
+use tempfile::Builder as TempBuilder;
 
 use anyhow::{Context, Result, anyhow};
 use saddle_cap::Principal;
@@ -576,7 +583,8 @@ impl Agent {
     }
 
     pub fn idle_compaction_due(&self, idle_for: Duration) -> bool {
-        self.compaction.auto
+        !self.uses_claude_code()
+            && self.compaction.auto
             && self.compaction.idle
             && self.provider.is_some()
             && self.background.is_none()
@@ -587,7 +595,8 @@ impl Agent {
     }
 
     pub fn background_due(&self) -> bool {
-        self.compaction.auto
+        !self.uses_claude_code()
+            && self.compaction.auto
             && self.compaction.background
             && self.provider.is_some()
             && self.background.is_none()
@@ -874,6 +883,10 @@ impl Agent {
         focus: Option<&str>,
         ui: &mut dyn Ui,
     ) -> Result<Compacted> {
+        if self.uses_claude_code() {
+            ui.note("Saddle compaction is unavailable with the experimental Claude Code provider");
+            return Ok(Compacted::Failed);
+        }
         let Some(provider) = &self.provider else {
             ui.note("no provider chosen yet: /login picks one");
             return Ok(Compacted::Failed);
@@ -1439,7 +1452,10 @@ impl Agent {
         session: &mut Session,
         ui: &mut dyn Ui,
     ) -> Result<Option<End>> {
-        if self.provider.is_none() || !(tasks::pending(session)? || session.team.pending()) {
+        if self.provider.is_none()
+            || self.uses_claude_code()
+            || !(tasks::pending(session)? || session.team.pending())
+        {
             return Ok(None);
         }
         self.turn_with_prompt(session, None, ui).map(Some)
@@ -1580,6 +1596,10 @@ impl Agent {
             ui.note("no provider chosen yet: /login picks one");
             return Ok(End::Failed);
         }
+        if self.uses_claude_code() && (session.team_label != "lead" || prompt.is_none()) {
+            ui.note("Claude Code is only available for foreground user turns");
+            return Ok(End::Failed);
+        }
         self.start_turn(session, ui);
         if let Some(prompt) = prompt {
             let (prompt, images) = self.attach(session, prompt, ui)?;
@@ -1603,6 +1623,9 @@ impl Agent {
                 HarnessKind::TurnStart,
                 json!({"background_tasks":true}),
             )?;
+        }
+        if self.uses_claude_code() {
+            return self.claude_turn(session, ui);
         }
         let mut overflow_retried = false;
         let mut too_large_retried = false;
@@ -1816,6 +1839,176 @@ impl Agent {
                 return Ok(End::Repeating);
             }
         }
+    }
+
+    fn uses_claude_code(&self) -> bool {
+        self.provider
+            .as_ref()
+            .is_some_and(|p| p.config.api == Api::ClaudeCode)
+    }
+
+    fn claude_turn(&mut self, session: &mut Session, ui: &mut dyn Ui) -> Result<End> {
+        let model = self
+            .provider
+            .as_ref()
+            .context("missing claude code provider")?
+            .config
+            .model
+            .clone();
+        let Some((last, prior)) = self.items.split_last() else {
+            return Ok(End::Failed);
+        };
+        let Item::User(prompt) = last else {
+            ui.note("Claude Code currently accepts text prompts only");
+            return Ok(End::Failed);
+        };
+        let prompt = if prior.is_empty() {
+            prompt.clone()
+        } else {
+            let history = compact::serialize(prior, 250_000);
+            format!(
+                "Conversation history (do not re-execute earlier calls):\n{history}\n\n[Current user message]:\n{prompt}"
+            )
+        };
+        let dir = TempBuilder::new()
+            .prefix("cc-")
+            .tempdir_in(&session.setup.paths.state)
+            .context("creating protected claude code directory")?;
+        match claude_code::auth_status(dir.path(), |args, cwd| claude_launch(session, args, cwd)) {
+            Ok(AuthStatus::LoggedIn) => {}
+            Ok(AuthStatus::LoggedOut) => {
+                ui.note("Claude Code is not signed in; run `claude auth login` in your terminal and retry");
+                return Ok(End::Failed);
+            }
+            Ok(AuthStatus::UnsupportedMethod) => {
+                ui.note("this provider requires a Claude subscription login in Claude Code; check `claude auth status` in your terminal");
+                return Ok(End::Failed);
+            }
+            Err(e) => {
+                ui.note(&format!("Claude Code setup: {e:#}"));
+                return Ok(End::Failed);
+            }
+        }
+        let timeout = Duration::from_secs(
+            session
+                .setup
+                .launch_profiles
+                .get(CLAUDE_PROFILE)
+                .and_then(|profile| profile.timeout_secs)
+                .map_or(budgets::exec_seconds() as u64, |s| u64::from(s.get())),
+        );
+        let protocol = McpProtocol::new(
+            self.tools
+                .iter()
+                .filter(|def| CLAUDE_TOOLS.contains(&def.name.as_ref())),
+        );
+        let has_tools = protocol.names().next().is_some();
+        let path = dir.path().join("mcp.sock");
+        let mut bridge = if !has_tools {
+            None
+        } else {
+            Some(LocalBridge::new(&path, protocol)?)
+        };
+        let config = json!({"mcpServers": {"saddle": {
+            "command": format!("/proc/{}/exe", process::id()),
+            "args": ["__claude_mcp", path]
+        }}});
+        let system = self.system.clone();
+        let turn_limit = self.max_steps.unwrap_or(20);
+        if turn_limit == 0 {
+            return Ok(End::StepLimit);
+        }
+        let mut text = String::new();
+        let mut tool_number = 0;
+        let has_bridge = bridge.is_some();
+        let result = {
+            let session = RefCell::new(&mut *session);
+            let ui = RefCell::new(&mut *ui);
+            claude_code::turn(
+                dir.path(),
+                |args, cwd| claude_launch(&mut session.borrow_mut(), args, cwd),
+                &model,
+                &system,
+                &prompt,
+                has_bridge.then_some(&config),
+                turn_limit,
+                timeout,
+                |event| {
+                    let mut ui = ui.borrow_mut();
+                    if let ClaudeEvent::Text(delta) = event {
+                        ui.text(&delta);
+                        text.push_str(&delta);
+                    }
+                    if let Some(bridge) = &mut bridge {
+                        bridge.pump(&mut session.borrow_mut(), |session, name, input| {
+                            if ui.cancelled() {
+                                return Ok(ToolOutput::err("not run: cancelled by the user"));
+                            }
+                            tool_number += 1;
+                            let mut parts = Vec::new();
+                            if !text.is_empty() {
+                                parts.push(Part::Text(std::mem::take(&mut text)));
+                            }
+                            let call = ToolCall {
+                                id: format!("claude-code-{tool_number}"),
+                                name: name.into(),
+                                input: Ok(input.clone()),
+                            };
+                            parts.push(Part::Call(call.clone()));
+                            self.record(Item::Assistant(parts), &mut **ui);
+                            let out = run_call(session, &call, &mut **ui)?;
+                            self.record(
+                                Item::ToolResults(vec![ToolResult {
+                                    provenance: out.provenance.clone(),
+                                    id: call.id,
+                                    content: limit(out.content.clone()),
+                                    is_error: !out.ok,
+                                    images: Vec::new(),
+                                    diff: out.diff.clone(),
+                                }]),
+                                &mut **ui,
+                            );
+                            Ok(out)
+                        })?;
+                    }
+                    Ok(())
+                },
+                || ui.borrow().cancelled(),
+            )
+        };
+        let success = result.is_ok();
+        if success || !text.is_empty() {
+            let reply = Reply {
+                parts: vec![Part::Text(text)],
+                stop: if success { Stop::EndTurn } else { Stop::Other },
+                stop_raw: if success { "end_turn" } else { "interrupted" }.to_owned(),
+                model,
+                usage: Usage::default(),
+                reasoning_tokens: 0,
+                dropped_reasoning: 0,
+            };
+            ui.reply(&reply, 0.0);
+            self.record(Item::Assistant(reply.parts), ui);
+        }
+        let end = match result {
+            Ok(_) => End::Answered,
+            Err(e) if e.is::<Cancelled>() => End::Cancelled,
+            Err(e) => {
+                ui.note(&format!("claude code: {e:#}"));
+                End::Failed
+            }
+        };
+        self.log(
+            session,
+            json!({"end":format!("{end:?}").to_ascii_lowercase()}),
+            "claude code turn ended",
+        )?;
+        if !self.steering.take().is_empty() {
+            ui.note(
+                "claude code could not receive steering during the turn; resend it to continue",
+            );
+        }
+        Ok(end)
     }
 
     fn log(&self, session: &mut Session, mut args: Value, explanation: &str) -> Result<()> {

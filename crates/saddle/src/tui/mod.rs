@@ -1372,6 +1372,13 @@ impl Controller {
             .into_iter()
             .filter(|(name, _)| !include_typesafe || name != typesafe)
             .map(|(name, entry)| {
+                if name == provider::CLAUDE_CODE {
+                    return claude_code_choice(Some(
+                        entry
+                            .model
+                            .unwrap_or_else(|| provider::CLAUDE_CODE_MODELS[0].into()),
+                    ));
+                }
                 let env = entry
                     .api_key_env
                     .clone()
@@ -1411,6 +1418,9 @@ impl Controller {
             })
             .collect();
         if include_typesafe {
+            if !choices.iter().any(|c| c.name == provider::CLAUDE_CODE) {
+                choices.push(claude_code_choice(None));
+            }
             let from_env = typesafe_key_from_env();
             let stored = auth
                 .key(TYPESAFE_AUTH_ID)
@@ -1700,8 +1710,10 @@ impl Controller {
                 for (name, base_url, answer) in answers {
                     match answer {
                         Ok(models) => {
-                            recorded |= !models.is_empty();
-                            reported.record(&base_url, &models);
+                            if name != provider::CLAUDE_CODE {
+                                recorded |= !models.is_empty();
+                                reported.record(&base_url, &models);
+                            }
                             picks.extend(models.into_iter().map(|m| Pick {
                                 provider: name.clone(),
                                 model: m.id,
@@ -2284,6 +2296,11 @@ impl Controller {
     }
 
     fn login(&self, app: &mut App, req: &LoginRequest) -> Result<()> {
+        if req.provider == provider::CLAUDE_CODE
+            && (req.key.is_some() || req.base_url.is_some() || req.api.is_some())
+        {
+            bail!(provider::CLAUDE_CODE_AUTH);
+        }
         if req.base_url.is_some() {
             let user = UserConfig::load(&self.paths.user_config())?;
             if user.providers.contains_key(&req.provider)
@@ -2339,6 +2356,9 @@ impl Controller {
         }
         self.switch(app, provider);
         app.note(NoteKind::Info, &msg);
+        if req.provider == provider::CLAUDE_CODE {
+            app.note(NoteKind::Info, provider::CLAUDE_CODE_AUTH);
+        }
         Ok(())
     }
 
@@ -2358,6 +2378,10 @@ impl Controller {
     fn logout(&self, app: &mut App, name: Option<String>) -> Result<()> {
         let typesafe = name.as_deref() == Some(DecisionBackend::Typesafe.name());
         let name = name.unwrap_or_else(|| app.header.provider.clone());
+        if name == provider::CLAUDE_CODE {
+            app.note(NoteKind::Info, "Claude Code credentials are not stored by Saddle. Run `claude auth logout` in your terminal.");
+            return Ok(());
+        }
         let path = self.paths.auth_store();
         let mut auth = AuthStore::load(&path)?;
         let auth_id = if typesafe { TYPESAFE_AUTH_ID } else { &name };
@@ -2440,6 +2464,25 @@ impl Controller {
         let model = provider.config.model.clone();
         self.switch(app, provider);
         Ok((pick.provider.clone(), model))
+    }
+}
+
+fn claude_code_choice(model: Option<String>) -> Choice {
+    Choice {
+        name: provider::CLAUDE_CODE.into(),
+        detail: "experimental".into(),
+        status: if model.is_some() {
+            "external login"
+        } else {
+            "not configured"
+        }
+        .into(),
+        needs_key: false,
+        has_key: false,
+        model,
+        custom: false,
+        oauth: false,
+        decision_only: false,
     }
 }
 
@@ -2875,6 +2918,51 @@ mod tests {
         assert_eq!(app.header.provider, typesafe);
         assert_eq!(app.header.model, "custom-chat");
         assert!(matches!(sent.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(fs::read_to_string(c.paths.user_config()).unwrap(), config);
+    }
+
+    #[test]
+    fn claude_code_login_selects_an_alias_without_saving_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = "[launch-profiles.claude-code]\nexecution = 'host'\nexecutable = '/usr/bin/not-run'\n[providers.claude-code]\nmodel = 'opus'\n";
+        let mut c = controller(dir.path(), config);
+        let (commands, _sent) = mpsc::channel();
+        c.commands = commands;
+        let mut app = an_app();
+        c.open_login_with_typesafe(&mut app).unwrap();
+        let name = provider::CLAUDE_CODE;
+        let login = app.login.as_mut().unwrap();
+        login.selected = login
+            .choices
+            .iter()
+            .position(|choice| choice.name == name)
+            .unwrap();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.key(enter).is_none());
+        let login = app.login.as_ref().unwrap();
+        assert!(login.fields.is_empty());
+        let login::Stage::Models { models, note, .. } = &login.stage else {
+            panic!("Claude Code login must skip credential entry");
+        };
+        assert_eq!(
+            models.iter().map(|p| p.model.as_str()).collect::<Vec<_>>(),
+            provider::CLAUDE_CODE_MODELS
+        );
+        assert!(note.as_deref().unwrap().contains("claude auth status"));
+        let action = app.key(enter).unwrap();
+        let Action::Login(req) = &action else {
+            panic!("expected login request");
+        };
+        assert_eq!(req.provider, name);
+        assert_eq!(req.model, "opus");
+        assert_eq!(req.key, None);
+        let mut forged = req.clone();
+        forged.key = Some("must-not-save".into());
+        assert!(c.login(&mut app, &forged).is_err());
+        c.perform(&mut app, action);
+        assert_eq!(app.header.provider, name);
+        assert_eq!(app.header.model, "opus");
+        assert!(!c.paths.auth_store().exists());
         assert_eq!(fs::read_to_string(c.paths.user_config()).unwrap(), config);
     }
 

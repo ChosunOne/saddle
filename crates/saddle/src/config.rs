@@ -25,8 +25,8 @@ use saddle_cap::{PluginId, RootName, Roots, policy};
 use serde::Deserialize;
 
 use crate::mcp::McpTable;
-use crate::provider::ProviderEntry;
 use crate::provider::decisions::Settings as DecisionSettings;
+use crate::provider::{self, ProviderEntry};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -348,6 +348,7 @@ pub fn edit(
         .with_context(|| format!("the change would leave {} invalid", path.display()))?;
     sandbox_overrides::validate_global(&config.sandbox)?;
     launch_profiles::validate_global(&config.launch_profiles)?;
+    provider::validate_entries(&config.providers)?;
     let dir = path.parent().context("config path has no parent")?;
     fs::create_dir_all(dir)?;
     let tmp = dir.join(".config.toml.tmp");
@@ -441,7 +442,7 @@ impl UserConfig {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let config: Self = match fs::read_to_string(path) {
+        let mut config: Self = match fs::read_to_string(path) {
             Ok(text) => toml::from_str(&text).with_context(|| format!("{}", path.display()))?,
             Err(e) if e.kind() == ErrorKind::NotFound => Self::default(),
             Err(e) => return Err(e).with_context(|| format!("{}", path.display())),
@@ -449,6 +450,8 @@ impl UserConfig {
         sandbox_overrides::validate_global(&config.sandbox)
             .with_context(|| format!("{}", path.display()))?;
         launch_profiles::validate_global(&config.launch_profiles)
+            .with_context(|| format!("{}", path.display()))?;
+        provider::validate_entries(&config.providers)
             .with_context(|| format!("{}", path.display()))?;
         config
             .validate_profiles()
@@ -466,6 +469,13 @@ impl UserConfig {
         mcp::validate(&config.mcp).with_context(|| format!("{}", path.display()))?;
         if config.plugins.len() > config.tool_limits.plugin_count {
             bail!("configured plugin count limit exceeded");
+        }
+        if config.launch_profiles.contains_key(provider::CLAUDE_CODE) {
+            config
+                .providers
+                .entry(provider::CLAUDE_CODE.into())
+                .or_default()
+                .claude_code_enabled = true;
         }
         Ok(config)
     }
@@ -900,6 +910,66 @@ mod tests {
 
         assert!(migrate(&config, &policies).unwrap().is_empty());
         assert_eq!(fs::read_to_string(&new).unwrap(), text);
+    }
+
+    #[test]
+    fn claude_code_catalog_requires_the_protected_host_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let name = provider::CLAUDE_CODE;
+        fs::write(&path, "[providers.claude-code]\nmodel = 'opus'\n").unwrap();
+        let config = UserConfig::load(&path).unwrap();
+        assert!(
+            !provider::catalog(&config.providers)
+                .iter()
+                .any(|(n, _)| n == name)
+        );
+        assert!(provider::resolve(name, &config.providers, None).is_err());
+
+        let launch =
+            "[launch-profiles.claude-code]\nexecution = 'host'\nexecutable = '/usr/bin/claude'\n";
+        fs::write(&path, launch).unwrap();
+        let config = UserConfig::load(&path).unwrap();
+        assert!(
+            provider::catalog(&config.providers)
+                .iter()
+                .any(|(n, _)| n == name)
+        );
+        let resolved = provider::resolve(name, &config.providers, None).unwrap();
+        assert_eq!(resolved.api, provider::Api::ClaudeCode);
+        assert_eq!(resolved.model, "sonnet");
+        assert!(provider::resolve(name, &config.providers, Some("--help")).is_err());
+        assert_eq!(provider::available_key(&resolved, Some("old-key")), None);
+        assert!(provider::request_headers(&resolved, Some("old-key")).is_empty());
+
+        fs::write(
+            &path,
+            format!("{launch}[providers.claude-code]\nmodel = 'opus'\n"),
+        )
+        .unwrap();
+        let config = UserConfig::load(&path).unwrap();
+        assert_eq!(
+            provider::resolve(name, &config.providers, None)
+                .unwrap()
+                .model,
+            "opus"
+        );
+        assert!(
+            edit(&path, |doc| {
+                provider_table(doc, name)?["api-key-env"] = toml_edit::value("ANTHROPIC_API_KEY");
+                Ok(())
+            })
+            .is_err()
+        );
+
+        for invalid in [
+            launch.replace("/usr/bin/claude", "claude"),
+            launch.replace("'host'", "'sandbox'"),
+            "[providers.fake]\napi = 'claude-code'\n".into(),
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(UserConfig::load(&path).is_err());
+        }
     }
 
     #[test]

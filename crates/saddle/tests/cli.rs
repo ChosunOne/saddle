@@ -8,6 +8,7 @@ use std::fs;
 use std::fs::Permissions;
 use std::io::BufRead as _;
 use std::io::BufReader;
+use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Write;
 use std::net::TcpListener;
@@ -15,6 +16,8 @@ use std::net::TcpStream;
 use std::os::unix::fs as unix_fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
+#[cfg(target_os = "linux")]
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -3655,4 +3658,86 @@ fn mcp_stdio_bridge_dispatches_only_exported_tools_through_policy() {
     let denied = run();
     assert_eq!(denied[2]["result"]["isError"], true);
     assert!(!env.audit().contains("TOKEN=1"));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn claude_code_streams_and_dispatches_in_the_current_session() {
+    let env = Env::new();
+    let mock = env.outside.path().join("claude-mock");
+    let compile = Command::new("rustc")
+        .args(["--edition=2024", "tests/fixtures/claude-code.rs", "-o"])
+        .arg(&mock)
+        .output()
+        .unwrap();
+    assert!(compile.status.success(), "{}", stderr(&compile));
+    env.write_policy(POLICY.replace(
+        "root = \"workspace\", why = \"reads the repo\"",
+        "root = \"workspace\", exclude = [\".env*\"], why = \"reads the repo\"",
+    ));
+    let mut config: toml::Table = env.policy().parse().unwrap();
+    config.insert(
+        "launch-profiles".into(),
+        format!(
+            "[claude-code]\nexecutable = {:?}\nexecution = \"host\"\ntimeout-secs = 10\n",
+            mock.to_str().unwrap()
+        )
+        .parse::<toml::Table>()
+        .unwrap()
+        .into(),
+    );
+    fs::write(env.policy_path(), toml::to_string(&config).unwrap()).unwrap();
+    let run = || env.saddle(&["run", "--provider", "claude-code", "use the bridge"]);
+    let denied = run();
+    assert!(!denied.status.success());
+    assert!(
+        stderr(&denied).contains("run-binary claude-code"),
+        "{}",
+        stderr(&denied)
+    );
+    env.edit_agent(|agent| {
+        agent.insert(
+            "run-binary".into(),
+            "rules = [{ profile = 'claude-code' }]"
+                .parse::<toml::Table>()
+                .unwrap()
+                .remove("rules")
+                .unwrap(),
+        );
+    });
+    let missing = run();
+    assert!(!missing.status.success());
+    assert!(
+        stderr(&missing).contains("claude auth login"),
+        "{}",
+        stderr(&missing)
+    );
+    fs::write(env.home.path().join("signed-in"), "").unwrap();
+    let socket_probe = UnixListener::bind(env.outside.path().join("probe.sock"));
+    match socket_probe {
+        Ok(listener) => drop(listener),
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            eprintln!("skipping socket leg: this runner denies local Unix socket bind");
+            let mut config: toml::Table = env.policy().parse().unwrap();
+            config.insert("standard-tools".into(), toml::Table::new().into());
+            fs::write(env.policy_path(), toml::to_string(&config).unwrap()).unwrap();
+            let ok = run();
+            assert!(ok.status.success(), "{}", stderr(&ok));
+            assert_eq!(
+                String::from_utf8_lossy(&ok.stdout)
+                    .matches("streamed without tools")
+                    .count(),
+                1
+            );
+            return;
+        }
+        Err(error) => panic!("socket probe failed: {error}"),
+    }
+    let ok = run();
+    assert!(ok.status.success(), "{}", stderr(&ok));
+    let output = String::from_utf8_lossy(&ok.stdout);
+    assert_eq!(output.matches("streamed after read").count(), 1, "{output}");
+    let audit = env.audit();
+    assert!(audit.contains("mcp-stdio-call"));
+    assert!(!audit.contains("TOKEN=1"));
 }

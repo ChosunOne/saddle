@@ -5199,6 +5199,22 @@ An official Claude Code `-p` process can drive this session with its built-ins d
 does not launch or confine that process, handle its credentials, or participate in billing. This
 does not add a CLI-backed chat provider. The direct Anthropic API path remains unchanged.
 
+**D222.** The experimental `claude-code` provider uses Claude Code as the turn driver in a foreground
+Saddle conversation. A protected `[launch-profiles.claude-code]` host profile enables the picker;
+workspace overlays cannot define or modify it. D213's exact `run-binary claude-code` decision, ELF
+pinning, write-overlap checks and optional digest baseline govern `auth status` and every model
+launch. `run_binary` refuses this reserved profile. Claude Code owns sign-in and network requests.
+Saddle checks the reported sign-in method
+and hands off login to the official CLI; it neither reads tokens nor relays Anthropic HTTP traffic.
+
+A private working directory, literal options disabling built-in tools and automatic MCP discovery,
+and a private Unix socket connect a byte-copying stdio relay to the **current** session. The D221
+subset of enabled shipped tools uses the normal dispatcher, limits and audit trail. This is not OS
+confinement; administrator-managed Claude Code policy remains trusted. A new CLI process gets a
+bounded text replay on each user turn and streams text into the existing transcript. Image input,
+background turns, Saddle compaction, and exact model usage accounting are not part of this driver.
+D221 remains available for a user-launched MCP client in its own session.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

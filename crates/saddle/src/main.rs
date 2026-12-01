@@ -14,6 +14,7 @@ mod allow;
 mod auth;
 mod cache;
 mod cancel;
+mod claude_code;
 mod compact;
 mod config;
 mod context;
@@ -211,6 +212,12 @@ enum AuditCmd {
 fn main() -> ExitCode {
     if env::args_os().nth(1).is_some_and(|a| a == "__sandbox") {
         saddle_sandbox::helper_main();
+    }
+    if env::args_os().nth(1).is_some_and(|a| a == "__claude_mcp") {
+        return match env::args_os().nth(2).map(PathBuf::from) {
+            Some(socket) if mcp::server::relay(&socket).is_ok() => ExitCode::SUCCESS,
+            _ => ExitCode::FAILURE,
+        };
     }
     let cli = Cli::parse();
     match run(cli) {
@@ -1395,6 +1402,10 @@ fn read_decision_input() -> Result<Vec<u8>> {
 }
 
 fn login(provider_name: &str, paths: &paths::Paths) -> Result<ExitCode> {
+    if provider_name == provider::CLAUDE_CODE {
+        println!("{}", provider::CLAUDE_CODE_AUTH);
+        return Ok(ExitCode::SUCCESS);
+    }
     if provider_name == DecisionBackend::Typesafe.name() {
         let path = paths.auth_store();
         let mut store = auth::AuthStore::load(&path)?;
