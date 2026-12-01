@@ -28,6 +28,9 @@ mod namespaces;
 #[cfg(target_os = "linux")]
 mod relay;
 
+#[cfg(target_os = "linux")]
+use launch::host_listener_bootstrap;
+
 pub const REQUIRED_LANDLOCK_ABI: i32 = 3;
 
 pub const EXIT_SETUP_FAILED: i32 = 125;
@@ -130,7 +133,15 @@ pub fn network_availability() -> Result<String, String> {
 }
 
 pub fn helper_main() -> ! {
-    let err = match helper() {
+    run_helper(false)
+}
+
+pub fn host_listener_main() -> ! {
+    run_helper(true)
+}
+
+fn run_helper(host_listener: bool) -> ! {
+    let err = match helper(host_listener) {
         Ok(never) => match never {},
         Err(err) => err,
     };
@@ -140,8 +151,8 @@ pub fn helper_main() -> ! {
 
 const SPEC_FD: i32 = 3;
 
-fn helper() -> Result<Infallible, SandboxError> {
-    let (spec, spec_was_on_stdin) = match spec_from_fd3() {
+fn helper(host_listener: bool) -> Result<Infallible, SandboxError> {
+    let (spec, spec_was_on_stdin) = match (!host_listener).then(spec_from_fd3).flatten() {
         Some(bytes) => (parse_spec(bytes)?, false),
         None => {
             let mut buf = Vec::new();
@@ -152,7 +163,7 @@ fn helper() -> Result<Infallible, SandboxError> {
     if spec_was_on_stdin {
         reopen_stdin_null()?;
     }
-    enter(&spec)
+    enter_mode(&spec, host_listener)
 }
 
 fn parse_spec(bytes: Vec<u8>) -> Result<SandboxSpec, SandboxError> {
@@ -204,15 +215,20 @@ fn reopen_stdin_null() -> io::Result<()> {
 }
 
 pub fn enter(spec: &SandboxSpec) -> Result<Infallible, SandboxError> {
+    enter_mode(spec, false)
+}
+
+fn enter_mode(spec: &SandboxSpec, host_listener: bool) -> Result<Infallible, SandboxError> {
     if spec.argv.is_empty() {
         return Err(SandboxError::Spec("empty argv".into()));
     }
     #[cfg(target_os = "linux")]
     {
-        linux::enter(spec)
+        linux::enter(spec, host_listener)
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = host_listener;
         Err(SandboxError::Unavailable(
             "the exec sandbox is Linux-only in v1".into(),
         ))
@@ -292,8 +308,25 @@ pub fn run_observed(
     service: &mut dyn FnMut(),
     capture: Option<Arc<Mutex<Capture>>>,
 ) -> io::Result<Output> {
-    let mut child = Command::new(helper)
-        .args(helper_args)
+    let mut command = Command::new(helper);
+    if let Some(guard) = &spec.named_launch
+        && let Some(gid) = guard.unix_listen_host_gid
+    {
+        #[cfg(target_os = "linux")]
+        {
+            command =
+                Command::new(host_listener_bootstrap(spec, guard, gid).map_err(io::Error::other)?);
+            command.arg(helper);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = gid;
+            return Err(io::Error::other("host identity listeners require linux"));
+        }
+    } else {
+        command.args(helper_args);
+    }
+    let mut child = command
         .env_clear()
         .process_group(0)
         .stdin(Stdio::piped())

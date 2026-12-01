@@ -249,6 +249,7 @@ pub fn launch(
     {
         details["unix_listen"] = json!(profile.unix_listen);
         details["preserve_primary_gid"] = json!(profile.preserve_primary_gid);
+        details["unix_listen_host_gid"] = json!(profile.unix_listen_host_gid);
     }
     session
         .audit
@@ -412,6 +413,7 @@ pub fn launch(
             helpers,
             unix_listen: profile.unix_listen.clone(),
             preserve_primary_gid: profile.preserve_primary_gid,
+            unix_listen_host_gid: profile.unix_listen_host_gid,
         }),
     };
     let helper = env::current_exe().context("locating the saddle binary")?;

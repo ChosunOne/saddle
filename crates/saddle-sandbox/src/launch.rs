@@ -30,6 +30,11 @@ use sha2::{Digest, Sha256};
 
 use crate::linux::start_network;
 use crate::namespaces::isolate;
+
+const HOST_LISTENER_BOOTSTRAP: &str = "/usr/libexec/saddle-host-listener";
+const HOST_LISTENER_POLICY: &str = "/etc/saddle/unix-listen-host";
+const HOST_LISTENER_POLICY_MAX: u64 = 64 * 1024;
+
 use crate::{SandboxError, SandboxSpec, launch_availability};
 
 const SOCK_TYPE_MASK: u64 = 0xf;
@@ -59,7 +64,83 @@ const RUNTIME_READ: &[&str] = &[
     "/dev/urandom",
 ];
 
-pub(crate) fn enter(spec: &SandboxSpec, guard: &NamedLaunch) -> Result<Infallible, SandboxError> {
+pub(crate) fn host_listener_bootstrap(
+    spec: &SandboxSpec,
+    guard: &NamedLaunch,
+    gid: u32,
+) -> Result<&'static Path, SandboxError> {
+    authorize_host_listener(spec, guard, gid)?;
+    let path = Path::new(HOST_LISTENER_BOOTSTRAP);
+    let helper = open_pinned_mode(path, true, true).map_err(|error| {
+        SandboxError::Unavailable(format!(
+            "opening host listener setup helper {}: {error}",
+            path.display()
+        ))
+    })?;
+    require_admin_owned(&helper)?;
+    if helper.metadata()?.mode() & 0o6000 != 0 {
+        return Err(SandboxError::Spec(
+            "host listener setup helper must not be setuid or setgid".into(),
+        ));
+    }
+    Ok(path)
+}
+
+fn host_listener_policy_matches(policy: &str, uid: u32, gid: u32, dir: &Path) -> bool {
+    policy.lines().any(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        match (fields.next(), fields.next(), fields.next(), fields.next()) {
+            (Some(user), Some(group), Some(path), None) => {
+                user.parse() == Ok(uid) && group.parse() == Ok(gid) && Path::new(path) == dir
+            }
+            _ => false,
+        }
+    })
+}
+
+fn authorize_host_listener(
+    spec: &SandboxSpec,
+    guard: &NamedLaunch,
+    gid: u32,
+) -> Result<(), SandboxError> {
+    let [dir] = guard.unix_listen.as_slice() else {
+        return Err(SandboxError::Spec(
+            "host identity requires exactly one unix-listen directory".into(),
+        ));
+    };
+    let uid = unsafe { libc::getuid() };
+    if uid == 0 || guard.preserve_primary_gid || spec.net.is_some() || gid == u32::MAX {
+        return Err(SandboxError::Spec(
+            "invalid host-identity listener setup".into(),
+        ));
+    }
+    let policy =
+        open_pinned_mode(Path::new(HOST_LISTENER_POLICY), true, true).map_err(|error| {
+            SandboxError::Unavailable(format!(
+                "opening host listener policy {HOST_LISTENER_POLICY}: {error}"
+            ))
+        })?;
+    require_admin_owned(&policy)?;
+    let mut contents = String::new();
+    policy
+        .take(HOST_LISTENER_POLICY_MAX + 1)
+        .read_to_string(&mut contents)?;
+    if contents.len() as u64 > HOST_LISTENER_POLICY_MAX
+        || !host_listener_policy_matches(&contents, uid, gid, dir)
+    {
+        return Err(SandboxError::Spec(format!(
+            "host listener policy does not authorize uid {uid}, gid {gid}, directory {}",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn enter(
+    spec: &SandboxSpec,
+    guard: &NamedLaunch,
+    host_listener: bool,
+) -> Result<Infallible, SandboxError> {
     launch_availability().map_err(SandboxError::Unavailable)?;
     let path = Path::new(&spec.argv[0]);
     let executable = verified_executable(path, guard.executable_sha256.as_ref(), guard)?;
@@ -76,6 +157,28 @@ pub(crate) fn enter(spec: &SandboxSpec, guard: &NamedLaunch) -> Result<Infallibl
         }
     }
     env::set_current_dir(&spec.cwd)?;
+    if host_listener != guard.unix_listen_host_gid.is_some() {
+        return Err(SandboxError::Spec(
+            "host identity requires the host listener setup helper".into(),
+        ));
+    }
+    if let Some(gid) = guard.unix_listen_host_gid {
+        if unsafe {
+            libc::prctl(
+                libc::PR_GET_NO_NEW_PRIVS,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        } != 1
+        {
+            return Err(SandboxError::Spec(
+                "host listener bootstrap did not set no_new_privs".into(),
+            ));
+        }
+        authorize_host_listener(spec, guard, gid)?;
+    }
     let listening = !guard.unix_listen.is_empty();
     if guard.preserve_primary_gid && !listening {
         return Err(SandboxError::Spec(
@@ -88,11 +191,13 @@ pub(crate) fn enter(spec: &SandboxSpec, guard: &NamedLaunch) -> Result<Infallibl
                 "unix-listen cannot use an outbound proxy".into(),
             ));
         }
-        isolate(guard.preserve_primary_gid).map_err(|why| {
-            SandboxError::Unavailable(format!(
-                "unix-listen needs a private network namespace: {why}"
-            ))
-        })?;
+        if !host_listener {
+            isolate(guard.preserve_primary_gid).map_err(|why| {
+                SandboxError::Unavailable(format!(
+                    "unix-listen needs a private network namespace: {why}"
+                ))
+            })?;
+        }
         false
     } else {
         start_network(spec)
@@ -234,6 +339,25 @@ fn hash_elf(path: &Path, executable: &mut File) -> Result<[u8; 32], SandboxError
 }
 
 fn open_pinned(path: &Path, executable: bool) -> Result<File, SandboxError> {
+    open_pinned_mode(path, executable, false)
+}
+
+fn require_admin_owned(file: &File) -> Result<(), SandboxError> {
+    let metadata = file.metadata()?;
+    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        return Err(SandboxError::Spec(
+            "host listener setup paths must be root-owned and not writable by group or others"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn open_pinned_mode(
+    path: &Path,
+    executable: bool,
+    admin_parents: bool,
+) -> Result<File, SandboxError> {
     let mut parts = path.components().peekable();
     if parts.next() != Some(Component::RootDir) || parts.peek().is_none() {
         return Err(SandboxError::Spec(format!(
@@ -243,6 +367,9 @@ fn open_pinned(path: &Path, executable: bool) -> Result<File, SandboxError> {
     }
     let mut file = open_at(libc::AT_FDCWD, c"/", libc::O_PATH | libc::O_DIRECTORY)?;
     while let Some(Component::Normal(part)) = parts.next() {
+        if admin_parents {
+            require_admin_owned(&file)?;
+        }
         let part = CString::new(part.as_bytes())
             .map_err(|_| SandboxError::Spec("NUL in launch path".into()))?;
         let flags = if parts.peek().is_some() {
@@ -412,15 +539,26 @@ fn confine_files(
     }
     for path in &guard.unix_listen {
         reject_overlap(path, &guard.protected)?;
-        let pinned = open_pinned(path, false).map_err(|error| {
-            SandboxError::Spec(format!(
-                "opening unix-listen directory {}: {error}",
-                path.display()
-            ))
-        })?;
-        if !pinned.metadata()?.is_dir() {
+        let pinned = open_pinned_mode(path, false, guard.unix_listen_host_gid.is_some()).map_err(
+            |error| {
+                SandboxError::Spec(format!(
+                    "opening unix-listen directory {}: {error}",
+                    path.display()
+                ))
+            },
+        )?;
+        let metadata = pinned.metadata()?;
+        if !metadata.is_dir() {
             return Err(SandboxError::Spec(format!(
                 "unix-listen path must be a directory: {}",
+                path.display()
+            )));
+        }
+        if let Some(gid) = guard.unix_listen_host_gid
+            && (metadata.uid() != 0 || metadata.gid() != gid || metadata.mode() & 0o3007 != 0o3000)
+        {
+            return Err(SandboxError::Spec(format!(
+                "host listener directory must be root-owned, setgid, sticky, owned by group {gid}, and inaccessible to others: {}",
                 path.display()
             )));
         }
@@ -690,8 +828,38 @@ fn allow_initial_exec(listener: &File, tid: u32) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NamedLaunch, digest, fs, verified_executable};
+    use super::{NamedLaunch, digest, fs, host_listener_policy_matches, verified_executable};
+    use std::path::Path;
     use tempfile::tempdir;
+
+    #[test]
+    fn host_listener_policy_requires_the_exact_requester_group_and_directory() {
+        let policy = "# uid gid path\n1001 941 /run/one\n1003 941 /run/two\n1003 942 /run/one\n1003 941 /run/invalid extra\n";
+        assert!(host_listener_policy_matches(
+            policy,
+            1003,
+            941,
+            Path::new("/run/two")
+        ));
+        assert!(!host_listener_policy_matches(
+            policy,
+            1003,
+            941,
+            Path::new("/run/one")
+        ));
+        assert!(!host_listener_policy_matches(
+            policy,
+            1003,
+            941,
+            Path::new("/run/two/child")
+        ));
+        assert!(!host_listener_policy_matches(
+            policy,
+            1003,
+            941,
+            Path::new("/run/invalid")
+        ));
+    }
 
     #[test]
     fn launch_digest_verification_rejects_changed_bytes_only_when_enabled() {
@@ -706,6 +874,7 @@ mod tests {
             helpers: vec![],
             unix_listen: vec![],
             preserve_primary_gid: false,
+            unix_listen_host_gid: None,
         };
         verified_executable(&path, Some(&expected), &guard).unwrap();
         fs::write(&path, b"\x7fELF-modified").unwrap();

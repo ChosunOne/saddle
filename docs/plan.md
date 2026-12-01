@@ -5086,6 +5086,21 @@ all other sandbox rules are unchanged. Missing mappings fail the listening launc
 option is off by default, is not accepted without `unix-listen`, and is visible in `check` and
 in the launch audit. It cannot make an unmapped approver's peer UID visible or enable setuid.
 
+**D211.** A named listener may opt into `unix-listen-identity = "host"` and a numeric
+`unix-listen-directory-group` for one existing socket directory. It retains the requester's
+host UID and groups so the application can use host peer credentials. An optional root-installed
+`saddle-host-listener` bootstrap with only `CAP_SYS_ADMIN` creates the private net namespace,
+drops all capabilities and sets `no_new_privs` before running the ordinary sandbox setup. It
+neither binds sockets nor opens user paths with elevated privileges. No helper is installed by
+default. The unprivileged launcher checks a root-owned exact UID/GID/directory policy and applies
+the unchanged named-launch confinement. No socket traffic goes through the bootstrap. The
+administrator pre-provisions a root-owned sticky setgid directory with an ACL for the requester;
+the sandbox checks the pinned directory's ownership and mode. New nodes inherit its group without
+making the requester a member. Admin-controlled parent directories and no symlinks are required.
+The host authorization is an additional restriction, never a grant in place of `run-binary`.
+Missing setup fails closed; no fallback to the host network or normal exec. See
+[host listener setup](host-listener-setup.md).
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

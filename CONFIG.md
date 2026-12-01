@@ -252,6 +252,8 @@ timeout-secs = 30
 | `unix-sockets` | exact host Unix stream socket paths. The named-launch proxy requires the same path in the delegated `unix-sockets` grant; direct `AF_UNIX` stays blocked. See [the Unix socket setup](docs/settings.md#unix-sockets-for-named-launches). |
 | `unix-listen` | existing directories in which the program may create pathname Unix stream or sequenced-packet listeners. No outgoing connects or ordinary file writes are added. Incompatible with outbound proxy lists. See [the listener setup](docs/settings.md#listening-on-unix-sockets-from-a-named-launch). |
 | `preserve-primary-gid` | for `unix-listen` only, map the existing primary GID to its host number instead of 0. Off by default; adds no group membership or UID mappings. |
+| `unix-listen-identity` | `"namespaced"` (default) or `"host"` with one listener directory; host mode requires [administrator setup](docs/host-listener-setup.md) and preserves real peer identities. |
+| `unix-listen-directory-group` | numeric host GID of the pre-provisioned setgid listener directory; required in host mode, not a membership grant. |
 | `read-workspace` / `write-workspace` | on by default. The claims cover the whole workspace, including `.jj`/`.git` metadata, without file-tool exclusions. A write claim never grants execution, so files written there cannot become helpers. |
 | `timeout-secs` | the profile's own ceiling; the request's deadline can only shorten it. |
 
@@ -261,10 +263,10 @@ host the profile does not list, or use a program the profile does not list as a 
 hide a credential from a program it can run: treat the grant as trusting the program's whole command
 surface.
 
-**Unix listener peer IDs.** Linux maps only the launch user's UID and primary GID into the
-private user namespace. Programs that authorize clients using `SO_PEERCRED` must account for
-namespace-local IDs and unmapped peers. Use filesystem permissions on a dedicated directory
-to limit who can reach the socket in the first place.
+**Unix listener peer IDs.** By default, Linux maps only the launch user's UID and primary GID
+into the private user namespace. Programs that authorize clients using `SO_PEERCRED` must account
+for namespace-local IDs and unmapped peers, or opt into administrator-provisioned host identity.
+Use filesystem permissions on a dedicated directory to limit who can reach the socket.
 
 **Trust model.** The entry point and helpers are trusted by exact path in protected configuration,
 not by Unix ownership, so a user-installed binary is eligible (D188). `verify-sha256` closes the gap

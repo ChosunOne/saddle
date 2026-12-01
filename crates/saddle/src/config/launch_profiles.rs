@@ -11,6 +11,14 @@ use serde::Deserialize;
 
 use super::sandbox_overrides::resolve_missing;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum ListenerIdentity {
+    #[default]
+    Namespaced,
+    Host,
+}
+
 pub type Definitions = BTreeMap<String, Definition>;
 
 #[derive(Debug, Deserialize)]
@@ -28,6 +36,8 @@ pub struct Definition {
     unix_sockets: Option<Vec<String>>,
     unix_listen: Option<Vec<String>>,
     preserve_primary_gid: Option<bool>,
+    unix_listen_identity: Option<ListenerIdentity>,
+    unix_listen_directory_group: Option<u32>,
     timeout_secs: Option<NonZeroU32>,
 }
 
@@ -45,6 +55,7 @@ pub struct Resolved {
     pub unix_sockets: Vec<String>,
     pub unix_listen: Vec<PathBuf>,
     pub preserve_primary_gid: bool,
+    pub unix_listen_host_gid: Option<u32>,
     pub timeout_secs: Option<NonZeroU32>,
     pub workspace_fields: Vec<&'static str>,
 }
@@ -124,6 +135,17 @@ pub fn resolve(
                 inherited.preserve_primary_gid = Some(preserve);
                 source.push("preserve-primary-gid");
             }
+            if let Some(identity) = fields.unix_listen_identity {
+                inherited.unix_listen_identity = Some(identity);
+                if identity == ListenerIdentity::Namespaced {
+                    inherited.unix_listen_directory_group = None;
+                }
+                source.push("unix-listen-identity");
+            }
+            if let Some(gid) = fields.unix_listen_directory_group {
+                inherited.unix_listen_directory_group = Some(gid);
+                source.push("unix-listen-directory-group");
+            }
             if let Some(timeout) = fields.timeout_secs {
                 inherited.timeout_secs = Some(timeout);
                 source.push("timeout-secs");
@@ -162,6 +184,12 @@ pub fn resolve(
             }
             if fields.preserve_primary_gid.is_some() {
                 source.push("preserve-primary-gid");
+            }
+            if fields.unix_listen_identity.is_some() {
+                source.push("unix-listen-identity");
+            }
+            if fields.unix_listen_directory_group.is_some() {
+                source.push("unix-listen-directory-group");
             }
             if fields.timeout_secs.is_some() {
                 source.push("timeout-secs");
@@ -212,6 +240,18 @@ pub fn resolve(
             if preserve_primary_gid && unix_listen.is_empty() {
                 bail!("launch-profiles.{name}.preserve-primary-gid requires a nonempty unix-listen list");
             }
+            let unix_listen_host_gid = if definition.unix_listen_identity == Some(ListenerIdentity::Host) {
+                if unix_listen.len() != 1 || preserve_primary_gid {
+                    bail!("launch-profiles.{name}.unix-listen-identity = 'host' requires one listener directory and cannot preserve-primary-gid");
+                }
+                Some(definition.unix_listen_directory_group.filter(|gid| *gid != u32::MAX)
+                    .with_context(|| format!("launch-profiles.{name}.unix-listen-directory-group needs a numeric host GID"))?)
+            } else {
+                if definition.unix_listen_directory_group.is_some() {
+                    bail!("launch-profiles.{name}.unix-listen-directory-group requires unix-listen-identity = 'host'");
+                }
+                None
+            };
             let workspace_fields = workspace_fields.remove(&name).unwrap_or_default();
             Ok((
                 name,
@@ -233,6 +273,7 @@ pub fn resolve(
                     unix_sockets: definition.unix_sockets.unwrap_or_default(),
                     unix_listen,
                     preserve_primary_gid,
+                    unix_listen_host_gid,
                     timeout_secs: definition.timeout_secs,
                     workspace_fields,
                 },
@@ -409,6 +450,44 @@ mod tests {
         }
         let error = resolve_with("", &[listen]).unwrap_err();
         assert!(format!("{error:#}").contains("overlaps protected config/state"));
+    }
+
+    #[test]
+    fn host_listeners_require_one_directory_and_an_explicit_gid() {
+        let base = "[server]\nexecutable = '/usr/bin/server'\nunix-listen = ['/run/server']\n";
+        let host = "unix-listen-identity = 'host'\nunix-listen-directory-group = 941\n";
+        let resolve_with = |base: &str, overlay: &str| {
+            resolve(
+                toml::from_str(base).unwrap(),
+                toml::from_str(overlay).unwrap(),
+                &[],
+            )
+        };
+        assert_eq!(
+            resolve_with(&format!("{base}{host}"), "").unwrap()["server"].unix_listen_host_gid,
+            Some(941)
+        );
+        assert_eq!(
+            resolve_with(
+                &format!("{base}{host}"),
+                "[server]\nunix-listen-identity = 'namespaced'"
+            )
+            .unwrap()["server"]
+                .unix_listen_host_gid,
+            None
+        );
+        for invalid in [
+            "unix-listen-directory-group = 941",
+            "unix-listen-identity = 'host'",
+            "unix-listen-identity = 'host'\nunix-listen-directory-group = 4294967295",
+            "unix-listen-identity = 'host'\nunix-listen-directory-group = 941\npreserve-primary-gid = true",
+        ] {
+            assert!(
+                resolve_with(&format!("{base}{invalid}"), "").is_err(),
+                "{invalid}"
+            );
+        }
+        assert!(resolve_with(&format!("{base}{host}"), "[server]\nunix-listen = []").is_err());
     }
 
     #[test]

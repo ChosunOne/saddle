@@ -1,21 +1,31 @@
 use std::env;
+#[cfg(target_os = "linux")]
+use std::ffi::CString;
 use std::fs;
 use std::fs::OpenOptions;
 use std::io;
 use std::io::Read;
 use std::io::Result;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(target_os = "linux")]
+use std::mem::size_of_val;
 use std::net::TcpStream;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 #[cfg(target_os = "linux")]
 use std::os::linux::net::SocketAddrExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 #[cfg(target_os = "linux")]
 use std::os::unix::net::SocketAddr;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process;
+#[cfg(target_os = "linux")]
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -80,6 +90,62 @@ fn probe() {
         client.read_exact(&mut byte).unwrap();
         assert_eq!(byte, [b'?']);
         client.write_all(b"!").unwrap();
+        process::exit(0);
+    }
+    #[cfg(target_os = "linux")]
+    if verb == "host-listener" {
+        let mut ids = env::var(LISTENER_GID)
+            .unwrap()
+            .split(' ')
+            .map(|number| number.parse::<u32>().unwrap())
+            .collect::<Vec<_>>()
+            .into_iter();
+        let requester = ids.next().unwrap();
+        let primary_gid = ids.next().unwrap();
+        let group = ids.next().unwrap();
+        let peer = ids.next().unwrap();
+        assert_ne!(peer, requester);
+        assert_ne!(primary_gid, group);
+        assert_eq!(unsafe { libc::getuid() }, requester);
+        assert_eq!(unsafe { libc::getgid() }, primary_gid);
+        let mut groups = vec![0; unsafe { libc::getgroups(0, null_mut()) } as usize];
+        assert_eq!(
+            unsafe { libc::getgroups(groups.len() as i32, groups.as_mut_ptr()) },
+            groups.len() as i32
+        );
+        assert!(!groups.contains(&group));
+        let sock = Path::new(arg).join("host-listener-test.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        assert_eq!(fs::symlink_metadata(&sock).unwrap().gid(), group);
+        let cpath = CString::new(sock.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            unsafe { libc::chown(cpath.as_ptr(), requester, group) },
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+        fs::set_permissions(&sock, fs::Permissions::from_mode(0o660)).unwrap();
+        let (mut client, _) = listener.accept().unwrap();
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = size_of_val(&cred) as libc::socklen_t;
+        assert_eq!(
+            unsafe {
+                libc::getsockopt(
+                    client.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    (&mut cred as *mut libc::ucred).cast(),
+                    &mut len,
+                )
+            },
+            0
+        );
+        assert_eq!(cred.uid, peer);
+        client.write_all(b"host listener ok\n").unwrap();
         process::exit(0);
     }
     let result: Result<String> = match verb {
@@ -421,6 +487,7 @@ fn named_unix_listener_is_reachable_from_host_only_at_its_allowed_path() {
         helpers: Vec::new(),
         unix_listen: vec![listen.clone()],
         preserve_primary_gid: true,
+        unix_listen_host_gid: None,
     });
     let helper = Path::new(env!("CARGO_BIN_EXE_saddle-sandbox"));
     spec.env
@@ -481,4 +548,54 @@ fn named_unix_listener_is_reachable_from_host_only_at_its_allowed_path() {
         String::from_utf8_lossy(&output.stdout).contains("probe-result:err 1"),
         "{output:?}"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires an admin-provisioned host listener directory and a separate host peer"]
+fn host_identity_listener_inherits_group_and_sees_the_real_peer() {
+    let listen = PathBuf::from(env::var("SADDLE_HOST_LISTENER_TEST_DIR").unwrap());
+    let gid = env::var("SADDLE_HOST_LISTENER_TEST_GID")
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    let peer = env::var("SADDLE_HOST_LISTENER_TEST_PEER_UID")
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    let f = Fixture::new();
+    let mut spec = f.spec(&format!("host-listener:{}", listen.display()));
+    spec.read.clear();
+    spec.write.clear();
+    spec.env.push((
+        LISTENER_GID.into(),
+        format!("{} {} {gid} {peer}", unsafe { libc::getuid() }, unsafe {
+            libc::getgid()
+        }),
+    ));
+    spec.named_launch = Some(NamedLaunch {
+        protected: Vec::new(),
+        agent_write: Vec::new(),
+        executable_sha256: None,
+        helpers: Vec::new(),
+        unix_listen: vec![listen.clone()],
+        preserve_primary_gid: false,
+        unix_listen_host_gid: Some(gid),
+    });
+    let socket = listen.join("host-listener-test.sock");
+    assert!(!socket.exists());
+    let result = run(
+        Path::new(env!("CARGO_BIN_EXE_saddle-sandbox")),
+        &[],
+        &spec,
+        Duration::from_secs(45),
+        8192,
+        &NEVER,
+        &mut || {},
+    );
+    if socket.exists() {
+        fs::remove_file(socket).unwrap();
+    }
+    let output = result.unwrap();
+    assert_eq!(output.code, Some(0), "{output:?}");
 }

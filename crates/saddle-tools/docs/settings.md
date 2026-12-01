@@ -420,6 +420,14 @@ in the same launch profile. The private namespace maps just the existing primary
 instead of to 0. It cannot select another group or map another user's UID, and it does not
 enable setuid elevation. The default is `false`; `true` requires a nonempty `unix-listen` list.
 
+For real host peer credentials, use `unix-listen-identity = "host"` and a numeric
+`unix-listen-directory-group` with exactly one listener directory. Host mode cannot be combined
+with `preserve-primary-gid`. The host administrator must install the optional
+`/usr/libexec/saddle-host-listener` capability helper, authorize the exact UID, GID and directory in
+`/etc/saddle/unix-listen-host`, and prepare the root-owned sticky setgid directory. See the repository's
+`docs/host-listener-setup.md`. The launch still has a private network namespace and `no_new_privs`.
+`unix-listen-identity = "namespaced"` restores the default and clears an inherited directory GID.
+
 ## standard-tools
 
 Each shipped WASI component runs only if `[standard-tools]` selects it, and the scopes listed there

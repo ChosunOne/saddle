@@ -2,6 +2,7 @@ use crate::mcp::Exposure;
 use saddle_policy::audit;
 use serde_json::to_value as json_value;
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::mem;
@@ -191,8 +192,10 @@ enum AuditCmd {
 }
 
 fn main() -> ExitCode {
-    if env::args_os().nth(1).is_some_and(|a| a == "__sandbox") {
-        saddle_sandbox::helper_main();
+    match env::args_os().nth(1).as_deref().and_then(OsStr::to_str) {
+        Some("__sandbox") => saddle_sandbox::helper_main(),
+        Some("__sandbox_host_listener") => saddle_sandbox::host_listener_main(),
+        _ => {}
     }
     let cli = Cli::parse();
     match run(cli) {
@@ -1118,6 +1121,9 @@ fn check(dir: &Path, overrides: &config::Overrides) -> Result<ExitCode> {
                 "    preserve-primary-gid = {}",
                 profile.preserve_primary_gid
             );
+            if let Some(gid) = profile.unix_listen_host_gid {
+                println!("    unix-listen-identity = host; unix-listen-directory-group = {gid}");
+            }
             if let Some(seconds) = profile.timeout_secs {
                 println!("    timeout-secs = {seconds}");
             }
