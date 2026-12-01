@@ -1833,6 +1833,22 @@ pub fn call_detail(call: &ToolCall) -> String {
         return "(input is not valid JSON)".to_owned();
     };
     let field = |k: &str| v[k].as_str().filter(|s| !s.is_empty());
+    if call.name == "run_binary" {
+        let Some(profile) = field("profile") else {
+            return "(missing launch profile)".into();
+        };
+        let mut detail = launch_argument(profile);
+        if let Some(argv) = v["argv"].as_array() {
+            for arg in argv {
+                detail.push(' ');
+                detail.push_str(
+                    &arg.as_str()
+                        .map_or_else(|| arg.to_string(), launch_argument),
+                );
+            }
+        }
+        return detail;
+    }
     match (field("pattern"), field("path"), field("command")) {
         (Some(pattern), Some(path), _) => format!("{pattern}  in {path}"),
         (Some(pattern), None, _) => pattern.to_owned(),
@@ -1844,6 +1860,18 @@ pub fn call_detail(call: &ToolCall) -> String {
             (None, Some(task)) => task.to_owned(),
             (None, None) => String::new(),
         },
+    }
+}
+
+fn launch_argument(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_./:@%+=,-".contains(&byte))
+    {
+        arg.to_owned()
+    } else {
+        format!("{arg:?}")
     }
 }
 
@@ -2632,6 +2660,19 @@ mod tests {
             "cargo test"
         );
         assert_eq!(detail(json!({})), "");
+    }
+
+    #[test]
+    fn named_launch_detail_shows_profile_and_literal_arguments() {
+        let detail = |input| call_detail(&call("run_binary", input));
+        assert_eq!(
+            detail(
+                json!({"profile": "sim", "argv": ["-j", "Saddle echo approval test", "/usr/bin/echo", "hello", "", "line\nbreak", "$(date)"]})
+            ),
+            r#"sim -j "Saddle echo approval test" /usr/bin/echo hello "" "line\nbreak" "$(date)""#,
+        );
+        assert_eq!(detail(json!({"profile": "sim", "argv": []})), "sim");
+        assert_eq!(detail(json!({"argv": []})), "(missing launch profile)");
     }
 
     fn call(name: &str, input: serde_json::Value) -> ToolCall {

@@ -5121,6 +5121,11 @@ cannot signal them; cleanup is best effort. Trust the executable and its entire 
 surface. Audit records the mode. This does not expand the plugin's own WASI authority,
 ordinary `exec`, or D209–D210. No capability-bearing helper or host policy file is involved.
 
+**D214.** The `run_binary` call header shows the selected launch profile and its literal arguments
+while the call runs and on transcript replay. Arguments with spaces, control characters or other
+special characters are quoted and escaped for display, so empty arguments and argument boundaries
+remain visible. The header describes the request, not a shell command or an audit record.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |
