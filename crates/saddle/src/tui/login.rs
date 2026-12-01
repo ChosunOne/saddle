@@ -514,6 +514,7 @@ impl Login {
                 .choices
                 .iter()
                 .any(|choice| !choice.custom && choice.name == self.fields[self.at].value.trim());
+        let decision_only = self.choice().decision_only;
         let field = &mut self.fields[self.at];
         field.value = field.value.trim().to_owned();
         let value = field.value.as_str();
@@ -546,11 +547,11 @@ impl Login {
             return Outcome::Stay;
         }
         self.error = None;
-        if field.kind == FieldKind::Key && self.choice().decision_only {
+        if kind == FieldKind::Key && decision_only {
             return Outcome::SaveTypesafeKey(mem::take(&mut self.fields[self.at].value));
         }
+        let chosen_api = field.api();
         if self.at + 1 < self.fields.len() {
-            let chosen_api = field.api();
             self.at += 1;
             if kind == FieldKind::Api {
                 let url = &mut self.fields[self.at];
@@ -913,6 +914,8 @@ mod tests {
         let mut l = login(None, false);
         press(&mut l, KeyCode::Up);
         press(&mut l, KeyCode::Enter);
+        clear(&mut l);
+        type_text(&mut l, "anthropic-gateway");
         press(&mut l, KeyCode::Enter);
         clear(&mut l);
         type_text(&mut l, "anthropic");
@@ -925,7 +928,7 @@ mod tests {
         };
         assert_eq!(draft.api, Some(Api::Anthropic));
         assert_eq!(draft.key.as_deref(), Some("test-key"));
-        l.models(id, Ok(listed("local", &["test-model"])));
+        l.models(id, Ok(listed("anthropic-gateway", &["test-model"])));
         let Outcome::Submit(request) = press(&mut l, KeyCode::Enter) else {
             panic!("expected a submit")
         };
