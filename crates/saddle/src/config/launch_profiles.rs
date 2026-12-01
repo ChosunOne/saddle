@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::env;
+use std::fs::canonicalize;
 use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
 
@@ -63,15 +64,12 @@ pub struct Resolved {
 pub fn validate_global(definitions: &Definitions) -> Result<()> {
     for (name, definition) in definitions {
         validate(name, definition)?;
-        let Some(executable) = &definition.executable else {
+        if definition.executable.is_none() {
             bail!("launch-profiles.{name} needs an executable");
-        };
+        }
         if name == CLAUDE_CODE {
-            if definition.execution != Some(Execution::Host) || !Path::new(executable).is_absolute()
-            {
-                bail!(
-                    "launch-profiles.{name} requires host execution and an absolute executable path"
-                );
+            if definition.execution != Some(Execution::Host) {
+                bail!("launch-profiles.{name} requires host execution");
             }
             validate_host(name, definition)?;
         }
@@ -375,16 +373,49 @@ fn check_path(written: &str, protected: &[PathBuf]) -> Result<PathBuf> {
 }
 
 #[derive(Default)]
-pub struct Baselines(BTreeMap<PathBuf, Result<[u8; 32], String>>);
+pub struct Baselines {
+    digests: BTreeMap<PathBuf, Result<[u8; 32], String>>,
+    claude_targets: BTreeMap<PathBuf, Result<PathBuf, String>>,
+}
 
 impl Baselines {
     pub fn enroll(&mut self, profiles: &BTreeMap<String, Resolved>) {
-        for profile in profiles.values().filter(|profile| profile.verify_sha256) {
-            for path in [&profile.executable].into_iter().chain(&profile.helpers) {
-                self.0
+        for (name, profile) in profiles {
+            let executable = if name == CLAUDE_CODE {
+                let target = self
+                    .claude_targets
+                    .entry(profile.executable.clone())
+                    .or_insert_with(|| {
+                        canonicalize(&profile.executable).map_err(|error| error.to_string())
+                    });
+                let Ok(target) = target else {
+                    continue;
+                };
+                target
+            } else {
+                &profile.executable
+            };
+            if !profile.verify_sha256 {
+                continue;
+            }
+            for path in [executable].into_iter().chain(&profile.helpers) {
+                self.digests
                     .entry(path.clone())
                     .or_insert_with(|| launch_digest(path).map_err(|error| error.to_string()));
             }
+        }
+    }
+
+    pub fn claude_target(&self, configured: &Path) -> Result<&Path> {
+        match self.claude_targets.get(configured) {
+            Some(Ok(target)) => Ok(target),
+            Some(Err(why)) => bail!(
+                "cannot resolve claude code executable {}: {why}; restart Saddle after checking the path",
+                configured.display()
+            ),
+            None => bail!(
+                "claude code executable was not resolved; restart Saddle after checking the path"
+            ),
         }
     }
 
@@ -392,7 +423,7 @@ impl Baselines {
         if !profile.verify_sha256 {
             return Ok(None);
         }
-        match self.0.get(path) {
+        match self.digests.get(path) {
             Some(Ok(digest)) => Ok(Some(*digest)),
             result => {
                 let why = match result {
@@ -412,6 +443,7 @@ impl Baselines {
 mod tests {
     use super::{Baselines, resolve};
     use std::fs;
+    use std::os::unix::fs::symlink;
     use std::path::PathBuf;
     use std::slice::from_ref;
     use tempfile::tempdir;
@@ -433,6 +465,49 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn claude_code_symlink_target_and_digest_survive_reload() {
+        let dir = tempdir().unwrap();
+        let alias = dir.path().join("claude");
+        let first = dir.path().join("v1");
+        let second = dir.path().join("v2");
+        fs::write(&first, b"\x7fELF-first").unwrap();
+        fs::write(&second, b"\x7fELF-second").unwrap();
+        symlink("v1", &alias).unwrap();
+        let base = format!(
+            "[claude-code]\nexecution = 'host'\nexecutable = {alias:?}\nverify-sha256 = true"
+        );
+        let profiles = || resolve(toml::from_str(&base).unwrap(), Default::default(), &[]).unwrap();
+        let mut baselines = Baselines::default();
+        baselines.enroll(&profiles());
+        let first_target = baselines.claude_target(&alias).unwrap().to_owned();
+        assert_eq!(first_target, fs::canonicalize(first).unwrap());
+        let original = baselines
+            .expected(&profiles()["claude-code"], &first_target)
+            .unwrap();
+        assert!(original.is_some());
+        fs::remove_file(&alias).unwrap();
+        symlink("v2", &alias).unwrap();
+        baselines.enroll(&profiles());
+        assert_eq!(baselines.claude_target(&alias).unwrap(), first_target);
+        assert_eq!(
+            baselines
+                .expected(&profiles()["claude-code"], &first_target)
+                .unwrap(),
+            original
+        );
+        let mut restarted = Baselines::default();
+        restarted.enroll(&profiles());
+        let target = restarted.claude_target(&alias).unwrap();
+        assert_eq!(target, fs::canonicalize(second).unwrap());
+        assert_ne!(
+            restarted
+                .expected(&profiles()["claude-code"], target)
+                .unwrap(),
+            original
+        );
     }
 
     #[test]

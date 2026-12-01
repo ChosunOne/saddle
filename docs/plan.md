@@ -5215,6 +5215,15 @@ bounded text replay on each user turn and streams text into the existing transcr
 background turns, Saddle compaction, and exact model usage accounting are not part of this driver.
 D221 remains available for a user-launched MCP client in its own session.
 
+**D223.** The protected `claude-code` provider profile accepts the official installer's symlink
+as an executable path, including the `~/` form. Enrollment resolves each configured path once
+per session; `/reload` retains that target (or resolution error) and any enrolled digest. The
+launch checks both the configured path and target against protected and agent-writable locations,
+then uses the existing no-follow executable open, ELF check, and optional digest verification on
+the target. A new session after an update resolves the link again. Trust the whole symlink chain
+on enrollment. This exception is only for the reserved D222 provider, not ordinary launch profiles,
+helpers, or workspace file tools.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

@@ -258,12 +258,14 @@ pub fn claude_launch(session: &mut Session, argv: &[String], cwd: &Path) -> Resu
     let paths = |paths: Vec<PathBuf>| -> Result<Vec<PathBuf>> {
         paths.iter().map(|path| resolve_missing(path)).collect()
     };
+    let target = session
+        .launch_baselines
+        .claude_target(&profile.executable)?;
     let executable_sha256 = session
         .launch_baselines
-        .expected(profile, &profile.executable)
+        .expected(profile, target)
         .map_err(|why| anyhow!(why))?;
-    let program = profile
-        .executable
+    let program = target
         .to_str()
         .context("claude code executable path is not utf-8")?;
     if program
@@ -291,6 +293,29 @@ pub fn claude_launch(session: &mut Session, argv: &[String], cwd: &Path) -> Resu
             )
             .collect(),
     )?;
+    let alias = &profile.executable;
+    let alias_parent = resolve_missing(
+        alias
+            .parent()
+            .context("claude code executable has no parent directory")?,
+    )?;
+    let resolved_alias = alias_parent.join(
+        alias
+            .file_name()
+            .context("claude code executable has no file name")?,
+    );
+    for candidate in [alias.as_path(), resolved_alias.as_path(), target] {
+        if protected
+            .iter()
+            .chain(&agent_write)
+            .any(|claim| candidate.starts_with(claim) || claim.starts_with(candidate))
+        {
+            bail!(
+                "claude code executable path overlaps protected or agent-writable paths: {}",
+                candidate.display()
+            );
+        }
+    }
     let mut environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
     if let Some(home) = session.host_env.iter().find(|(key, _)| key == "HOME") {
         environment.push(home.clone());

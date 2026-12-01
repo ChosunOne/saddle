@@ -271,6 +271,13 @@ effect. Host profiles cannot mix in sandbox claims or `helpers`, and calls canno
 cancellation stop waiting and try to kill the process group; they cannot guarantee cleanup of
 elevated or detached descendants. See [named launches](docs/settings.md#launch-profiles).
 
+The reserved `claude-code` provider profile is the exception to the executable path's no-symlink
+rule: it accepts an absolute path or `~/` path to the official binary, including the installer
+symlink `~/.local/bin/claude`. Saddle remembers the resolved target for the session, including
+across `/reload`, and launches that native ELF through the same pinned, no-follow open. Both the
+configured path and target must be outside protected and agent-writable locations. Restart after
+updating the link. Ordinary `run_binary` profiles and helpers do not follow symlinks.
+
 **Unix listener peer IDs.** By default, Linux maps only the launch user's UID and primary GID
 into the private user namespace. Programs that authorize clients using `SO_PEERCRED` must account
 for namespace-local IDs and unmapped peers.

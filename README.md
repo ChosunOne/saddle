@@ -127,12 +127,12 @@ On Linux, Saddle can stream the official Claude Code CLI into its own transcript
 Code separately and, if needed, run `claude auth login` in your terminal. `claude auth status`
 checks the login. Saddle does not read Claude Code's credentials or relay its HTTP requests.
 
-In Saddle's **protected user config**, define the named launch profile. Use the real absolute
-path to the native binary, not a symlink (for example, use `readlink -f "$(command -v claude)"`):
+In Saddle's **protected user config**, define the named launch profile. You can use the
+installer's symlink directly; it must point to the native Claude Code binary, not a wrapper script:
 
 ```toml
 [launch-profiles.claude-code]
-executable = "/absolute/path/to/the/official/claude"
+executable = "~/.local/bin/claude"
 execution = "host"
 verify-sha256 = true
 timeout-secs = 300
@@ -147,6 +147,7 @@ The bridge offers only enabled `read`, `ls`, `find`, `grep`, `write`, `edit`, `p
 not shell tools or third-party plugins.
 
 Restart Saddle and use `/login` or `/model` to pick `claude-code` and `sonnet`, `opus`, or `haiku`.
+If Claude Code updates the symlink to a new version, restart Saddle to pick up the new target.
 If you aren't signed in, Saddle points you back to `claude auth login`. Each foreground turn starts
 with a new Claude Code process and bounded text history; image input, Saddle compaction, and
 background model turns are not supported with this provider.

@@ -679,7 +679,9 @@ rather than loosening it.
   not implied by read paths; `allow_children: false` narrows a call to the initial executable.
   Explicit entry points and helpers can be user-installed but must be outside agent write reach
   (D188). `verify-sha256 = true` opts a profile into session-baseline checks for its entry point
-  and helpers; reload does not refresh an existing baseline (D189). Do not add these paths to
+  and helpers; reload does not refresh an existing baseline (D189). Only the reserved Claude Code
+  provider can resolve a configured executable symlink, once per session before the no-follow
+  launch (D223). Do not add these paths to
   roots, file-tool access, or the ordinary exec sandbox. Named launches read the current workspace
   by default; `read-workspace = false` opts out without changing the extra `read` list (D190)
   and `write-workspace = false` removes the D193 write claim. A `write` list names the directories

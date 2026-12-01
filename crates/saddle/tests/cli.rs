@@ -3665,6 +3665,9 @@ fn mcp_stdio_bridge_dispatches_only_exported_tools_through_policy() {
 fn claude_code_streams_and_dispatches_in_the_current_session() {
     let env = Env::new();
     let mock = env.outside.path().join("claude-mock");
+    let alias = env.home.path().join(".local/bin/claude");
+    fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    symlink(&mock, &alias).unwrap();
     let compile = Command::new("rustc")
         .args(["--edition=2024", "tests/fixtures/claude-code.rs", "-o"])
         .arg(&mock)
@@ -3678,10 +3681,7 @@ fn claude_code_streams_and_dispatches_in_the_current_session() {
     let mut config: toml::Table = env.policy().parse().unwrap();
     config.insert(
         "launch-profiles".into(),
-        format!(
-            "[claude-code]\nexecutable = {:?}\nexecution = \"host\"\ntimeout-secs = 10\n",
-            mock.to_str().unwrap()
-        )
+        "[claude-code]\nexecutable = '~/.local/bin/claude'\nexecution = 'host'\nverify-sha256 = true\ntimeout-secs = 10\n"
         .parse::<toml::Table>()
         .unwrap()
         .into(),
@@ -3705,6 +3705,19 @@ fn claude_code_streams_and_dispatches_in_the_current_session() {
                 .unwrap(),
         );
     });
+    let writable = env.path("fake-claude");
+    fs::copy(&mock, &writable).unwrap();
+    fs::remove_file(&alias).unwrap();
+    symlink(&writable, &alias).unwrap();
+    let denied_target = run();
+    assert!(!denied_target.status.success());
+    assert!(
+        stderr(&denied_target).contains("overlaps protected or agent-writable paths"),
+        "{}",
+        stderr(&denied_target)
+    );
+    fs::remove_file(&alias).unwrap();
+    symlink(&mock, &alias).unwrap();
     let missing = run();
     assert!(!missing.status.success());
     assert!(
