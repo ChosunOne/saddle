@@ -1561,7 +1561,7 @@ impl Controller {
     fn check_models(&self, id: u64, draft: Draft) -> Result<()> {
         let config = match &draft.base_url {
             Some(url) => provider::ProviderConfig {
-                api: provider::Api::Openai,
+                api: draft.api.unwrap_or(provider::Api::Openai),
                 base_url: url.trim_end_matches('/').to_owned(),
                 model: String::new(),
                 api_key_env: None,
@@ -1585,6 +1585,7 @@ impl Controller {
         };
         let key = match draft.key {
             Some(key) => Some(key),
+            None if draft.base_url.is_some() => None,
             None => {
                 let auth = AuthStore::load(&self.paths.auth_store())?;
                 provider::available_key(&config, auth.key(&draft.provider))
@@ -2283,6 +2284,22 @@ impl Controller {
     }
 
     fn login(&self, app: &mut App, req: &LoginRequest) -> Result<()> {
+        if req.base_url.is_some() {
+            let user = UserConfig::load(&self.paths.user_config())?;
+            if user.providers.contains_key(&req.provider)
+                || provider::builtin_names().contains(&req.provider)
+            {
+                bail!("a provider with that name already exists");
+            }
+            if req.key.is_none() {
+                let auth = AuthStore::load(&self.paths.auth_store())?;
+                if auth.key(&req.provider).is_some() || auth.oauth(&req.provider).is_some() {
+                    bail!(
+                        "a saved credential already uses that name; pick a different name or enter a new key"
+                    );
+                }
+            }
+        }
         if let Some(key) = &req.key {
             let path = self.paths.auth_store();
             let mut auth = AuthStore::load(&path)?;
@@ -2292,7 +2309,11 @@ impl Controller {
         if let Some(url) = &req.base_url {
             config::edit(&self.paths.user_config(), |doc| {
                 let table = config::provider_table(doc, &req.provider)?;
-                table["api"] = toml_edit::value("openai");
+                let api = match req.api {
+                    Some(provider::Api::Anthropic) => "anthropic",
+                    _ => "openai",
+                };
+                table["api"] = toml_edit::value(api);
                 table["base-url"] = toml_edit::value(url.as_str());
                 Ok(())
             })?;
@@ -2874,6 +2895,7 @@ mod tests {
                 key: Some("sk-entered".into()),
                 model: "chosen-at-login".into(),
                 base_url: None,
+                api: None,
             }),
         );
         assert_eq!(app.header.model, "chosen-at-login");
@@ -2905,12 +2927,14 @@ mod tests {
                 provider: "mine".into(),
                 key: None,
                 model: "qwen".into(),
-                base_url: Some("http://127.0.0.1:8080/v1".into()),
+                base_url: Some("http://127.0.0.1:8080".into()),
+                api: Some(provider::Api::Anthropic),
             }),
         );
         let written = fs::read_to_string(c.paths.user_config()).unwrap();
         assert!(written.contains("[providers.mine]"), "{written}");
-        assert!(written.contains("http://127.0.0.1:8080/v1"), "{written}");
+        assert!(written.contains("http://127.0.0.1:8080"), "{written}");
+        assert!(written.contains("api = \"anthropic\""), "{written}");
         assert!(
             !written.contains("provider = \"mine\""),
             "the provider in force is not a default: {written}"

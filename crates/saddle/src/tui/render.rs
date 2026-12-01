@@ -2584,7 +2584,7 @@ fn login_title(login: &Login) -> String {
         };
     }
     if c.custom {
-        return " Add an OpenAI-compatible server ".to_owned();
+        return " Add a compatible server ".to_owned();
     }
     format!(" Log in to {} ", c.name)
 }

@@ -116,6 +116,11 @@ not supported by this integration.
 
 ## Configure
 
+In `/login`, choose **other compatible server** to add a custom OpenAI or Anthropic chat server.
+For an Anthropic-compatible server, choose `anthropic` and enter the base URL **without** the
+trailing `/v1`: Saddle appends `/v1/models` for discovery and `/v1/messages` for chat. If the
+server does not offer model discovery, enter its model ID manually.
+
 Grants live in protected configuration, **never in the checkout** — a sandboxed command can write
 everything its roots allow, so a policy file in the repository would be no protection at all.
 

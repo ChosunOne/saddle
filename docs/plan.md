@@ -5183,6 +5183,12 @@ that key when `TYPESAFE_API_KEY` is absent or blank. Logout removes the saved cr
 an environment key can still be used. TypeSafe System One does not become a chat provider, and its
 credential store entry is separate from any chat provider named `typesafe`.
 
+**D220.** The TUI's `/login` custom server form selects `openai` or `anthropic` before the base URL.
+The selection drives both model discovery and the persisted `[providers.<name>] api`; it uses the
+existing D84 clients and base URL conventions. A new server's model probe uses only the key typed
+for that server, not a stored credential for the same name. The provider becomes the current
+session's choice, not the default for new sessions (D91).
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

@@ -2,8 +2,8 @@ use std::mem;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::provider::ModelsError;
 use crate::provider::decisions::Backend;
+use crate::provider::{Api, ModelsError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
@@ -28,6 +28,7 @@ pub struct Device {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldKind {
     Name,
+    Api,
     BaseUrl,
     Key,
 }
@@ -50,6 +51,14 @@ impl Field {
         }
     }
 
+    fn api(&self) -> Option<Api> {
+        match self.value.as_str() {
+            "openai" => Some(Api::Openai),
+            "anthropic" => Some(Api::Anthropic),
+            _ => None,
+        }
+    }
+
     pub fn masked(&self) -> bool {
         self.kind == FieldKind::Key
     }
@@ -60,6 +69,7 @@ pub struct Draft {
     pub provider: String,
     pub key: Option<String>,
     pub base_url: Option<String>,
+    pub api: Option<Api>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +78,7 @@ pub struct LoginRequest {
     pub key: Option<String>,
     pub model: String,
     pub base_url: Option<String>,
+    pub api: Option<Api>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,7 +152,7 @@ pub struct Login {
     next_id: u64,
 }
 
-pub const CUSTOM_LABEL: &str = "other OpenAI-compatible server";
+pub const CUSTOM_LABEL: &str = "other compatible server";
 pub const MODEL_ROWS: usize = 12;
 
 impl Login {
@@ -245,6 +256,12 @@ impl Login {
             vec![
                 Field::new(FieldKind::Name, "Name for this server", "local", false),
                 Field::new(
+                    FieldKind::Api,
+                    "API format (openai or anthropic)",
+                    "openai",
+                    false,
+                ),
+                Field::new(
                     FieldKind::BaseUrl,
                     "Base URL",
                     "http://127.0.0.1:8080/v1",
@@ -320,6 +337,7 @@ impl Login {
             provider: self.choice().name.clone(),
             key: None,
             base_url: None,
+            api: None,
         };
         self.next_id += 1;
         let id = self.next_id;
@@ -460,6 +478,7 @@ impl Login {
                             key: draft.as_ref().and_then(|draft| draft.key.clone()),
                             model: pick.model,
                             base_url: draft.as_ref().and_then(|draft| draft.base_url.clone()),
+                            api: draft.as_ref().and_then(|draft| draft.api),
                         });
                     }
                     _ => {}
@@ -484,6 +503,17 @@ impl Login {
     }
 
     fn advance(&mut self) -> Outcome {
+        let api = self
+            .fields
+            .iter()
+            .find(|field| field.kind == FieldKind::Api)
+            .and_then(Field::api);
+        let kind = self.fields[self.at].kind;
+        let is_existing = kind == FieldKind::Name
+            && self
+                .choices
+                .iter()
+                .any(|choice| !choice.custom && choice.name == self.fields[self.at].value.trim());
         let field = &mut self.fields[self.at];
         field.value = field.value.trim().to_owned();
         let value = field.value.as_str();
@@ -500,6 +530,10 @@ impl Login {
             FieldKind::Name if self.builtin.iter().any(|b| b == value) => {
                 Some(format!("{value} is a built-in provider; pick another name"))
             }
+            FieldKind::Name if is_existing => {
+                Some("a provider with that name already exists".into())
+            }
+            FieldKind::Api if field.api().is_none() => Some("use openai or anthropic".into()),
             FieldKind::BaseUrl
                 if !(value.starts_with("http://") || value.starts_with("https://")) =>
             {
@@ -516,7 +550,16 @@ impl Login {
             return Outcome::SaveTypesafeKey(mem::take(&mut self.fields[self.at].value));
         }
         if self.at + 1 < self.fields.len() {
+            let chosen_api = field.api();
             self.at += 1;
+            if kind == FieldKind::Api {
+                let url = &mut self.fields[self.at];
+                if chosen_api == Some(Api::Anthropic) && url.value == "http://127.0.0.1:8080/v1" {
+                    url.value = "http://127.0.0.1:8080".into();
+                } else if chosen_api == Some(Api::Openai) && url.value == "http://127.0.0.1:8080" {
+                    url.value = "http://127.0.0.1:8080/v1".into();
+                }
+            }
             return Outcome::Stay;
         }
         let get = |kind| {
@@ -535,6 +578,7 @@ impl Login {
             },
             key: get(FieldKind::Key),
             base_url: get(FieldKind::BaseUrl),
+            api,
         };
         self.next_id += 1;
         self.stage = Stage::Checking { id: self.next_id };
@@ -570,6 +614,7 @@ impl Login {
             provider: self.choice().name.clone(),
             key: None,
             base_url: None,
+            api: None,
         };
         self.next_id += 1;
         let check = self.next_id;
@@ -836,6 +881,7 @@ mod tests {
                 key: Some("sk-abc".into()),
                 model: "gpt-mini".into(),
                 base_url: None,
+                api: None,
             })
         );
     }
@@ -857,8 +903,34 @@ mod tests {
                 key: None,
                 model: "hf:zai-org/GLM-5.3".into(),
                 base_url: None,
+                api: None,
             })
         );
+    }
+
+    #[test]
+    fn a_new_anthropic_server_keeps_its_format_through_model_selection() {
+        let mut l = login(None, false);
+        press(&mut l, KeyCode::Up);
+        press(&mut l, KeyCode::Enter);
+        press(&mut l, KeyCode::Enter);
+        clear(&mut l);
+        type_text(&mut l, "anthropic");
+        press(&mut l, KeyCode::Enter);
+        assert_eq!(l.fields[l.at].value, "http://127.0.0.1:8080");
+        press(&mut l, KeyCode::Enter);
+        type_text(&mut l, "test-key");
+        let Outcome::Check(id, draft) = press(&mut l, KeyCode::Enter) else {
+            panic!("expected a check")
+        };
+        assert_eq!(draft.api, Some(Api::Anthropic));
+        assert_eq!(draft.key.as_deref(), Some("test-key"));
+        l.models(id, Ok(listed("local", &["test-model"])));
+        let Outcome::Submit(request) = press(&mut l, KeyCode::Enter) else {
+            panic!("expected a submit")
+        };
+        assert_eq!(request.api, Some(Api::Anthropic));
+        assert_eq!(request.base_url.as_deref(), Some("http://127.0.0.1:8080"));
     }
 
     #[test]
@@ -872,6 +944,7 @@ mod tests {
         assert!(l.error.as_deref().unwrap().contains("built-in"));
         clear(&mut l);
         type_text(&mut l, "box");
+        press(&mut l, KeyCode::Enter);
         press(&mut l, KeyCode::Enter);
         clear(&mut l);
         type_text(&mut l, "localhost:8080");
@@ -889,6 +962,7 @@ mod tests {
                 provider: "box".into(),
                 key: None,
                 base_url: Some("http://box:8080/v1".into()),
+                api: Some(Api::Openai),
             }
         );
         l.models(id, Ok(listed("box", &["qwen"])));
