@@ -5163,6 +5163,19 @@ include the principal, call id, input length/hash and admission/usage, not evide
 The request inherits the tool deadline, sends once without redirects or retries, and never assumes
 local cancellation can recall remote processing. The standalone CLI keeps its full JSON surface.
 
+**D218.** Decisions also supports TypeSafe AI System One. Protected `[decisions] provider`
+selects `openai` (default) or `typesafe`; standalone `saddle decide --provider` can override it.
+TypeSafe uses bearer `TYPESAFE_API_KEY` (withheld from sandboxed commands), `/v1/systemone`, and
+`jev-latest` by default. Optional `base-url` and `model` in that table apply only to TypeSafe.
+Standalone `--list-models` uses TypeSafe's authenticated `/v1/models` endpoint. The JSON wire
+format remains native: TypeSafe takes `state` and named questions and returns an answer map;
+OpenAI still takes `input` with a question array and returns an answer array. The tool schema
+exposes both forms, but only the protected provider's form can be sent. Its TypeSafe form accepts
+text or structured JSON and `noul`, `choice`, and `score`, without image assets or `box`. CLI support
+covers the JSON evaluation schema for those types, not experimental vision or multipart uploads.
+D217's admission, limits and accounting apply to both backends; the recorded usage names the
+provider and model that evaluated the request. No chat provider settings are changed.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

@@ -572,6 +572,15 @@ terminal's default (D72, D73). The roles are pi's: `accent`, `border`, `text`, `
 `toolDiff*` roles and the `syntax*` ones. `/theme` previews every theme and `--use-theme` picks one
 for a run.
 
+## decisions
+
+`[decisions] provider` selects `openai` (default) or `typesafe` for the `decide` agent tool and
+standalone command (D218). `saddle decide --provider` overrides the choice only for that invocation.
+TypeSafe uses `TYPESAFE_API_KEY`, `model = "jev-latest"`, and
+`base-url = "https://api.typesafe.ai/v1"` by default. The last two keys are TypeSafe overrides;
+OpenAI retains `[providers.openai]` for endpoint and credentials. The agent tool still requires the
+separately selected `[standard-tools] decide = ["model-invoke"]` and its parent grant (D217).
+
 ## providers
 
 `[providers.<name>]` declares one endpoint, or overrides a field of a built-in one (`synthetic`,

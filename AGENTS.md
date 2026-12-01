@@ -78,10 +78,11 @@ Inside `crates/saddle/src`:
 intercepts `__sandbox` before clap parses anything — that is the helper process path, and it must stay
 first in `main`.
 
-`saddle decide` (D216) sends explicitly supplied stdin JSON to the OpenAI API-key provider's
-`/decisions` endpoint and prints the JSON result without opening a session. The separately selected
-shipped `decide` tool (D217) sends only explicit text and questions through that endpoint. It
-requires delegated `model-invoke` authority and does not switch models or act on the answers.
+`saddle decide` (D216, D218) sends explicitly supplied stdin JSON to OpenAI `/decisions` or
+TypeSafe `/systemone` and prints the native result without opening a session. The separately
+selected shipped `decide` tool (D217–D218) uses the protected decision provider and only explicit
+evidence and questions. It requires delegated `model-invoke` authority and does not switch the
+chat model or act on the answers.
 
 The ordinary tool names are `read`, `write`, `edit`, `patch`, `ls`, `find`, `grep`, `bash`, `run_binary`, `tasks`,
 `fetch`, `websearch`, `agent`, `swarm`, `decide`, `session_query`, `config_help`, `plugin_help`, `saddle_check` and `ask` (`tools::NAMES`); each runs a

@@ -1,5 +1,5 @@
 use crate::mcp::Exposure;
-use crate::provider::decisions;
+use crate::provider::decisions::{self, Backend as DecisionBackend};
 use saddle_policy::audit;
 use serde_json::{to_value as json_value, to_writer as write_json};
 use std::env;
@@ -120,8 +120,16 @@ enum Cmd {
         #[command(flatten)]
         agent: AgentArgs,
     },
-    #[command(about = "Send a Decisions API request (JSON on stdin) and print the JSON response")]
-    Decide,
+    #[command(about = "Query OpenAI Decisions or TypeSafe System One (JSON on stdin)")]
+    Decide {
+        #[arg(long = "provider", value_enum)]
+        decision_provider: Option<DecisionBackend>,
+        #[arg(
+            long,
+            help = "List available TypeSafe models instead of reading a request"
+        )]
+        list_models: bool,
+    },
     Check,
     Tool {
         name: String,
@@ -215,8 +223,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
         return verify(log);
     }
     let paths = paths::Paths::from_env()?;
-    if matches!(&cli.cmd, Some(Cmd::Decide)) {
-        return decide(&paths);
+    if let Some(Cmd::Decide {
+        decision_provider,
+        list_models,
+    }) = &cli.cmd
+    {
+        return decide(&paths, *decision_provider, *list_models);
     }
     let migrated: Vec<PathBuf> =
         config::migrate(&paths.user_config(), &paths.policies_dir()).unwrap_or_default();
@@ -299,7 +311,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Some(Cmd::Login { provider }) => login(&provider, &paths),
         Some(Cmd::Logout { provider }) => logout(&provider, &paths),
         Some(Cmd::Session { cmd }) => session_cmd(cmd, &paths),
-        Some(Cmd::Decide) => unreachable!("handled above"),
+        Some(Cmd::Decide { .. }) => unreachable!("handled above"),
         Some(Cmd::Audit { .. }) => unreachable!("handled above"),
     }
 }
@@ -1326,7 +1338,41 @@ fn usage_line(quota: &provider::Quota, spent: Option<f64>, now: SystemTime) -> S
     }
 }
 
-fn decide(paths: &paths::Paths) -> Result<ExitCode> {
+fn decide(
+    paths: &paths::Paths,
+    backend: Option<DecisionBackend>,
+    list_models: bool,
+) -> Result<ExitCode> {
+    let user = UserConfig::load(&paths.user_config())?;
+    let backend = backend.unwrap_or(user.decisions.provider);
+    if list_models && backend != DecisionBackend::Typesafe {
+        bail!("decision model listing is available with --provider typesafe");
+    }
+    let auth = if backend == DecisionBackend::Openai {
+        auth::AuthStore::load(&paths.auth_store())?
+    } else {
+        auth::AuthStore::default()
+    };
+    let target = decisions::resolve(
+        &user.decisions,
+        backend,
+        &user.providers,
+        auth.key("openai"),
+    )?;
+    let result = if list_models {
+        decisions::list_models(&target)?
+    } else {
+        let bytes = read_decision_input()?;
+        let request = decisions::request(&bytes, &target)?;
+        decisions::create(&target, &request)?
+    };
+    let mut out = io::stdout().lock();
+    write_json(&mut out, &result)?;
+    writeln!(out)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn read_decision_input() -> Result<Vec<u8>> {
     const MAX_REQUEST: u64 = 64 * 1024 * 1024;
     if stdin().is_terminal() {
         bail!(
@@ -1342,15 +1388,7 @@ fn decide(paths: &paths::Paths) -> Result<ExitCode> {
     if bytes.len() as u64 > MAX_REQUEST {
         bail!("decision request exceeds 64 MiB");
     }
-    let request = decisions::request(&bytes)?;
-    let user = UserConfig::load(&paths.user_config())?;
-    let config = provider::endpoint("openai", &user.providers)?;
-    let auth = auth::AuthStore::load(&paths.auth_store())?;
-    let response = decisions::create(&config, auth.key("openai"), &request)?;
-    let mut out = io::stdout().lock();
-    write_json(&mut out, &response)?;
-    writeln!(out)?;
-    Ok(ExitCode::SUCCESS)
+    Ok(bytes)
 }
 
 fn login(provider_name: &str, paths: &paths::Paths) -> Result<ExitCode> {

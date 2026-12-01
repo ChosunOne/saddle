@@ -83,6 +83,35 @@ transcript. It uses the OpenAI API key even when the agent chats through another
 Calls count against the session's model token budget. If the grant has a `cost-per-session`
 ceiling, the tool refuses the call because it cannot estimate the Decisions API price.
 
+For [TypeSafe AI System One](https://docs.typesafe.ai/api/system-one), set `TYPESAFE_API_KEY`
+in the environment that launches Saddle. The CLI also supports a one-off provider selection:
+
+```sh
+saddle decide --provider typesafe <<'JSON'
+{
+  "state": {"ticket": "I was charged twice for my order."},
+  "questions": {
+    "billing": {"type": "noul", "instructions": "Is this about billing?"}
+  }
+}
+JSON
+saddle decide --provider typesafe --list-models
+```
+
+To select TypeSafe for the agent tool and as the CLI default, set `[decisions]` in protected config:
+
+```toml
+[decisions]
+provider = "typesafe"
+# model = "jev-latest"                # default; the CLI request can override it
+# base-url = "https://api.typesafe.ai/v1"
+```
+
+TypeSafe uses named `noul`, `choice`, and `score` questions and returns an `answers` object keyed
+by question name. OpenAI remains the default when no provider is selected. The agent cannot choose
+the provider or model per call. TypeSafe image assets, multipart uploads, and `box` questions are
+not supported by this integration.
+
 ## Configure
 
 Grants live in protected configuration, **never in the checkout** — a sandboxed command can write

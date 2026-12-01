@@ -26,6 +26,7 @@ use serde::Deserialize;
 
 use crate::mcp::McpTable;
 use crate::provider::ProviderEntry;
+use crate::provider::decisions::Settings as DecisionSettings;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,6 +72,8 @@ pub struct UserConfig {
     pub compaction: CompactionConfig,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderEntry>,
+    #[serde(default)]
+    pub decisions: DecisionSettings,
     #[serde(default)]
     pub mcp: McpTable,
     #[serde(default)]

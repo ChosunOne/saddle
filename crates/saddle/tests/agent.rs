@@ -369,8 +369,11 @@ fn text(bytes: &[u8]) -> String {
 }
 
 fn decision_input(env: &Env, input: &str) -> Output {
-    let mut child = env
-        .command(&["decide"])
+    decision_command_input(env.command(&["decide"]), input)
+}
+
+fn decision_command_input(mut command: Command, input: &str) -> Output {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -397,6 +400,116 @@ fn decision_env(base: &str) -> Env {
     let env = Env::new(Api::Openai, base);
     configure_decisions_provider(&env, base, "SADDLE_TEST_KEY");
     env
+}
+
+const TYPESAFE_KEY: &str = "typesafe-test-secret";
+
+fn configure_decisions_selection(env: &Env, provider: &str, base: &str, model: Option<&str>) {
+    let path = env.xdg.path().join("config/saddle/config.toml");
+    let config = fs::read_to_string(&path).unwrap();
+    let model = model.map_or_else(String::new, |model| format!("model = {model:?}\n"));
+    fs::write(
+        path,
+        format!(
+            "{config}\n[decisions]\nprovider = {provider:?}\nbase-url = \"{base}/v1\"\n{model}"
+        ),
+    )
+    .unwrap();
+}
+
+fn assert_typesafe_request(server: &HttpServer, request_line: &str, expected: Option<&Value>) {
+    let seen = server.seen.lock().unwrap();
+    let [wire] = seen.as_slice() else {
+        panic!("expected exactly one TypeSafe request, got {}", seen.len())
+    };
+    let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+    assert_eq!(head.lines().next(), Some(request_line));
+    let header = |name: &str| {
+        head.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    };
+    let bearer = format!("Bearer {TYPESAFE_KEY}");
+    assert_eq!(header("authorization"), Some(bearer.as_str()));
+    if let Some(expected) = expected {
+        assert_eq!(header("content-type"), Some("application/json"));
+        assert_eq!(&serde_json::from_str::<Value>(body).unwrap(), expected);
+    } else {
+        assert!(body.is_empty(), "unexpected request body: {body}");
+    }
+}
+
+#[test]
+fn typesafe_decisions_cli_sends_native_payload_from_protected_config() {
+    check_typesafe_decisions_cli("typesafe", &["decide"]);
+}
+
+#[test]
+fn typesafe_decisions_cli_provider_flag_overrides_openai_config() {
+    check_typesafe_decisions_cli("openai", &["decide", "--provider", "typesafe"]);
+}
+
+#[test]
+fn typesafe_decisions_cli_lists_models_without_a_request_body() {
+    let response = json!({
+        "models": [
+            {"name": "jev-latest", "description": "Latest stable", "release_date": "2026-10-14"}
+        ]
+    });
+    let server = HttpServer::new(vec![http_reply(200, "", &response.to_string())]);
+    let env = decision_env(&server.url);
+    configure_decisions_selection(&env, "openai", &server.url, None);
+    let output = env
+        .command(&["decide", "--provider", "typesafe", "--list-models"])
+        .env("TYPESAFE_API_KEY", TYPESAFE_KEY)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        response
+    );
+    assert_typesafe_request(&server, "GET /v1/models HTTP/1.1", None);
+}
+
+fn check_typesafe_decisions_cli(provider: &str, args: &[&str]) {
+    let response = json!({
+        "model": "jev-test-version",
+        "answers": {
+            "duplicate": {"type": "noul", "noul": 0.98},
+            "area": {"type": "choice", "choice": "billing", "confidence": 0.9,
+                     "probabilities": {"billing": 0.95, "other": 0.05}},
+            "urgency": {"type": "score", "score": 0.8, "confidence": 0.7,
+                        "legend": {"0": "Can wait", "1": "Needs attention today"},
+                        "probabilities": {"0": 0.2, "1": 0.8}}
+        },
+        "usage": {"input_tokens": 120, "output_tokens": 12}
+    });
+    let server = HttpServer::new(vec![http_reply(200, "", &response.to_string())]);
+    let env = decision_env(&server.url);
+    configure_decisions_selection(&env, provider, &server.url, None);
+    let mut request = json!({
+        "state": {"charges": [25, 25]},
+        "questions": {
+            "duplicate": {"type": "noul", "instructions": "Was there a duplicate charge?"},
+            "area": {"type": "choice", "instructions": "Which area?",
+                     "criteria": {"billing": "A payment issue", "other": "A different issue"}},
+            "urgency": {"type": "score", "instructions": "How urgent?",
+                        "criteria": ["Can wait", "Needs attention today"]}
+        }
+    });
+    let mut command = env.command(args);
+    command.env("TYPESAFE_API_KEY", TYPESAFE_KEY);
+    let output = decision_command_input(command, &request.to_string());
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        response
+    );
+    request["model"] = json!("jev-latest");
+    assert_typesafe_request(&server, "POST /v1/systemone HTTP/1.1", Some(&request));
 }
 
 #[test]
@@ -650,6 +763,109 @@ fn shipped_decide_requires_opt_in_and_a_model_invoke_budget() {
     assert!(rows.iter().any(|row| row["principal"] == principal
         && row["args"]["operation"] == "decide-complete"
         && row["args"]["usage"]["input"] == 42));
+}
+
+#[test]
+fn shipped_decide_uses_typesafe_config_and_stops_after_grant_revocation() {
+    let mut input = json!({
+        "state": "A customer reports two charges of $25 for one order.",
+        "questions": {
+            "duplicate": {"type": "noul", "instructions": "Was there a duplicate charge?"}
+        }
+    });
+    let mut override_input = input.clone();
+    override_input["model"] = json!("untrusted-model");
+    let response = json!({
+        "model": "jev-test-version",
+        "answers": {"duplicate": {"type": "noul", "noul": 0.98}},
+        "usage": {"input_tokens": 120, "output_tokens": 12}
+    });
+    let decisions = HttpServer::new(vec![http_reply(200, "", &response.to_string())]);
+    let (base, chat) = serve(vec![
+        sse_response(&openai_sse(
+            "",
+            &[
+                ("allowed", "decide", input.clone()),
+                ("override", "decide", override_input),
+            ],
+        )),
+        sse_response(&openai_sse("Done.", &[])),
+        sse_response(&openai_sse("", &[("revoked", "decide", input.clone())])),
+        sse_response(&openai_sse("Done.", &[])),
+    ]);
+    let env = Env::new(Api::Openai, &base);
+    configure_decisions_provider(&env, &decisions.url, "SADDLE_TEST_KEY");
+    configure_decisions_selection(&env, "typesafe", &decisions.url, Some("jev-test-alias"));
+    let path = env.xdg.path().join("config/saddle/config.toml");
+    let mut config: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    config["standard-tools"].as_table_mut().unwrap().insert(
+        "decide".into(),
+        toml::Value::Array(vec!["model-invoke".into()]),
+    );
+    fs::write(path, toml::to_string(&config).unwrap()).unwrap();
+    env.write_override("[agent]\nmodel-invoke = { tokens-per-session = 100000 }\n");
+
+    let mut child = env
+        .command(&["run", "--json"])
+        .env("TYPESAFE_API_KEY", TYPESAFE_KEY)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"try with the grant\n")
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while chat.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < deadline, "expected allowed-tool follow-up");
+        thread::sleep(Duration::from_millis(10));
+    }
+    env.write_override("");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/reload\ntry after revocation\n/quit\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    input["model"] = json!("jev-test-alias");
+    assert_typesafe_request(&decisions, "POST /v1/systemone HTTP/1.1", Some(&input));
+
+    let chat = chat.lock().unwrap();
+    assert_eq!(chat.len(), 4);
+    assert_eq!(chat[0].body["model"], "mock-model");
+    assert!(
+        chat[0].body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "decide")
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(result_text(&chat[1].body, "allowed")).unwrap(),
+        response
+    );
+    let statuses: Vec<_> = text(&out.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["type"] == "result")
+        .map(|event| event["ok"].as_bool().unwrap())
+        .collect();
+    assert_eq!(statuses.len(), 3, "allowed, attempted override, revoked");
+    assert_eq!(statuses.iter().filter(|&&ok| ok).count(), 1);
+
+    let rows = records(&env.audit_log());
+    assert!(
+        rows.iter()
+            .any(|row| row["args"]["operation"] == "decide-complete"
+                && row["args"]["usage"]["input"] == 120
+                && row["args"]["usage"]["output"] == 12)
+    );
 }
 
 fn strings(v: &Value, out: &mut String) {

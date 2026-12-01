@@ -1,3 +1,4 @@
+use self::decisions::TYPESAFE_KEY_ENV;
 use crate::provider::oauth::Flow;
 use base64::engine::general_purpose;
 use saddle_limits as budgets;
@@ -823,6 +824,7 @@ pub fn secret_env_names(user: &BTreeMap<String, ProviderEntry>) -> Vec<String> {
         .filter_map(|e| e.api_key_env.clone())
         .filter(|k| !k.is_empty())
         .collect();
+    names.push(TYPESAFE_KEY_ENV.into());
     names.sort();
     names.dedup();
     names
@@ -1505,7 +1507,12 @@ model = "qwen"
         let secrets = secret_env_names(&user);
         assert_eq!(
             secrets,
-            ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "SYNTHETIC_API_KEY"]
+            [
+                "ANTHROPIC_API_KEY",
+                "OPENAI_API_KEY",
+                "SYNTHETIC_API_KEY",
+                TYPESAFE_KEY_ENV
+            ]
         );
     }
 

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,8 +13,8 @@ use super::model::Used;
 use crate::auth::AuthStore;
 use crate::cancel;
 use crate::config::UserConfig;
-use crate::provider::decisions::{DEFAULT_MODEL, send};
-use crate::provider::{Usage, endpoint};
+use crate::provider::Usage;
+use crate::provider::decisions::{Backend, resolve, send};
 use crate::session::Session;
 use crate::tasks;
 use crate::tools::timeout;
@@ -70,10 +71,22 @@ struct Level {
     description: Option<String>,
 }
 
-fn body(text: &str, limit: usize) -> Result<Vec<u8>> {
+fn body(text: &str, limit: usize, backend: Backend, model: &str) -> Result<Vec<u8>> {
     if text.len() > limit {
         bail!("decision request exceeds configured model input limit");
     }
+    let payload = match backend {
+        Backend::Openai => openai_body(text, model)?,
+        Backend::Typesafe => typesafe_body(text, model)?,
+    };
+    let bytes = to_vec(&payload)?;
+    if bytes.len() > limit {
+        bail!("decision request exceeds configured model input limit");
+    }
+    Ok(bytes)
+}
+
+fn openai_body(text: &str, model: &str) -> Result<Value> {
     let input: Input = from_str(text)?;
     if !(1..=400).contains(&input.questions.len())
         || input.questions.iter().any(|question| match question {
@@ -84,12 +97,61 @@ fn body(text: &str, limit: usize) -> Result<Vec<u8>> {
     {
         bail!("invalid decision question count, choices or score levels");
     }
-    let bytes =
-        to_vec(&json!({"model":DEFAULT_MODEL,"input":input.input,"questions":input.questions}))?;
-    if bytes.len() > limit {
-        bail!("decision request exceeds configured model input limit");
+    Ok(json!({"model":model,"input":input.input,"questions":input.questions}))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SystemOne {
+    state: Value,
+    questions: BTreeMap<String, SystemOneQuestion>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SystemOneQuestion {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(skip_serializing_if = "Value::is_null", default)]
+    instructions: Value,
+    #[serde(skip_serializing_if = "Value::is_null", default)]
+    criteria: Value,
+}
+
+fn structured(value: &Value) -> bool {
+    value.is_object() || value.is_array() || value.is_string()
+}
+
+fn typesafe_body(text: &str, model: &str) -> Result<Value> {
+    let request: SystemOne = from_str(text)?;
+    if !structured(&request.state) || !(1..=400).contains(&request.questions.len()) {
+        bail!("TypeSafe requires state and 1 to 400 named questions");
     }
-    Ok(bytes)
+    for (name, question) in &request.questions {
+        let criteria = &question.criteria;
+        let optional_description = |value: &Value| value.is_null() || structured(value);
+        let valid = match question.kind.as_str() {
+            "noul" => {
+                criteria.is_null()
+                    || criteria.as_object().is_some_and(|map| {
+                        map.iter().all(|(key, value)| {
+                            matches!(key.as_str(), "true" | "false") && optional_description(value)
+                        })
+                    })
+            }
+            "choice" => criteria.as_object().is_some_and(|map| {
+                (1..=255).contains(&map.len()) && map.values().all(optional_description)
+            }),
+            "score" => criteria.as_array().is_some_and(|items| {
+                (1..=10).contains(&items.len()) && items.iter().all(structured)
+            }),
+            _ => false,
+        };
+        if name.is_empty() || !valid || !optional_description(&question.instructions) {
+            bail!("invalid TypeSafe question");
+        }
+    }
+    Ok(json!({"model":model,"state":request.state,"questions":request.questions}))
 }
 
 pub(super) fn evaluate(
@@ -100,25 +162,37 @@ pub(super) fn evaluate(
     deadline: Instant,
 ) -> Result<Result<String, String>> {
     let limits = &session.setup.tool_limits;
-    let bytes = match body(text, limits.model_input_bytes) {
-        Ok(bytes) => bytes,
-        Err(_) => return Ok(Err("invalid or oversized decision request; supply text and 1 to 400 predicate, choice or score questions".into())),
-    };
     let max_reply = limits.model_reply_bytes.min(limits.plugin_output_bytes);
-    let config = match UserConfig::load(&session.setup.paths.user_config())
-        .and_then(|user| endpoint("openai", &user.providers))
-    {
-        Ok(config) => config,
-        Err(_) => {
-            return Ok(Err(
-                "could not load the protected OpenAI provider settings".into()
-            ));
+    let user = match UserConfig::load(&session.setup.paths.user_config()) {
+        Ok(user) => user,
+        Err(_) => return Ok(Err("could not load protected decision settings".into())),
+    };
+    let backend = user.decisions.provider;
+    let auth = if backend == Backend::Openai {
+        match AuthStore::load(&session.setup.paths.auth_store()) {
+            Ok(auth) => auth,
+            Err(_) => return Ok(Err("could not load the OpenAI credential store".into())),
         }
+    } else {
+        AuthStore::default()
     };
-    let auth = match AuthStore::load(&session.setup.paths.auth_store()) {
-        Ok(auth) => auth,
-        Err(_) => return Ok(Err("could not load the OpenAI credential store".into())),
+    let target = match resolve(
+        &user.decisions,
+        backend,
+        &user.providers,
+        auth.key("openai"),
+    ) {
+        Ok(target) => target,
+        Err(error) => return Ok(Err(error.to_string())),
     };
+    let bytes = match body(text, limits.model_input_bytes, backend, &target.model) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(Err(match backend {
+            Backend::Openai => "invalid or oversized OpenAI decision request; supply input text and a questions array of predicate, choice or score questions",
+            Backend::Typesafe => "invalid or oversized TypeSafe decision request; supply state and a named questions object of noul, choice or score questions",
+        }.into())),
+    };
+    let requested_model = target.model.clone();
     let reserve = (bytes.len() as u64).saturating_add(32);
     let admission = Request::ModelReserve {
         tokens: reserve,
@@ -134,9 +208,7 @@ pub(super) fn evaluate(
     let end = timeout::deadline().map_or(deadline, |limit| deadline.min(limit));
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
-        let result = timeout::using(Some(end), || {
-            send(&config, auth.key("openai"), &bytes, max_reply, false)
-        });
+        let result = timeout::using(Some(end), || send(&target, &bytes, max_reply, false));
         let _ = tx.send(result);
     });
     let result = loop {
@@ -161,6 +233,11 @@ pub(super) fn evaluate(
             }
         }
     };
+    let model = result["model"]
+        .as_str()
+        .filter(|name| name.len() <= 128)
+        .unwrap_or(&requested_model);
+    let provider = backend.name();
     let usage = &result["usage"];
     if let Some(input) = usage["input_tokens"].as_u64().filter(|input| *input > 0) {
         let detail = &usage["input_tokens_details"];
@@ -176,13 +253,13 @@ pub(super) fn evaluate(
             cache_write,
         };
         session.audit.event(Kind::Decision, Some(who), Some(Scope::ModelInvoke), Some(true),
-            json!({"operation":"decide-complete","call_id":call,"model":DEFAULT_MODEL,"usage":usage,"reserved_tokens":reserve}),
+            json!({"operation":"decide-complete","call_id":call,"provider":provider,"model":model,"usage":usage,"reserved_tokens":reserve}),
             "decision usage accounted; remote work cannot be recalled")?;
         session.extensions.usage.push(Used {
             principal: who.to_string(),
             call_id: call.into(),
-            provider: "openai".into(),
-            model: DEFAULT_MODEL.into(),
+            provider: provider.into(),
+            model: model.into(),
             usage,
             cost: None,
             reasoning_tokens: 0,
@@ -201,7 +278,8 @@ fn count(value: &Value) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_MODEL, Value, body};
+    use super::{Backend, Value, body};
+    use crate::provider::decisions::DEFAULT_MODEL;
     use serde_json::{from_slice, json};
 
     #[test]
@@ -209,11 +287,11 @@ mod tests {
         let input = json!({"input":"evidence","questions":[
             {"type":"predicate","name":"test","instructions":"Did it happen?"}
         ]});
-        let bytes = body(&input.to_string(), 1024).unwrap();
+        let bytes = body(&input.to_string(), 1024, Backend::Openai, DEFAULT_MODEL).unwrap();
         let expected =
             json!({"model":DEFAULT_MODEL,"input":input["input"],"questions":input["questions"]});
         assert_eq!(from_slice::<Value>(&bytes).unwrap(), expected);
-        assert!(body(&input.to_string(), 10).is_err());
+        assert!(body(&input.to_string(), 10, Backend::Openai, DEFAULT_MODEL).is_err());
         for (field, value) in [
             ("model", json!("other")),
             (
@@ -227,7 +305,10 @@ mod tests {
         ] {
             let mut invalid = input.clone();
             invalid[field] = value;
-            assert!(body(&invalid.to_string(), 1024).is_err(), "{invalid}");
+            assert!(
+                body(&invalid.to_string(), 1024, Backend::Openai, DEFAULT_MODEL).is_err(),
+                "{invalid}"
+            );
         }
     }
 }
