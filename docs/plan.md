@@ -5101,6 +5101,12 @@ The host authorization is an additional restriction, never a grant in place of `
 Missing setup fails closed; no fallback to the host network or normal exec. See
 [host listener setup](host-listener-setup.md).
 
+**D212.** Supersedes the extra UID/GID/directory policy file in D211. The protected launch
+profile and the existing `run-binary` grant control host-identity launches. The administrator
+controls access to the one-shot namespace helper and the prepared listener directory through
+Linux permissions. Retain helper and directory validation and all launch confinement. No
+separate system policy file is read or required.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

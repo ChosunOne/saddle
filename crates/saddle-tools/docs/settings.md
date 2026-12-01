@@ -423,8 +423,7 @@ enable setuid elevation. The default is `false`; `true` requires a nonempty `uni
 For real host peer credentials, use `unix-listen-identity = "host"` and a numeric
 `unix-listen-directory-group` with exactly one listener directory. Host mode cannot be combined
 with `preserve-primary-gid`. The host administrator must install the optional
-`/usr/libexec/saddle-host-listener` capability helper, authorize the exact UID, GID and directory in
-`/etc/saddle/unix-listen-host`, and prepare the root-owned sticky setgid directory. See the repository's
+`/usr/libexec/saddle-host-listener` capability helper and prepare the root-owned sticky setgid directory. See the repository's
 `docs/host-listener-setup.md`. The launch still has a private network namespace and `no_new_privs`.
 `unix-listen-identity = "namespaced"` restores the default and clears an inherited directory GID.
 

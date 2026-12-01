@@ -682,7 +682,8 @@ rather than loosening it.
   profile can set `preserve-primary-gid = true` to keep the launch’s existing primary GID number
   inside the namespace without mapping any extra identities (D210). An administrator-provisioned
   `unix-listen-identity = "host"` launch can keep host peer credentials with a private network
-  namespace; setup does not lend privileges to the program (D211).
+  namespace; setup does not lend privileges to the program (D211). There is no separate host
+  listener policy file (D212).
 - **`exec` is Linux-only** and needs landlock ABI 3 as a hard requirement. A command now has a network
   of its own (D79): a user and network namespace with no route out, a relay on its loopback, and a proxy
   in this process that decides every connection with the same engine, audit log and `net` grants as

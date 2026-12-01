@@ -33,13 +33,9 @@ execution ceiling and `run-binary` grant still apply. No daemon or protocol rela
    writable by group or others. This grants no requester membership in the listener group. On
    Linux, a new socket inherits the setgid parent's group, and its owner can `chown` it to the
    same UID and GID without having group membership. The application still sets the socket's mode.
-3. In root-owned `/etc/saddle/unix-listen-host` (readable by requesters, not writable by group or
-   others), list `requester-uid directory-gid /absolute/directory`, one exact tuple per line.
-   For example: `1002 941 /run/example-listener`. Use the requester's **UID**, not their primary
-   GID. Paths containing whitespace aren't accepted in this file. Keep `/etc/saddle` root-owned
-   and non-writable by group or others. Only listed tuples can start a host-identity listener
-   through Saddle. The setup program is not a privileged filesystem or exec broker; even if run
-   directly, its privileged operation can only create a new network namespace for itself.
+No separate system policy file is needed. The protected launch profile selects the listener
+mode and directory. The host administrator controls who can execute the helper and create
+sockets in the directory through Linux permissions.
 
 ## Launch profile
 

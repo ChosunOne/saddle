@@ -32,8 +32,6 @@ use crate::linux::start_network;
 use crate::namespaces::isolate;
 
 const HOST_LISTENER_BOOTSTRAP: &str = "/usr/libexec/saddle-host-listener";
-const HOST_LISTENER_POLICY: &str = "/etc/saddle/unix-listen-host";
-const HOST_LISTENER_POLICY_MAX: u64 = 64 * 1024;
 
 use crate::{SandboxError, SandboxSpec, launch_availability};
 
@@ -69,7 +67,7 @@ pub(crate) fn host_listener_bootstrap(
     guard: &NamedLaunch,
     gid: u32,
 ) -> Result<&'static Path, SandboxError> {
-    authorize_host_listener(spec, guard, gid)?;
+    validate_host_listener(spec, guard, gid)?;
     let path = Path::new(HOST_LISTENER_BOOTSTRAP);
     let helper = open_pinned_mode(path, true, true).map_err(|error| {
         SandboxError::Unavailable(format!(
@@ -86,24 +84,12 @@ pub(crate) fn host_listener_bootstrap(
     Ok(path)
 }
 
-fn host_listener_policy_matches(policy: &str, uid: u32, gid: u32, dir: &Path) -> bool {
-    policy.lines().any(|line| {
-        let mut fields = line.split_ascii_whitespace();
-        match (fields.next(), fields.next(), fields.next(), fields.next()) {
-            (Some(user), Some(group), Some(path), None) => {
-                user.parse() == Ok(uid) && group.parse() == Ok(gid) && Path::new(path) == dir
-            }
-            _ => false,
-        }
-    })
-}
-
-fn authorize_host_listener(
+fn validate_host_listener(
     spec: &SandboxSpec,
     guard: &NamedLaunch,
     gid: u32,
 ) -> Result<(), SandboxError> {
-    let [dir] = guard.unix_listen.as_slice() else {
+    let [_] = guard.unix_listen.as_slice() else {
         return Err(SandboxError::Spec(
             "host identity requires exactly one unix-listen directory".into(),
         ));
@@ -113,25 +99,6 @@ fn authorize_host_listener(
         return Err(SandboxError::Spec(
             "invalid host-identity listener setup".into(),
         ));
-    }
-    let policy =
-        open_pinned_mode(Path::new(HOST_LISTENER_POLICY), true, true).map_err(|error| {
-            SandboxError::Unavailable(format!(
-                "opening host listener policy {HOST_LISTENER_POLICY}: {error}"
-            ))
-        })?;
-    require_admin_owned(&policy)?;
-    let mut contents = String::new();
-    policy
-        .take(HOST_LISTENER_POLICY_MAX + 1)
-        .read_to_string(&mut contents)?;
-    if contents.len() as u64 > HOST_LISTENER_POLICY_MAX
-        || !host_listener_policy_matches(&contents, uid, gid, dir)
-    {
-        return Err(SandboxError::Spec(format!(
-            "host listener policy does not authorize uid {uid}, gid {gid}, directory {}",
-            dir.display()
-        )));
     }
     Ok(())
 }
@@ -177,7 +144,7 @@ pub(crate) fn enter(
                 "host listener bootstrap did not set no_new_privs".into(),
             ));
         }
-        authorize_host_listener(spec, guard, gid)?;
+        validate_host_listener(spec, guard, gid)?;
     }
     let listening = !guard.unix_listen.is_empty();
     if guard.preserve_primary_gid && !listening {
@@ -828,38 +795,8 @@ fn allow_initial_exec(listener: &File, tid: u32) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NamedLaunch, digest, fs, host_listener_policy_matches, verified_executable};
-    use std::path::Path;
+    use super::{NamedLaunch, digest, fs, verified_executable};
     use tempfile::tempdir;
-
-    #[test]
-    fn host_listener_policy_requires_the_exact_requester_group_and_directory() {
-        let policy = "# uid gid path\n1001 941 /run/one\n1003 941 /run/two\n1003 942 /run/one\n1003 941 /run/invalid extra\n";
-        assert!(host_listener_policy_matches(
-            policy,
-            1003,
-            941,
-            Path::new("/run/two")
-        ));
-        assert!(!host_listener_policy_matches(
-            policy,
-            1003,
-            941,
-            Path::new("/run/one")
-        ));
-        assert!(!host_listener_policy_matches(
-            policy,
-            1003,
-            941,
-            Path::new("/run/two/child")
-        ));
-        assert!(!host_listener_policy_matches(
-            policy,
-            1003,
-            941,
-            Path::new("/run/invalid")
-        ));
-    }
 
     #[test]
     fn launch_digest_verification_rejects_changed_bytes_only_when_enabled() {
