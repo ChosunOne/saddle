@@ -36,14 +36,9 @@ pub(crate) fn landlock_abi() -> Option<i32> {
     (abi > 0).then_some(abi as i32)
 }
 
-pub(crate) fn enter(spec: &SandboxSpec, host_listener: bool) -> Result<Infallible, SandboxError> {
+pub(crate) fn enter(spec: &SandboxSpec) -> Result<Infallible, SandboxError> {
     if let Some(guard) = &spec.named_launch {
-        return launch::enter(spec, guard, host_listener);
-    }
-    if host_listener {
-        return Err(SandboxError::Spec(
-            "host listener setup requires a named launch".into(),
-        ));
+        return launch::enter(spec, guard);
     }
     let networked = start_network(spec);
     env::set_current_dir(&spec.cwd)?;

@@ -90,19 +90,27 @@ pub fn report(session: &Session) -> String {
     if !setup.launch_profiles.is_empty() {
         match launch_availability() {
             Ok(()) => {
-                let _ = writeln!(out, "launch profiles (named launch sandbox)");
+                let _ = writeln!(out, "launch profiles (sandboxed by default)");
             }
             Err(reason) => {
-                let _ = writeln!(out, "launch profiles (unavailable: {reason})");
+                let _ = writeln!(
+                    out,
+                    "launch profiles (sandboxed launches unavailable: {reason})"
+                );
             }
         }
-        for name in setup.launch_profiles.keys() {
+        for (name, profile) in &setup.launch_profiles {
             let access = if setup.granted_launch_profiles.contains(name) {
                 "granted"
             } else {
                 "not granted"
             };
-            let _ = writeln!(out, "  {name}: {access}");
+            let mode = if profile.host_execution {
+                " (host; not sandboxed)"
+            } else {
+                ""
+            };
+            let _ = writeln!(out, "  {name}: {access}{mode}");
         }
     }
     let _ = writeln!(out, "tool limits (resource budgets, not grants)");

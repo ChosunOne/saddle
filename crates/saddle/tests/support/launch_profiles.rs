@@ -87,6 +87,49 @@ fn launch_grants_layer_through_permission_profiles() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn host_execution_is_explicit_and_revocable() {
+    let env = Env::new();
+    let secret = env.outside.path().join("secret");
+    fs::write(&secret, "host-execution-fixture").unwrap();
+    fs::copy("/usr/bin/cat", env.ws.path().join("untrusted-cat")).unwrap();
+    env.write_config(&format!(
+        "[launch-profiles.host-cat]\nexecutable = '/usr/bin/cat'\nexecution = 'host'\n\
+         [launch-profiles.untrusted]\nexecutable = {:?}\nexecution = 'host'\n",
+        env.ws.path().join("untrusted-cat").to_str().unwrap(),
+    ));
+    let read = |profile, allow_children| {
+        env.tool(
+            "run_binary",
+            json!({"profile":profile,"argv":[secret], "allow_children":allow_children}),
+        )
+    };
+    let (ok, text) = read("host-cat", true);
+    assert!(!ok && !text.contains("host-execution-fixture"), "{text}");
+    env.write_override("[agent]\nrun-binary = [{profile='host-cat'}, {profile='untrusted'}]\n");
+    let (ok, text) = read("host-cat", true);
+    assert!(ok && text.contains("host-execution-fixture"), "{text}");
+    let (ok, text) = read("host-cat", false);
+    assert!(
+        !ok && text.contains("cannot enforce allow_children"),
+        "{text}"
+    );
+    let (ok, text) = read("untrusted", true);
+    assert!(!ok && text.contains("agent-writable paths"), "{text}");
+    let (ok, text) = env.tool(
+        "bash",
+        json!({"command":format!("/usr/bin/cat '{}'",secret.display())}),
+    );
+    assert!(!ok && !text.contains("host-execution-fixture"), "{text}");
+    env.write_override("[agent]\nrun-binary = [{profile='untrusted'}]\n");
+    let (ok, text) = read("host-cat", true);
+    assert!(
+        !ok && text.contains("no run-binary grant for profile"),
+        "{text}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn launch_profile_runtime_is_independent_of_bash_and_revocable() {
     if saddle_sandbox::launch_availability().is_err() {
         return;

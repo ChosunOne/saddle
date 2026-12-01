@@ -243,13 +243,19 @@ pub fn launch(
     let decision = session.engine.decide(who, &request);
     let profile = session.setup.launch_profiles.get(&name);
     let mut details = json!({"operation":"run-binary","allow_children":allow_children});
+    if let Some(profile) = profile {
+        details["execution"] = json!(if profile.host_execution {
+            "host"
+        } else {
+            "sandbox"
+        });
+    }
     if decision.allow
         && let Some(profile) = profile
         && !profile.unix_listen.is_empty()
     {
         details["unix_listen"] = json!(profile.unix_listen);
         details["preserve_primary_gid"] = json!(profile.preserve_primary_gid);
-        details["unix_listen_host_gid"] = json!(profile.unix_listen_host_gid);
     }
     session
         .audit
@@ -260,7 +266,14 @@ pub fn launch(
     let Some(profile) = profile else {
         return Ok(Err("denied: launch profile is undefined".into()));
     };
-    if let Err(why) = launch_availability() {
+    if profile.host_execution && !allow_children {
+        return Ok(Err(
+            "host execution cannot enforce allow_children = false".into()
+        ));
+    }
+    if !profile.host_execution
+        && let Err(why) = launch_availability()
+    {
         return Ok(Err(format!("denied: {why}")));
     }
     let limit = Duration::from_secs(
@@ -299,7 +312,17 @@ pub fn launch(
         .cloned()
         .chain(session.roots().iter().map(|(_, path)| path.to_path_buf()))
         .collect();
-    let agent_write = claim_paths(write)?;
+    let mut agent_write = claim_paths(write)?;
+    if profile.host_execution {
+        agent_write.extend(claim_paths(
+            session
+                .setup
+                .launch_profiles
+                .values()
+                .flat_map(|profile| profile.write.iter().cloned())
+                .collect(),
+        )?);
+    }
     let dir = Builder::new()
         .prefix("launch-")
         .tempdir_in(&session.setup.paths.state)
@@ -322,7 +345,9 @@ pub fn launch(
     } else {
         Vec::new()
     };
-    let path = if helpers.is_empty() {
+    let path = if profile.host_execution {
+        "/usr/bin:/bin".into()
+    } else if helpers.is_empty() {
         String::new()
     } else {
         join_paths(
@@ -413,7 +438,7 @@ pub fn launch(
             helpers,
             unix_listen: profile.unix_listen.clone(),
             preserve_primary_gid: profile.preserve_primary_gid,
-            unix_listen_host_gid: profile.unix_listen_host_gid,
+            host_execution: profile.host_execution,
         }),
     };
     let helper = env::current_exe().context("locating the saddle binary")?;

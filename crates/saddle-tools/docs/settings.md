@@ -420,12 +420,26 @@ in the same launch profile. The private namespace maps just the existing primary
 instead of to 0. It cannot select another group or map another user's UID, and it does not
 enable setuid elevation. The default is `false`; `true` requires a nonempty `unix-listen` list.
 
-For real host peer credentials, use `unix-listen-identity = "host"` and a numeric
-`unix-listen-directory-group` with exactly one listener directory. Host mode cannot be combined
-with `preserve-primary-gid`. The host administrator must install the optional
-`/usr/libexec/saddle-host-listener` capability helper and prepare the root-owned sticky setgid directory. See the repository's
-`docs/host-listener-setup.md`. The launch still has a private network namespace and `no_new_privs`.
-`unix-listen-identity = "namespaced"` restores the default and clears an inherited directory GID.
+### Opting a named launch into host execution
+
+The default is `execution = "sandbox"`. A protected profile can explicitly opt into normal
+host execution on Linux, for example:
+
+```toml
+[launch-profiles.example]
+executable = "/usr/local/bin/example"
+execution = "host"
+```
+
+The caller still needs the exact `run-binary` grant. Saddle verifies the named ELF and passes
+literal arguments, a minimal environment, and a private working directory. There is no separate
+helper installation. The program and its descendants have the host's normal filesystem, socket,
+and OS privilege rules; Saddle doesn't add a namespace, `no_new_privs`, or a sandbox. Only grant
+this mode if you trust the executable with caller-supplied arguments. Plugin instances and `bash`
+stay sandboxed. Host profiles reject sandbox claims and `helpers`; `allow_children: false` isn't
+supported. Cancellation and timeout can't guarantee cleanup of elevated or detached descendants.
+To migrate an experimental `unix-listen-identity = "host"` profile, remove that field,
+`unix-listen-directory-group`, and any sandbox claims before adding `execution = "host"`.
 
 ## standard-tools
 

@@ -5098,14 +5098,28 @@ administrator pre-provisions a root-owned sticky setgid directory with an ACL fo
 the sandbox checks the pinned directory's ownership and mode. New nodes inherit its group without
 making the requester a member. Admin-controlled parent directories and no symlinks are required.
 The host authorization is an additional restriction, never a grant in place of `run-binary`.
-Missing setup fails closed; no fallback to the host network or normal exec. See
-[host listener setup](host-listener-setup.md).
+Missing setup fails closed; no fallback to the host network or normal exec.
 
 **D212.** Supersedes the extra UID/GID/directory policy file in D211. The protected launch
 profile and the existing `run-binary` grant control host-identity launches. The administrator
 controls access to the one-shot namespace helper and the prepared listener directory through
 Linux permissions. Retain helper and directory validation and all launch confinement. No
 separate system policy file is read or required.
+
+**D213.** `execution = "host"` replaces D211–D212's helper-based mode. It is available only
+on Linux, only through a protected named launch profile, and only to a caller whose delegation
+and per-call policy allow that exact `run-binary` name. The default is `execution = "sandbox"`.
+The existing Saddle executable serves as the child trampoline: it validates and pins the named
+ELF, verifies any session digest baseline, rejects entry points overlapping protected or
+agent-writable paths, closes extra descriptors, and executes with literal argv, minimal `HOME`
+and system `PATH`, and a private working directory. It installs no user/network namespace,
+Landlock, seccomp, or `no_new_privs` in host mode. Inherited OS restrictions still apply.
+Host execution isn't a collection of sandbox exceptions: refuse sandbox claims, helper lists,
+and calls with `allow_children = false`. The program and its descendants have normal host
+access, including OS-authorized elevation, and may outlive a timeout or cancel if Saddle
+cannot signal them; cleanup is best effort. Trust the executable and its entire argument
+surface. Audit records the mode. This does not expand the plugin's own WASI authority,
+ordinary `exec`, or D209–D210. No capability-bearing helper or host policy file is involved.
 
 ## 4. Scope enumeration
 

@@ -243,6 +243,7 @@ timeout-secs = 30
 | field | boundary |
 | --- | --- |
 | `executable` | opened without following symlinks, must be a regular native ELF, and must be outside anything the agent can write. It is the only entry point; `argv` never names a program. |
+| `execution` | `"sandbox"` (default) or `"host"`: on Linux, launch with normal OS permissions, no Saddle child sandbox. Requires the same exact `run-binary` grant. |
 | `read` | extra read-only paths inside the launch. Every path must exist. Not a grant to any other tool, and listing a binary here does not make it executable. |
 | `write` | extra directories, and single files, the launch may create, modify and remove outside the workspace claim (D206). Same path rules and same inherit/replace/clear behaviour as `read`; an entry naming, containing or sitting inside Saddle's protected config or state is refused, and so is anything that is neither a regular file nor a directory. It grants writing, never execution: the entry point and helpers must still sit outside agent write reach (D188), so a writable directory cannot introduce a program. |
 | `helpers` | exact executables the program may launch. Empty means the program may not exec anything further. A helper runs in the same sandbox and cannot add reach. `run_binary` allows helpers by default; `"allow_children": false` denies them for one call. |
@@ -252,20 +253,27 @@ timeout-secs = 30
 | `unix-sockets` | exact host Unix stream socket paths. The named-launch proxy requires the same path in the delegated `unix-sockets` grant; direct `AF_UNIX` stays blocked. See [the Unix socket setup](docs/settings.md#unix-sockets-for-named-launches). |
 | `unix-listen` | existing directories in which the program may create pathname Unix stream or sequenced-packet listeners. No outgoing connects or ordinary file writes are added. Incompatible with outbound proxy lists. See [the listener setup](docs/settings.md#listening-on-unix-sockets-from-a-named-launch). |
 | `preserve-primary-gid` | for `unix-listen` only, map the existing primary GID to its host number instead of 0. Off by default; adds no group membership or UID mappings. |
-| `unix-listen-identity` | `"namespaced"` (default) or `"host"` with one listener directory; host mode requires [administrator setup](docs/host-listener-setup.md) and preserves real peer identities. |
-| `unix-listen-directory-group` | numeric host GID of the pre-provisioned setgid listener directory; required in host mode, not a membership grant. |
 | `read-workspace` / `write-workspace` | on by default. The claims cover the whole workspace, including `.jj`/`.git` metadata, without file-tool exclusions. A write claim never grants execution, so files written there cannot become helpers. |
 | `timeout-secs` | the profile's own ceiling; the request's deadline can only shorten it. |
 
-**What a launch cannot do.** It cannot run a shell, take the caller's environment, choose a working
+**What a sandboxed launch cannot do.** It cannot run a shell, take the caller's environment, choose a working
 directory in the checkout, write outside the workspace and the profile's own `write` list, reach a
 host the profile does not list, or use a program the profile does not list as a helper. It cannot
 hide a credential from a program it can run: treat the grant as trusting the program's whole command
 surface.
 
+**Host execution.** Opt in only for executables you trust with caller-supplied arguments and
+normal host access. Saddle pins the executable and supplies a private working directory and
+minimal environment. It does not constrain the program or its descendants with Landlock,
+seccomp, network proxies or `no_new_privs`; any OS-granted setuid or file capabilities can take
+effect. Host profiles cannot mix in sandbox claims or `helpers`, and calls cannot set
+`allow_children: false`. The exact launch grant and plugin sandbox remain in place. Timeout and
+cancellation stop waiting and try to kill the process group; they cannot guarantee cleanup of
+elevated or detached descendants. See [named launches](docs/settings.md#launch-profiles).
+
 **Unix listener peer IDs.** By default, Linux maps only the launch user's UID and primary GID
 into the private user namespace. Programs that authorize clients using `SO_PEERCRED` must account
-for namespace-local IDs and unmapped peers, or opt into administrator-provisioned host identity.
+for namespace-local IDs and unmapped peers.
 Use filesystem permissions on a dedicated directory to limit who can reach the socket.
 
 **Trust model.** The entry point and helpers are trusted by exact path in protected configuration,

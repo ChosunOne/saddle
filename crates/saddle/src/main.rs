@@ -2,7 +2,6 @@ use crate::mcp::Exposure;
 use saddle_policy::audit;
 use serde_json::to_value as json_value;
 use std::env;
-use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::mem;
@@ -192,10 +191,8 @@ enum AuditCmd {
 }
 
 fn main() -> ExitCode {
-    match env::args_os().nth(1).as_deref().and_then(OsStr::to_str) {
-        Some("__sandbox") => saddle_sandbox::helper_main(),
-        Some("__sandbox_host_listener") => saddle_sandbox::host_listener_main(),
-        _ => {}
+    if env::args_os().nth(1).is_some_and(|a| a == "__sandbox") {
+        saddle_sandbox::helper_main();
     }
     let cli = Cli::parse();
     match run(cli) {
@@ -1083,8 +1080,8 @@ fn check(dir: &Path, overrides: &config::Overrides) -> Result<ExitCode> {
     }
     if !setup.launch_profiles.is_empty() {
         match saddle_sandbox::launch_availability() {
-            Ok(()) => println!("launch profiles (named launch sandbox)"),
-            Err(why) => println!("launch profiles (unavailable: {why})"),
+            Ok(()) => println!("launch profiles (sandboxed by default)"),
+            Err(why) => println!("launch profiles (sandboxed launches unavailable: {why})"),
         }
         for (name, profile) in &setup.launch_profiles {
             let access = if setup.granted_launch_profiles.contains(name) {
@@ -1093,37 +1090,38 @@ fn check(dir: &Path, overrides: &config::Overrides) -> Result<ExitCode> {
                 "not granted"
             };
             println!("  {name}: {:?} ({access})", profile.executable);
-            println!("    read = {:?}", profile.read);
-            println!("    write = {:?}", profile.write);
-            for (label, enabled) in [
-                ("read-workspace", profile.read_workspace),
-                ("write-workspace", profile.write_workspace),
-            ] {
-                if enabled {
-                    println!("    {label} = true ({:?})", setup.workspace);
-                } else {
-                    println!("    {label} = false");
+            if profile.host_execution {
+                println!("    execution = host (not sandboxed)");
+            } else {
+                println!("    read = {:?}", profile.read);
+                println!("    write = {:?}", profile.write);
+                for (label, enabled) in [
+                    ("read-workspace", profile.read_workspace),
+                    ("write-workspace", profile.write_workspace),
+                ] {
+                    if enabled {
+                        println!("    {label} = true ({:?})", setup.workspace);
+                    } else {
+                        println!("    {label} = false");
+                    }
                 }
+                println!("    helpers = {:?}", profile.helpers);
+                println!("    net (HTTPS/443 ceiling) = {:?}", profile.net);
+                println!("    ssh-hosts (SSH/22 ceiling) = {:?}", profile.ssh_hosts);
+                println!(
+                    "    unix-sockets (outbound stream ceiling) = {:?}",
+                    profile.unix_sockets
+                );
+                println!(
+                    "    unix-listen (socket creation directories) = {:?}",
+                    profile.unix_listen
+                );
+                println!(
+                    "    preserve-primary-gid = {}",
+                    profile.preserve_primary_gid
+                );
             }
-            println!("    helpers = {:?}", profile.helpers);
             println!("    verify-sha256 = {}", profile.verify_sha256);
-            println!("    net (HTTPS/443 ceiling) = {:?}", profile.net);
-            println!("    ssh-hosts (SSH/22 ceiling) = {:?}", profile.ssh_hosts);
-            println!(
-                "    unix-sockets (outbound stream ceiling) = {:?}",
-                profile.unix_sockets
-            );
-            println!(
-                "    unix-listen (socket creation directories) = {:?}",
-                profile.unix_listen
-            );
-            println!(
-                "    preserve-primary-gid = {}",
-                profile.preserve_primary_gid
-            );
-            if let Some(gid) = profile.unix_listen_host_gid {
-                println!("    unix-listen-identity = host; unix-listen-directory-group = {gid}");
-            }
             if let Some(seconds) = profile.timeout_secs {
                 println!("    timeout-secs = {seconds}");
             }

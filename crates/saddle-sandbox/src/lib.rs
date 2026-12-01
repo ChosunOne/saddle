@@ -9,7 +9,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -27,9 +27,6 @@ mod linux;
 mod namespaces;
 #[cfg(target_os = "linux")]
 mod relay;
-
-#[cfg(target_os = "linux")]
-use launch::host_listener_bootstrap;
 
 pub const REQUIRED_LANDLOCK_ABI: i32 = 3;
 
@@ -133,15 +130,7 @@ pub fn network_availability() -> Result<String, String> {
 }
 
 pub fn helper_main() -> ! {
-    run_helper(false)
-}
-
-pub fn host_listener_main() -> ! {
-    run_helper(true)
-}
-
-fn run_helper(host_listener: bool) -> ! {
-    let err = match helper(host_listener) {
+    let err = match helper() {
         Ok(never) => match never {},
         Err(err) => err,
     };
@@ -151,8 +140,8 @@ fn run_helper(host_listener: bool) -> ! {
 
 const SPEC_FD: i32 = 3;
 
-fn helper(host_listener: bool) -> Result<Infallible, SandboxError> {
-    let (spec, spec_was_on_stdin) = match (!host_listener).then(spec_from_fd3).flatten() {
+fn helper() -> Result<Infallible, SandboxError> {
+    let (spec, spec_was_on_stdin) = match spec_from_fd3() {
         Some(bytes) => (parse_spec(bytes)?, false),
         None => {
             let mut buf = Vec::new();
@@ -163,7 +152,7 @@ fn helper(host_listener: bool) -> Result<Infallible, SandboxError> {
     if spec_was_on_stdin {
         reopen_stdin_null()?;
     }
-    enter_mode(&spec, host_listener)
+    enter(&spec)
 }
 
 fn parse_spec(bytes: Vec<u8>) -> Result<SandboxSpec, SandboxError> {
@@ -215,20 +204,15 @@ fn reopen_stdin_null() -> io::Result<()> {
 }
 
 pub fn enter(spec: &SandboxSpec) -> Result<Infallible, SandboxError> {
-    enter_mode(spec, false)
-}
-
-fn enter_mode(spec: &SandboxSpec, host_listener: bool) -> Result<Infallible, SandboxError> {
     if spec.argv.is_empty() {
         return Err(SandboxError::Spec("empty argv".into()));
     }
     #[cfg(target_os = "linux")]
     {
-        linux::enter(spec, host_listener)
+        linux::enter(spec)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = host_listener;
         Err(SandboxError::Unavailable(
             "the exec sandbox is Linux-only in v1".into(),
         ))
@@ -308,25 +292,8 @@ pub fn run_observed(
     service: &mut dyn FnMut(),
     capture: Option<Arc<Mutex<Capture>>>,
 ) -> io::Result<Output> {
-    let mut command = Command::new(helper);
-    if let Some(guard) = &spec.named_launch
-        && let Some(gid) = guard.unix_listen_host_gid
-    {
-        #[cfg(target_os = "linux")]
-        {
-            command =
-                Command::new(host_listener_bootstrap(spec, guard, gid).map_err(io::Error::other)?);
-            command.arg(helper);
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = gid;
-            return Err(io::Error::other("host identity listeners require linux"));
-        }
-    } else {
-        command.args(helper_args);
-    }
-    let mut child = command
+    let mut child = Command::new(helper)
+        .args(helper_args)
         .env_clear()
         .process_group(0)
         .stdin(Stdio::piped())
@@ -369,28 +336,35 @@ pub fn run_observed(
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
     let mut cancelled = false;
+    let host_execution = spec
+        .named_launch
+        .as_ref()
+        .is_some_and(|guard| guard.host_execution);
     let status = loop {
         if let Some(status) = child.try_wait()? {
-            break status;
+            break Some(status);
         }
         if cancel.load(Ordering::SeqCst) {
             cancelled = true;
-            kill_group(pgid);
-            break child.wait()?;
+            break stop_child(&mut child, pgid, host_execution)?;
         }
         if Instant::now() >= deadline {
             timed_out = true;
-            kill_group(pgid);
-            break child.wait()?;
+            break stop_child(&mut child, pgid, host_execution)?;
         }
         service();
         thread::sleep(Duration::from_millis(10));
     };
     kill_group(pgid);
+    if status.is_none() {
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
 
     let mut out = Output {
-        code: status.code(),
-        signal: status.signal(),
+        code: status.and_then(|status| status.code()),
+        signal: status.and_then(|status| status.signal()),
         stdout: Vec::new(),
         stderr: Vec::new(),
         timed_out,
@@ -411,6 +385,26 @@ pub fn run_observed(
         }
     }
     Ok(out)
+}
+
+fn stop_child(
+    child: &mut Child,
+    pgid: libc::pid_t,
+    host_execution: bool,
+) -> io::Result<Option<ExitStatus>> {
+    kill_group(pgid);
+    if !host_execution {
+        return child.wait().map(Some);
+    }
+    let _ = child.kill();
+    let until = Instant::now() + Duration::from_millis(100);
+    loop {
+        let status = child.try_wait()?;
+        if status.is_some() || Instant::now() >= until {
+            return Ok(status);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn kill_group(pgid: libc::pid_t) {

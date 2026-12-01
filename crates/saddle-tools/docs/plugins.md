@@ -99,7 +99,10 @@ interface with that scope in its manifest and exact named grants in `[plugin.<id
 `run_binary_with_options` can disable profile-approved helpers for one call; `run_binary` uses the
 default of allowing the configured helpers. Network, if used, is independently delegated and
 narrowed by the profile. Outbound `unix-sockets` are independently delegated and use the
-named-launch proxy (D207). See [configuration](settings.md#launch-profiles).
+named-launch proxy (D207). A protected profile can opt into `execution = "host"` (D213):
+the caller still needs the exact grant, but the executable and its children have normal host
+access. The component stays sandboxed and cannot select this mode at call time.
+See [configuration](settings.md#launch-profiles).
 
 ## Background shell work
 

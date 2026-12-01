@@ -75,7 +75,7 @@ Inside `crates/saddle/src`:
 
 `crates/saddle/src/main.rs` dispatches subcommands (`tools`, `plugin install|list|call`, `run`,
 `check`, `tool`, `mcp list|auth|logout|call`, `login`, `logout`, `session`, `audit verify`) and
-intercepts `__sandbox` and `__sandbox_host_listener` before clap parses anything — that is the helper process path, and it must stay
+intercepts `__sandbox` before clap parses anything — that is the helper process path, and it must stay
 first in `main`.
 
 The ordinary tool names are `read`, `write`, `edit`, `patch`, `ls`, `find`, `grep`, `bash`, `run_binary`, `tasks`,
@@ -479,7 +479,8 @@ exists to prevent. Two concrete consequences worth restating, because they are t
   `net` must not reach the network through `curl` in a child process: the child's namespace has no route
   out, and the one door it has leads to the host proxy, which decides every connection against the same
   grants (D79). The ring is load-bearing — a child that could open a socket outside that namespace would
-  reach the internet with no decision at all.
+  reach the internet with no decision at all. D213 host execution is a separate opt-in through
+  an exact named `run-binary` grant; it does not change `exec` or any component sandbox.
 - **A tool's path is a location under a root; a sandbox list is not a grant** (D65). The file tools
   decide over `roots` (the workspace, `tmp`, `[roots]`): a path is mapped to the root containing it
   and the grant on that root decides, so a path outside every root is refused as unaddressable.
@@ -680,10 +681,9 @@ rather than loosening it.
   (D209). It adds no outbound connects, descriptor passing or ordinary writes, cannot be combined
   with outbound proxy lists, and changes neither ordinary `exec` nor `no_new_privs`. A listening
   profile can set `preserve-primary-gid = true` to keep the launch’s existing primary GID number
-  inside the namespace without mapping any extra identities (D210). An administrator-provisioned
-  `unix-listen-identity = "host"` launch can keep host peer credentials with a private network
-  namespace; setup does not lend privileges to the program (D211). There is no separate host
-  listener policy file (D212).
+  inside the namespace without mapping any extra identities (D210). A protected profile can instead set `execution = "host"`
+  (D213): exact grant and literal argv still apply but the program and descendants have normal
+  host access. This is not a sandbox claim and does not change the scope of any plugin or `exec`.
 - **`exec` is Linux-only** and needs landlock ABI 3 as a hard requirement. A command now has a network
   of its own (D79): a user and network namespace with no route out, a relay on its loopback, and a proxy
   in this process that decides every connection with the same engine, audit log and `net` grants as
