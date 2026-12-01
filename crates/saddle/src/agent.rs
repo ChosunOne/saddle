@@ -58,6 +58,10 @@ pub trait Ui: Sink {
     fn plugin_usage(&mut self, _usage: &ModelUsage) {}
 
     fn call(&mut self, call: &ToolCall);
+    fn live_output(&mut self, _id: &str, _output: String) {}
+    fn shows_live_output(&self) -> bool {
+        false
+    }
     fn steered(&mut self, _text: &str) {}
     fn attached(&mut self, _images: &[Image]) {}
     fn result(&mut self, out: &ToolOutput);
@@ -190,6 +194,12 @@ impl Ui for CompactSink<'_> {
     }
     fn call(&mut self, call: &ToolCall) {
         self.ui.call(call);
+    }
+    fn live_output(&mut self, id: &str, output: String) {
+        self.ui.live_output(id, output);
+    }
+    fn shows_live_output(&self) -> bool {
+        self.ui.shows_live_output()
     }
     fn result(&mut self, out: &ToolOutput) {
         self.ui.result(out);
@@ -1891,6 +1901,12 @@ fn run_call(session: &mut Session, call: &ToolCall, ui: &mut dyn Ui) -> Result<T
                 tools::NAMES.join(", ")
             ))
         }
+        Ok(input) if call.name == "run_binary" && ui.shows_live_output() => tools::call_observed(
+            session,
+            &call.name,
+            input,
+            Some(&mut |output| ui.live_output(&call.id, output)),
+        )?,
         Ok(input) => tools::call(session, &call.name, input)?,
     };
     ui.result(&out);

@@ -1,3 +1,4 @@
+use crate::execution::LiveOutput;
 use crate::mcp::registry;
 use crate::plugins;
 use crate::plugins::hooks;
@@ -105,6 +106,15 @@ pub fn definitions() -> Vec<ToolDef> {
 }
 
 pub fn call(session: &mut Session, name: &str, input: &Value) -> Result<ToolOutput> {
+    call_observed(session, name, input, None)
+}
+
+pub fn call_observed(
+    session: &mut Session,
+    name: &str,
+    input: &Value,
+    live: LiveOutput<'_>,
+) -> Result<ToolOutput> {
     let limits = session.setup.tool_limits.clone();
     let deadline = match timeout::parse(input) {
         Ok(deadline) => deadline,
@@ -124,7 +134,7 @@ pub fn call(session: &mut Session, name: &str, input: &Value) -> Result<ToolOutp
             )?;
             let output = match hooks::veto(session, name, input)? {
                 Some(denied) => denied,
-                None => call_inner(session, name, input)?,
+                None => call_inner(session, name, input, live)?,
             };
             hooks::harness(
                 session,
@@ -147,18 +157,23 @@ pub fn call(session: &mut Session, name: &str, input: &Value) -> Result<ToolOutp
     })
 }
 
-fn call_inner(session: &mut Session, name: &str, input: &Value) -> Result<ToolOutput> {
+fn call_inner(
+    session: &mut Session,
+    name: &str,
+    input: &Value,
+    live: LiveOutput<'_>,
+) -> Result<ToolOutput> {
     match name {
         "tool_search" => tool_search::search(session, input),
         name if NAMES.contains(&name) => {
             let mut registry = mem::take(&mut session.plugins);
-            let out = registry.call(session, name, input);
+            let out = registry.call(session, name, input, live);
             session.plugins = registry;
             out
         }
         _ if name.starts_with(plugins::PREFIX) => {
             let mut registry = mem::take(&mut session.plugins);
-            let out = registry.call(session, name, input);
+            let out = registry.call(session, name, input, live);
             session.plugins = registry;
             out
         }

@@ -5126,6 +5126,13 @@ while the call runs and on transcript replay. Arguments with spaces, control cha
 special characters are quoted and escaped for display, so empty arguments and argument boundaries
 remain visible. The header describes the request, not a shell command or an audit record.
 
+**D215.** During a foreground `run_binary` call, the TUI shows bounded snapshots of stdout and
+stderr in that call's pending block. It refreshes only on output changes, at most ten times per
+second, using the existing capture and presentation budgets. The collapsed block shows the last
+five lines of the preview; ctrl+o expands it. The final tool result replaces the preview rather
+than appending a duplicate. Previews are human-only and transient: no extra model messages, saved
+transcript entries, or changes to launch authority. Programs must flush their own buffered output.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

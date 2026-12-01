@@ -73,6 +73,10 @@ pub enum AgentEvent {
         detail: String,
         timeout: Option<u64>,
     },
+    LiveOutput {
+        id: String,
+        text: String,
+    },
     Result {
         ok: bool,
         content: String,
@@ -347,6 +351,7 @@ pub enum Entry {
         diff: Option<String>,
         timeout: Option<u64>,
         spent: Option<Spent>,
+        live_output: String,
     },
     Note(NoteKind, String),
     Image(Image),
@@ -2071,7 +2076,7 @@ impl App {
             } => {
                 self.busy = Some(Activity::Tool(display(&name)));
                 let name = display(&name);
-                let spent = (name == "bash").then(|| Spent::Running(Instant::now()));
+                let spent = matches!(name.as_str(), "bash" | "run_binary").then(|| Spent::Running(Instant::now()));
                 self.push(Entry::Tool {
                     id,
                     tasks: Vec::new(),
@@ -2081,7 +2086,14 @@ impl App {
                     result: None,
                     diff: None,
                     spent,
+                    live_output: String::new(),
                 });
+            }
+            AgentEvent::LiveOutput { id, text } => {
+                if let Some((i, Entry::Tool { live_output, .. })) = self.entries.iter_mut().enumerate().rfind(|(_, entry)| matches!(entry, Entry::Tool { id: current, result: None, .. } if *current == id)) {
+                    *live_output = display(&text);
+                    self.cache[i] = None;
+                }
             }
             AgentEvent::Result {
                 ok,
@@ -2102,9 +2114,11 @@ impl App {
                         result,
                         diff,
                         spent,
+                        live_output,
                         ..
                     } = &mut self.entries[i]
                     {
+                        live_output.clear();
                         *result = Some((ok, display(&content)));
                         *diff = change.as_deref().map(display);
                         *spent = Some(Spent::Took(
@@ -2324,6 +2338,7 @@ pub fn entries_from(items: &[Item]) -> Vec<Entry> {
                     diff: None,
                     timeout: None,
                     spent: None,
+                    live_output: String::new(),
                 }),
                 None => out.push(Entry::User(display(text))),
             },
@@ -2358,6 +2373,7 @@ pub fn entries_from(items: &[Item]) -> Vec<Entry> {
                                 diff: found.and_then(|(_, _, d)| d.map(display)),
                                 timeout: timeout::requested(c),
                                 spent: None,
+                                live_output: String::new(),
                             });
                         }
                         Part::Image(image) => {
@@ -3284,6 +3300,7 @@ mod tests {
                     result: Some((true, "exit code 0\n--- stdout ---\nhi".into())),
                     diff: None,
                     spent: None,
+                    live_output: String::new(),
                 },
                 Entry::Tool {
                     id: String::new(),
@@ -3294,6 +3311,7 @@ mod tests {
                     result: Some((false, "exit code 1".into())),
                     diff: None,
                     spent: None,
+                    live_output: String::new(),
                 },
                 Entry::User("I ran a command in the workspace: yesterday".into()),
             ]
@@ -3350,6 +3368,7 @@ mod tests {
                     result: Some((true, "fn x() {}".into())),
                     diff: None,
                     spent: None,
+                    live_output: String::new(),
                 },
                 Entry::Assistant("Done.".into()),
             ]

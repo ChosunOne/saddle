@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow};
 use saddle_cap::sandbox::{ExecRequest, NamedLaunch, PROXY_PORT, SandboxSpec, lower_exec};
 use saddle_cap::{Location, Principal, RelPath, RootName, Scope};
 use saddle_policy::{Kind, Request};
-use saddle_sandbox::{Capture, Output, launch_availability, run, run_observed};
+use saddle_sandbox::{Capture, Output, launch_availability, run_observed};
 use saddle_wit::saddle::host::exec::Reply;
 use saddle_wit::saddle::host::run_binary::{Launch, Reply as LaunchReply};
 use serde_json::json;
@@ -21,6 +21,8 @@ use crate::net::bridge::{Bridge, NamedCeiling};
 use crate::session::Session;
 use crate::tools::timeout;
 use crate::{cancel, tasks};
+
+pub type LiveOutput<'a> = Option<&'a mut dyn FnMut(String)>;
 
 pub const HELPER_ARG: &str = "__sandbox";
 
@@ -225,6 +227,10 @@ pub fn execute(
     Ok(Ok(reply))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "launch carries the audited invocation and an optional display sink"
+)]
 pub fn launch(
     session: &mut Session,
     who: &Principal,
@@ -233,6 +239,7 @@ pub fn launch(
     allow_children: bool,
     deadline: Instant,
     effects: &mut bool,
+    mut live: LiveOutput<'_>,
 ) -> Result<Result<LaunchReply, String>> {
     let Launch {
         profile: name,
@@ -456,14 +463,59 @@ pub fn launch(
         ));
     }
     *effects = true;
-    let result = run(
+    let capture = live
+        .is_some()
+        .then(|| Arc::new(Mutex::new(Capture::default())));
+    let limit = budgets::exec_capture_bytes();
+    let preview_limit = limit.min(budgets::exec_present_bytes());
+    let mut previous = (0, 0, false);
+    let mut next_update = Instant::now();
+    let result = run_observed(
         &helper,
         &[HELPER_ARG],
         &spec,
         left,
-        budgets::exec_capture_bytes(),
+        limit,
         &stop,
         &mut || {
+            let now = Instant::now();
+            if now >= next_update
+                && let Some(emit) = &mut live
+                && let Some(capture) = &capture
+            {
+                let preview = capture.lock().ok().and_then(|capture| {
+                    let stdout = &capture.stdout[..capture.stdout.len().min(preview_limit / 2)];
+                    let stderr =
+                        &capture.stderr[..capture.stderr.len().min(preview_limit.div_ceil(2))];
+                    let clipped = capture.truncated
+                        || stdout.len() < capture.stdout.len()
+                        || stderr.len() < capture.stderr.len();
+                    let lengths = (stdout.len(), stderr.len(), clipped);
+                    if lengths == previous {
+                        return None;
+                    }
+                    previous = lengths;
+                    let mut text = String::new();
+                    for (label, bytes) in [("stdout", stdout), ("stderr", stderr)] {
+                        if !bytes.is_empty() {
+                            text.push_str(label);
+                            text.push_str(":\n");
+                            text.push_str(&String::from_utf8_lossy(bytes));
+                            if !text.ends_with('\n') {
+                                text.push('\n');
+                            }
+                        }
+                    }
+                    if clipped {
+                        text.push_str("… live output truncated\n");
+                    }
+                    Some(text)
+                });
+                if let Some(preview) = preview {
+                    emit(preview);
+                }
+                next_update = now + Duration::from_millis(100);
+            }
             if cancel::FLAG.load(Ordering::Relaxed) || session_cancel.load(Ordering::Relaxed) {
                 stop.store(true, Ordering::Relaxed);
             }
@@ -481,6 +533,7 @@ pub fn launch(
                 }
             }
         },
+        capture.clone(),
     );
     if let Some(bridge) = bridge {
         bridge.finish();

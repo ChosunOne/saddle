@@ -752,6 +752,17 @@ impl Ui for ChannelUi {
         });
     }
 
+    fn shows_live_output(&self) -> bool {
+        true
+    }
+
+    fn live_output(&mut self, id: &str, text: String) {
+        let _ = self.0.send(AgentEvent::LiveOutput {
+            id: id.into(),
+            text,
+        });
+    }
+
     fn result(&mut self, out: &ToolOutput) {
         let _ = self.0.send(AgentEvent::Result {
             ok: out.ok,

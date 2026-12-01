@@ -36,7 +36,7 @@ use serde_json::json;
 
 use super::{filesystem, hooks, mutations, services};
 use crate::diagnostics::report as diagnostic_report;
-use crate::execution;
+use crate::execution::{self, LiveOutput};
 use crate::network::Operation;
 use crate::provider::{Image, Provenance};
 use crate::session::Session;
@@ -672,8 +672,20 @@ pub fn execute(
     job: Job,
     call: &str,
 ) -> Result<Result<Reply, String>> {
+    execute_observed(prepared, session, job, call, None)
+}
+
+pub fn execute_observed(
+    prepared: Arc<Prepared<Host>>,
+    session: &mut Session,
+    job: Job,
+    call: &str,
+    live: LiveOutput<'_>,
+) -> Result<Result<Reply, String>> {
     let limits = session.setup.tool_limits.clone();
-    budgets::using(&limits, || execute_inner(prepared, session, job, call))
+    budgets::using(&limits, || {
+        execute_inner(prepared, session, job, call, live)
+    })
 }
 
 fn turn_scoped(job: &Job) -> bool {
@@ -688,6 +700,7 @@ fn execute_inner(
     session: &mut Session,
     job: Job,
     call: &str,
+    mut live: LiveOutput<'_>,
 ) -> Result<Result<Reply, String>> {
     let invoking = matches!(
         job,
@@ -963,6 +976,8 @@ fn execute_inner(
                         allow_children,
                         deadline,
                         &mut execution_effects,
+                        live.as_mut()
+                            .map(|emit| &mut **emit as &mut dyn FnMut(String)),
                     )
                 } else {
                     session.audit.event(Kind::Decision, Some(&who), Some(Scope::RunBinary), Some(false), json!({"call_id":call,"operation":"run-binary","profile":request.profile}), "named launch is refused outside invocation")

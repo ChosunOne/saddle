@@ -24,8 +24,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub use self::host::Fatal as HostFailure;
-use self::host::{Host, Job, Reply, execute};
+use self::host::{Host, Job, Reply, execute, execute_observed};
 use crate::config::UserConfig;
+use crate::execution::LiveOutput;
 use crate::fs_access;
 use crate::paths::Paths;
 use crate::provider::{Provenance, ToolDef};
@@ -507,14 +508,21 @@ impl Registry {
         }
     }
 
-    pub fn call(&mut self, session: &mut Session, name: &str, input: &Value) -> Result<ToolOutput> {
-        self.call_inner(session, name, input).map_err(|error| {
-            if error.is::<HostFailure>() {
-                error
-            } else {
-                HostFailure(error).into()
-            }
-        })
+    pub fn call(
+        &mut self,
+        session: &mut Session,
+        name: &str,
+        input: &Value,
+        live: LiveOutput<'_>,
+    ) -> Result<ToolOutput> {
+        self.call_inner(session, name, input, live)
+            .map_err(|error| {
+                if error.is::<HostFailure>() {
+                    error
+                } else {
+                    HostFailure(error).into()
+                }
+            })
     }
 
     fn call_inner(
@@ -522,6 +530,7 @@ impl Registry {
         session: &mut Session,
         name: &str,
         input: &Value,
+        live: LiveOutput<'_>,
     ) -> Result<ToolOutput> {
         let call = self.next_call();
         let owner = self
@@ -578,11 +587,12 @@ impl Registry {
         let definition = loaded.definition.as_ref().context("plugin has no tool")?;
         let arguments = timeout::arguments(input, &definition.schema).to_string();
         session.audit.event(Kind::Decision, Some(&who), Some(Scope::Tool), Some(true), json!({"via":"plugin", "tool":name, "call_id":call, "timeout_secs":input.get("timeout_secs"), "arguments":{"bytes":arguments.len(),"sha256":sha256_hex(arguments.as_bytes())}, "component_sha256":loaded.sha256}), "plugin tool invocation")?;
-        let result = execute(
+        let result = execute_observed(
             loaded.prepared.clone(),
             session,
             Job::Invoke(arguments),
             &call,
+            live,
         )?;
         let mut output = match result {
             Ok(Reply::Output {

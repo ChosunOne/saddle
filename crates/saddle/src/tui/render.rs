@@ -1080,6 +1080,7 @@ fn entry_render(
             diff,
             timeout,
             spent,
+            live_output,
             ..
         } => {
             let elapsed = spent.map(|spent| tasks_elapsed_text(spent.elapsed(now)));
@@ -1095,6 +1096,26 @@ fn entry_render(
                 },
                 theme,
             );
+            if result.is_none() && !live_output.is_empty() {
+                let lines: Vec<_> = live_output.lines().collect();
+                let hidden = if view.expand {
+                    0
+                } else {
+                    lines.len().saturating_sub(PREVIEW_LINES)
+                };
+                if hidden > 0 {
+                    rows.push(Row::plain(vec![Span::styled(
+                        format!("… {hidden} earlier lines · ctrl+o shows all"),
+                        dim(theme),
+                    )]));
+                }
+                rows.extend(lines[hidden..].iter().map(|line| {
+                    Row::plain(vec![Span::styled(
+                        (*line).to_owned(),
+                        Style::new().fg(theme.tool_output),
+                    )])
+                }));
+            }
             background_block(&mut rows, &mut bg, tasks, view.spinner, now, theme);
             (shaded(&rows, bg, width), Vec::new())
         }
@@ -3877,6 +3898,7 @@ fn worker_entries(worker: &Render) -> Vec<Entry> {
                 diff: None,
                 timeout: *timeout,
                 spent: None,
+                live_output: String::new(),
             }),
             Beat::Result {
                 ok,
@@ -4907,6 +4929,41 @@ mod tests {
         );
         assert_eq!(bg, Theme::default().tool_pending_bg);
         assert_eq!(text(&wrap(&rows[0], 80)), ["⠋ $ sleep 9"]);
+    }
+
+    #[test]
+    fn named_launch_shows_live_output_then_replaces_it_with_the_result() {
+        let mut app = bare_app();
+        app.agent(AgentEvent::Call {
+            id: "launch".into(),
+            name: "run_binary".into(),
+            detail: "sim /usr/bin/echo hello".into(),
+            timeout: Some(60),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        app.agent(AgentEvent::LiveOutput {
+            id: "other".into(),
+            text: "wrong call".into(),
+        });
+        app.agent(AgentEvent::LiveOutput {
+            id: "launch".into(),
+            text: "stderr:\nsim: Waiting for MPA approval...".into(),
+        });
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let pending = screen(&terminal);
+        assert!(pending.contains("Waiting for MPA approval"), "{pending}");
+        assert!(!pending.contains("wrong call"), "{pending}");
+        app.agent(AgentEvent::Result {
+            ok: true,
+            content: "exit code 0\nhello".into(),
+            diff: None,
+            images: Vec::new(),
+        });
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let finished = screen(&terminal);
+        assert!(finished.contains("exit code 0"), "{finished}");
+        assert!(!finished.contains("Waiting for MPA approval"), "{finished}");
     }
 
     #[test]
