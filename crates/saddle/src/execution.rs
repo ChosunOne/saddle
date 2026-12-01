@@ -463,7 +463,20 @@ pub fn launch(
     if let Some(error) = failure {
         return Err(error);
     }
-    let output = result.context("running the named launch helper")?;
+    let output = match result {
+        Ok(output) => output,
+        Err(error) => {
+            session.audit.event(
+                Kind::Decision,
+                Some(who),
+                Some(Scope::RunBinary),
+                Some(false),
+                json!({"call_id":call,"operation":"run-binary-failed","profile":name}),
+                "named launch helper failed",
+            )?;
+            return Ok(Err(format!("running the named launch helper: {error}")));
+        }
+    };
     session.audit.event(Kind::Decision, Some(who), Some(Scope::RunBinary), Some(true), json!({"call_id":call,"operation":"run-binary-completed","profile":name,"code":output.code,"signal":output.signal,"timed_out":output.timed_out,"cancelled":output.cancelled,"stdout_bytes":output.stdout.len(),"stderr_bytes":output.stderr.len()}), "named launch completed")?;
     Ok(Ok(LaunchReply {
         code: output.code,
