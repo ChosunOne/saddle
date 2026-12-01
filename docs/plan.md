@@ -5176,6 +5176,13 @@ covers the JSON evaluation schema for those types, not experimental vision or mu
 D217's admission, limits and accounting apply to both backends; the recorded usage names the
 provider and model that evaluated the request. No chat provider settings are changed.
 
+**D219.** TypeSafe is a decision-only login option in `saddle login typesafe` and the TUI `/login`
+picker. It saves a key in the protected credential store without a network probe, setting a
+decision provider, listing chat models, or switching the conversation. Both decision surfaces use
+that key when `TYPESAFE_API_KEY` is absent or blank. Logout removes the saved credential only;
+an environment key can still be used. TypeSafe System One does not become a chat provider, and its
+credential store entry is separate from any chat provider named `typesafe`.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

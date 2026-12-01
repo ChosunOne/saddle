@@ -83,8 +83,10 @@ transcript. It uses the OpenAI API key even when the agent chats through another
 Calls count against the session's model token budget. If the grant has a `cost-per-session`
 ceiling, the tool refuses the call because it cannot estimate the Decisions API price.
 
-For [TypeSafe AI System One](https://docs.typesafe.ai/api/system-one), set `TYPESAFE_API_KEY`
-in the environment that launches Saddle. The CLI also supports a one-off provider selection:
+For [TypeSafe AI System One](https://docs.typesafe.ai/api/system-one), run `saddle login typesafe`
+or select `typesafe` in the interactive `/login` menu to save an API key. Alternatively, set
+`TYPESAFE_API_KEY`; it takes precedence over the saved key. Signing in does not switch your chat
+model or change the decision provider. The CLI supports a one-off provider selection:
 
 ```sh
 saddle decide --provider typesafe <<'JSON'

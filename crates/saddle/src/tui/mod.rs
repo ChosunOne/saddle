@@ -93,6 +93,7 @@ use crate::cancel;
 use crate::compact::Reason;
 use crate::config::{self, UserConfig};
 use crate::paths::Paths;
+use crate::provider::decisions::{Backend as DecisionBackend, TYPESAFE_AUTH_ID, TYPESAFE_KEY_ENV};
 use crate::provider::{self, Provider, Reply, Sink, ToolCall};
 use crate::session::{Session, Setup};
 use crate::store;
@@ -1171,6 +1172,10 @@ fn event_loop(
     }
 }
 
+fn typesafe_key_from_env() -> bool {
+    env::var(TYPESAFE_KEY_ENV).is_ok_and(|key| !key.trim().is_empty())
+}
+
 struct Controller {
     commands: Sender<Command>,
     events: Sender<AgentEvent>,
@@ -1226,10 +1231,7 @@ impl Controller {
                 app.quit = true;
                 Ok(())
             }
-            Action::OpenLogin => {
-                let current = Some(app.header.provider.clone()).filter(|p| !p.is_empty());
-                self.open_login(app, current, false)
-            }
+            Action::OpenLogin => self.open_login_with_typesafe(app),
             Action::CheckModels(id, draft) => self.check_models(id, draft),
             Action::ListModels(id) => self.list_all_models(app, id),
             Action::SignIn(id, provider) => {
@@ -1237,6 +1239,7 @@ impl Controller {
                 Ok(())
             }
             Action::Login(req) => self.login(app, &req),
+            Action::SaveTypesafeKey(key) => self.save_typesafe_key(app, key),
             Action::Logout(name) => self.logout(app, name),
             Action::Model(name) => self.model(app, name),
             Action::Use(pick) => self.use_model(app, pick),
@@ -1360,12 +1363,14 @@ impl Controller {
         }
     }
 
-    fn login_choices(&self) -> Result<(Vec<Choice>, Vec<String>)> {
+    fn login_choices(&self, include_typesafe: bool) -> Result<(Vec<Choice>, Vec<String>)> {
         let user = UserConfig::load(&self.paths.user_config())?;
         let auth = AuthStore::load(&self.paths.auth_store())?;
         let builtin = provider::builtin_names();
+        let typesafe = DecisionBackend::Typesafe.name();
         let mut choices: Vec<Choice> = provider::catalog(&user.providers)
             .into_iter()
+            .filter(|(name, _)| !include_typesafe || name != typesafe)
             .map(|(name, entry)| {
                 let env = entry
                     .api_key_env
@@ -1401,9 +1406,34 @@ impl Controller {
                     status,
                     custom: false,
                     oauth,
+                    decision_only: false,
                 }
             })
             .collect();
+        if include_typesafe {
+            let from_env = typesafe_key_from_env();
+            let stored = auth
+                .key(TYPESAFE_AUTH_ID)
+                .is_some_and(|key| !key.trim().is_empty());
+            let status = if from_env {
+                format!("key from ${TYPESAFE_KEY_ENV}")
+            } else if stored {
+                "logged in".into()
+            } else {
+                String::new()
+            };
+            choices.push(Choice {
+                name: typesafe.into(),
+                detail: "decisions only".into(),
+                status,
+                needs_key: true,
+                has_key: from_env || stored,
+                model: None,
+                custom: false,
+                oauth: false,
+                decision_only: true,
+            });
+        }
         choices.push(Choice {
             name: CUSTOM_LABEL.into(),
             detail: String::new(),
@@ -1413,12 +1443,23 @@ impl Controller {
             model: None,
             custom: true,
             oauth: false,
+            decision_only: false,
         });
         Ok((choices, builtin))
     }
 
+    fn open_login_with_typesafe(&self, app: &mut App) -> Result<()> {
+        let (choices, builtin) = self.login_choices(true)?;
+        let auth_path = render::home_relative(&self.paths.auth_store());
+        let current = Some(app.header.provider.as_str())
+            .filter(|name| *name != DecisionBackend::Typesafe.name());
+        let login = Login::new(choices, builtin, current, false, auth_path);
+        app.open_login(login);
+        Ok(())
+    }
+
     fn open_login(&self, app: &mut App, preselect: Option<String>, direct: bool) -> Result<()> {
-        let (choices, builtin) = self.login_choices()?;
+        let (choices, builtin) = self.login_choices(false)?;
         let auth_path = render::home_relative(&self.paths.auth_store());
         let mut login = Login::new(choices, builtin, preselect.as_deref(), direct, auth_path);
         let pending = login.take_pending();
@@ -1495,7 +1536,7 @@ impl Controller {
             return self.open_login(app, None, false);
         }
         let auth_path = render::home_relative(&self.paths.auth_store());
-        let prepared = self.login_choices().and_then(|(choices, _)| {
+        let prepared = self.login_choices(false).and_then(|(choices, _)| {
             if choices.iter().any(|c| !c.custom && c.name == provider) {
                 Ok(choices)
             } else {
@@ -1590,7 +1631,7 @@ impl Controller {
     }
 
     fn list_all_models(&self, app: &mut App, id: u64) -> Result<()> {
-        let (choices, _) = self.login_choices()?;
+        let (choices, _) = self.login_choices(false)?;
         let ready: Vec<Choice> = choices
             .into_iter()
             .filter(|c| !c.custom && (c.has_key || !c.needs_key))
@@ -2280,17 +2321,32 @@ impl Controller {
         Ok(())
     }
 
+    fn save_typesafe_key(&self, app: &mut App, key: String) -> Result<()> {
+        let path = self.paths.auth_store();
+        let mut auth = AuthStore::load(&path)?;
+        auth.set(TYPESAFE_AUTH_ID, key);
+        auth.save(&path)?;
+        let mut msg = "saved the TypeSafe API key for decisions".to_owned();
+        if typesafe_key_from_env() {
+            msg.push_str(&format!("; ${TYPESAFE_KEY_ENV} takes precedence"));
+        }
+        app.note(NoteKind::Info, &msg);
+        Ok(())
+    }
+
     fn logout(&self, app: &mut App, name: Option<String>) -> Result<()> {
+        let typesafe = name.as_deref() == Some(DecisionBackend::Typesafe.name());
         let name = name.unwrap_or_else(|| app.header.provider.clone());
         let path = self.paths.auth_store();
         let mut auth = AuthStore::load(&path)?;
-        if !auth.remove(&name) {
+        let auth_id = if typesafe { TYPESAFE_AUTH_ID } else { &name };
+        if !auth.remove(auth_id) {
             app.note(NoteKind::Info, &format!("no stored key for {name}"));
             return Ok(());
         }
         auth.save(&path)?;
         let mut msg = format!("removed the stored key for {name}");
-        if name == app.header.provider {
+        if !typesafe && name == app.header.provider {
             let provider = self.build(&name)?;
             if provider.missing_key().is_some() {
                 msg.push_str("; /login to add one");
@@ -2640,6 +2696,7 @@ mod tests {
             model: None,
             custom: false,
             oauth,
+            decision_only: false,
         };
         let mut login = Login::new(
             vec![choice("kimi", true)],
@@ -2741,6 +2798,63 @@ mod tests {
             "the file changed, so it is said: {:?}",
             app.entries
         );
+    }
+
+    #[test]
+    fn typesafe_login_saves_only_the_decisions_credential_without_switching_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = "[providers.typesafe]\napi = \"openai\"\n\
+                      base-url = \"http://127.0.0.1:9/v1\"\nmodel = \"custom-chat\"\n";
+        let mut c = controller(dir.path(), config);
+        let (commands, sent) = mpsc::channel();
+        c.commands = commands;
+        let typesafe = DecisionBackend::Typesafe.name();
+        let path = c.paths.auth_store();
+        let mut auth = AuthStore::load(&path).unwrap();
+        auth.set(typesafe, "chat-key".into());
+        auth.save(&path).unwrap();
+        let mut app = an_app();
+        app.header.provider = typesafe.into();
+        app.header.model = "custom-chat".into();
+
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.paste("/login");
+        let action = app.key(enter).unwrap();
+        assert_eq!(action, Action::OpenLogin);
+        c.perform(&mut app, action);
+        let login = app.login.as_mut().unwrap();
+        let rows: Vec<_> = login
+            .choices
+            .iter()
+            .enumerate()
+            .filter(|(_, choice)| choice.name == typesafe)
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].1.decision_only);
+        login.selected = rows[0].0;
+        assert!(app.key(enter).is_none());
+        assert!(app.login.as_ref().unwrap().fields[0].masked());
+        assert!(app.key(enter).is_none(), "a blank key must not submit");
+        app.paste(" decision-key ");
+        let action = app.key(enter).unwrap();
+        assert_eq!(action, Action::SaveTypesafeKey("decision-key".into()));
+        c.perform(&mut app, action);
+        assert!(app.login.is_none());
+        let auth = AuthStore::load(&path).unwrap();
+        assert_eq!(auth.key(TYPESAFE_AUTH_ID), Some("decision-key"));
+        assert_eq!(auth.key(typesafe), Some("chat-key"));
+
+        let (model_choices, _) = c.login_choices(false).unwrap();
+        assert!(model_choices.iter().all(|choice| !choice.decision_only));
+        assert!(model_choices.iter().any(|choice| choice.name == typesafe));
+        c.perform(&mut app, Action::Logout(Some(typesafe.into())));
+        let auth = AuthStore::load(&path).unwrap();
+        assert_eq!(auth.key(TYPESAFE_AUTH_ID), None);
+        assert_eq!(auth.key(typesafe), Some("chat-key"));
+        assert_eq!(app.header.provider, typesafe);
+        assert_eq!(app.header.model, "custom-chat");
+        assert!(matches!(sent.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(fs::read_to_string(c.paths.user_config()).unwrap(), config);
     }
 
     #[test]

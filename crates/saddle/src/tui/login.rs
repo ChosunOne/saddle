@@ -1,6 +1,9 @@
+use std::mem;
+
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::provider::ModelsError;
+use crate::provider::decisions::Backend;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
@@ -12,6 +15,7 @@ pub struct Choice {
     pub model: Option<String>,
     pub custom: bool,
     pub oauth: bool,
+    pub decision_only: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -111,6 +115,7 @@ pub enum Outcome {
     Use(Pick),
     Default(Pick),
     Submit(LoginRequest),
+    SaveTypesafeKey(String),
     SignIn(u64, String),
     CancelSignIn(u64),
     OpenLink(String),
@@ -247,6 +252,13 @@ impl Login {
                 ),
                 Field::new(FieldKind::Key, "API key (enter to skip)", "", true),
             ]
+        } else if c.decision_only {
+            vec![Field::new(
+                FieldKind::Key,
+                "API key for decisions",
+                "",
+                false,
+            )]
         } else if c.has_key {
             vec![Field::new(
                 FieldKind::Key,
@@ -482,6 +494,9 @@ impl Login {
             FieldKind::Name if !valid_name(value) => {
                 Some("use lowercase letters, digits and dashes, starting with a letter".into())
             }
+            FieldKind::Name if value == Backend::Typesafe.name() => Some(format!(
+                "{value} is reserved for decisions; pick another name"
+            )),
             FieldKind::Name if self.builtin.iter().any(|b| b == value) => {
                 Some(format!("{value} is a built-in provider; pick another name"))
             }
@@ -497,6 +512,9 @@ impl Login {
             return Outcome::Stay;
         }
         self.error = None;
+        if field.kind == FieldKind::Key && self.choice().decision_only {
+            return Outcome::SaveTypesafeKey(mem::take(&mut self.fields[self.at].value));
+        }
         if self.at + 1 < self.fields.len() {
             self.at += 1;
             return Outcome::Stay;
@@ -576,6 +594,7 @@ impl Login {
             model: None,
             custom: false,
             oauth: false,
+            decision_only: false,
         };
         let mut login = Self::new(vec![choice], Vec::new(), None, false, auth_path);
         login.note_listing_failed(why);
@@ -718,6 +737,7 @@ mod tests {
             model: None,
             custom,
             oauth: false,
+            decision_only: false,
         };
         vec![
             c("openai", true, false, false),
@@ -750,6 +770,7 @@ mod tests {
                 model: None,
                 custom: false,
                 oauth: true,
+                decision_only: false,
             },
         );
         Login::new(list, vec![], None, false, "auth.json".into())
@@ -1173,6 +1194,7 @@ mod tests {
             model: None,
             custom: false,
             oauth: true,
+            decision_only: false,
         });
         let mut l = Login::new(list, vec![], Some("chatgpt"), true, "auth.json".into());
         assert!(matches!(l.stage, Stage::SigningIn { .. }));
@@ -1198,6 +1220,7 @@ mod tests {
             model: Some("gpt-5-codex".into()),
             custom: false,
             oauth: true,
+            decision_only: false,
         });
         let mut l = Login::new(list, vec![], Some("chatgpt"), true, "auth.json".into());
         let pending = l.take_pending().expect("the model list to ask for");

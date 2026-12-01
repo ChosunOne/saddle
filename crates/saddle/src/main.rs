@@ -1,5 +1,7 @@
 use crate::mcp::Exposure;
-use crate::provider::decisions::{self, Backend as DecisionBackend};
+use crate::provider::decisions::{
+    self, Backend as DecisionBackend, TYPESAFE_AUTH_ID, TYPESAFE_KEY_ENV,
+};
 use saddle_policy::audit;
 use serde_json::{to_value as json_value, to_writer as write_json};
 use std::env;
@@ -1348,16 +1350,12 @@ fn decide(
     if list_models && backend != DecisionBackend::Typesafe {
         bail!("decision model listing is available with --provider typesafe");
     }
-    let auth = if backend == DecisionBackend::Openai {
-        auth::AuthStore::load(&paths.auth_store())?
-    } else {
-        auth::AuthStore::default()
-    };
+    let auth = auth::AuthStore::load(&paths.auth_store())?;
     let target = decisions::resolve(
         &user.decisions,
         backend,
         &user.providers,
-        auth.key("openai"),
+        auth.key(backend.auth_id()),
     )?;
     let result = if list_models {
         decisions::list_models(&target)?
@@ -1392,6 +1390,18 @@ fn read_decision_input() -> Result<Vec<u8>> {
 }
 
 fn login(provider_name: &str, paths: &paths::Paths) -> Result<ExitCode> {
+    if provider_name == DecisionBackend::Typesafe.name() {
+        let path = paths.auth_store();
+        let mut store = auth::AuthStore::load(&path)?;
+        save_api_key(
+            provider_name,
+            TYPESAFE_AUTH_ID,
+            Some(TYPESAFE_KEY_ENV),
+            &path,
+            &mut store,
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let user = config::UserConfig::load(&paths.user_config())?;
     let config = provider::endpoint(provider_name, &user.providers)?;
     let store_path = paths.auth_store();
@@ -1416,33 +1426,54 @@ fn login(provider_name: &str, paths: &paths::Paths) -> Result<ExitCode> {
             println!("{provider_name}: logged in (OAuth)");
         }
         provider::Auth::ApiKey => {
-            let var = config.api_key_env.as_deref();
-            match var {
-                Some(var) => {
-                    eprintln!("saddle: paste the API key for {provider_name} ({var}), or set {var}")
-                }
-                None => eprintln!("saddle: paste the API key for {provider_name}"),
-            }
-            let mut key = String::new();
-            stdin()
-                .read_line(&mut key)
-                .context("reading the key from stdin")?;
-            let key = key.trim().to_owned();
-            if key.is_empty() {
-                bail!("no key entered");
-            }
-            store.set(provider_name, key);
-            store.save(&store_path)?;
-            println!("{provider_name}: key saved");
+            save_api_key(
+                provider_name,
+                provider_name,
+                config.api_key_env.as_deref(),
+                &store_path,
+                &mut store,
+            )?;
         }
     }
     Ok(ExitCode::SUCCESS)
 }
 
+fn save_api_key(
+    provider_name: &str,
+    auth_id: &str,
+    var: Option<&str>,
+    path: &Path,
+    store: &mut auth::AuthStore,
+) -> Result<()> {
+    match var {
+        Some(var) => {
+            eprintln!("saddle: paste the API key for {provider_name} ({var}), or set {var}")
+        }
+        None => eprintln!("saddle: paste the API key for {provider_name}"),
+    }
+    let mut key = String::new();
+    stdin()
+        .read_line(&mut key)
+        .context("reading the key from stdin")?;
+    let key = key.trim().to_owned();
+    if key.is_empty() {
+        bail!("no key entered");
+    }
+    store.set(auth_id, key);
+    store.save(path)?;
+    println!("{provider_name}: key saved");
+    Ok(())
+}
+
 fn logout(provider_name: &str, paths: &paths::Paths) -> Result<ExitCode> {
     let store_path = paths.auth_store();
     let mut store = auth::AuthStore::load(&store_path)?;
-    if !store.remove(provider_name) {
+    let auth_id = if provider_name == DecisionBackend::Typesafe.name() {
+        TYPESAFE_AUTH_ID
+    } else {
+        provider_name
+    };
+    if !store.remove(auth_id) {
         bail!("{provider_name} has no stored credential");
     }
     store.save(&store_path)?;

@@ -16,6 +16,7 @@ use crate::tools::timeout;
 pub const DEFAULT_MODEL: &str = "gpt-6-luna";
 
 pub const TYPESAFE_KEY_ENV: &str = "TYPESAFE_API_KEY";
+pub const TYPESAFE_AUTH_ID: &str = "decisions:typesafe";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -26,6 +27,13 @@ pub enum Backend {
 }
 
 impl Backend {
+    pub fn auth_id(self) -> &'static str {
+        match self {
+            Self::Typesafe => TYPESAFE_AUTH_ID,
+            Self::Openai => self.name(),
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Openai => "openai",
@@ -72,7 +80,14 @@ pub fn resolve(
             let key = env::var(TYPESAFE_KEY_ENV)
                 .ok()
                 .filter(|key| !key.trim().is_empty())
-                .context("no TypeSafe API key: set TYPESAFE_API_KEY")?;
+                .or_else(|| {
+                    stored_key
+                        .filter(|key| !key.trim().is_empty())
+                        .map(str::to_owned)
+                })
+                .context(
+                    "no TypeSafe API key: set TYPESAFE_API_KEY or run `saddle login typesafe`",
+                )?;
             let base = settings
                 .base_url
                 .as_deref()

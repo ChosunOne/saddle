@@ -131,6 +131,7 @@ pub enum Action {
     CheckModels(u64, Draft),
     ListModels(u64),
     Login(LoginRequest),
+    SaveTypesafeKey(String),
     Logout(Option<String>),
     Model(Option<String>),
     Use(Pick),
@@ -1240,6 +1241,10 @@ impl App {
                 Outcome::Submit(req) => {
                     self.login = None;
                     Some(Action::Login(req))
+                }
+                Outcome::SaveTypesafeKey(key) => {
+                    self.login = None;
+                    Some(Action::SaveTypesafeKey(key))
                 }
                 Outcome::Use(pick) => {
                     self.login = None;
@@ -2564,6 +2569,7 @@ mod tests {
             model: None,
             custom: false,
             oauth: true,
+            decision_only: false,
         };
         let mut login = Login::new(
             vec![choice],
@@ -2602,6 +2608,7 @@ mod tests {
             model: None,
             custom: false,
             oauth: true,
+            decision_only: false,
         };
         let mut login = Login::new(
             vec![choice],

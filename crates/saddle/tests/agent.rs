@@ -441,6 +441,49 @@ fn assert_typesafe_request(server: &HttpServer, request_line: &str, expected: Op
 }
 
 #[test]
+fn typesafe_login_saves_a_key_for_model_discovery_and_logout_removes_it() {
+    let response = json!({"models":[{"name":"jev-latest"}]});
+    let server = HttpServer::new(vec![http_reply(200, "", &response.to_string())]);
+    let env = decision_env(&server.url);
+    configure_decisions_selection(&env, "typesafe", &server.url, None);
+    let store = env.xdg.path().join("state/saddle/auth.json");
+    fs::write(&store, r#"{"typesafe":{"api-key":"unrelated-chat-key"}}"#).unwrap();
+    let mut login = env
+        .command(&["login", "typesafe"])
+        .env_remove("TYPESAFE_API_KEY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(login.stdin.take().unwrap(), "{TYPESAFE_KEY}").unwrap();
+    let output = login.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(!text(&output.stdout).contains(TYPESAFE_KEY));
+    assert!(!text(&output.stderr).contains(TYPESAFE_KEY));
+    assert!(server.seen.lock().unwrap().is_empty());
+    let discover = || {
+        env.command(&["decide", "--list-models"])
+            .env_remove("TYPESAFE_API_KEY")
+            .output()
+            .unwrap()
+    };
+    let output = discover();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_typesafe_request(&server, "GET /v1/models HTTP/1.1", None);
+    let logout = env.saddle(&["logout", "typesafe"]);
+    assert!(logout.status.success(), "{}", text(&logout.stderr));
+    let output = discover();
+    assert!(!output.status.success());
+    assert!(text(&output.stderr).contains("saddle login typesafe"));
+    assert_eq!(server.seen.lock().unwrap().len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(store).unwrap()).unwrap(),
+        json!({"typesafe":{"api-key":"unrelated-chat-key"}})
+    );
+}
+
+#[test]
 fn typesafe_decisions_cli_sends_native_payload_from_protected_config() {
     check_typesafe_decisions_cli("typesafe", &["decide"]);
 }
@@ -804,10 +847,15 @@ fn shipped_decide_uses_typesafe_config_and_stops_after_grant_revocation() {
     );
     fs::write(path, toml::to_string(&config).unwrap()).unwrap();
     env.write_override("[agent]\nmodel-invoke = { tokens-per-session = 100000 }\n");
+    fs::write(
+        env.xdg.path().join("state/saddle/auth.json"),
+        json!({"decisions:typesafe":{"api-key":TYPESAFE_KEY}}).to_string(),
+    )
+    .unwrap();
 
     let mut child = env
         .command(&["run", "--json"])
-        .env("TYPESAFE_API_KEY", TYPESAFE_KEY)
+        .env_remove("TYPESAFE_API_KEY")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

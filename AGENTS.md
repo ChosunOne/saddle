@@ -411,6 +411,8 @@ stores the credential, and writes nothing else to `config.toml` except the `[pro
 entry a server added there needs to exist at all — the default is `ctrl+s` in the model list (or
 editing the file by hand), and nothing else the interface does (D91). `saddle login <provider>` and `saddle logout <provider>` are the same thing
 without the interface, and `check` says whether the provider in force is signed in.
+TypeSafe is a decision-only exception (D219): `saddle login typesafe` and its `/login` entry store an
+API key for decision requests without entering the chat-model picker or switching providers.
 `/model` with no name is a searchable list of what **every** configured provider serves — each entry
 naming its provider, filterable by provider as well as by name — with the provider and model in force
 named above it and highlighted in the list; `/model <name>` switches straight to one (D88, D89).

@@ -168,19 +168,19 @@ pub(super) fn evaluate(
         Err(_) => return Ok(Err("could not load protected decision settings".into())),
     };
     let backend = user.decisions.provider;
-    let auth = if backend == Backend::Openai {
-        match AuthStore::load(&session.setup.paths.auth_store()) {
-            Ok(auth) => auth,
-            Err(_) => return Ok(Err("could not load the OpenAI credential store".into())),
+    let auth = match AuthStore::load(&session.setup.paths.auth_store()) {
+        Ok(auth) => auth,
+        Err(_) => {
+            return Ok(Err(
+                "could not load the decision provider credential store".into()
+            ));
         }
-    } else {
-        AuthStore::default()
     };
     let target = match resolve(
         &user.decisions,
         backend,
         &user.providers,
-        auth.key("openai"),
+        auth.key(backend.auth_id()),
     ) {
         Ok(target) => target,
         Err(error) => return Ok(Err(error.to_string())),

@@ -2697,13 +2697,18 @@ fn draw_login(
                 )));
             }
             lines.push(Line::default());
+            let enter = if login.choice().decision_only {
+                "enter save"
+            } else {
+                "enter next"
+            };
             let esc = if login.esc_closes() {
                 "esc close"
             } else {
                 "esc back"
             };
             lines.push(Line::from(Span::styled(
-                format!("enter next · {esc}"),
+                format!("{enter} · {esc}"),
                 dim(theme),
             )));
             login_title(login)
@@ -5248,6 +5253,7 @@ mod tests {
             model: None,
             custom: false,
             oauth,
+            decision_only: false,
         };
         let mut login = Login::new(
             vec![choice("openai", false), choice("openai-chatgpt", true)],
@@ -5557,6 +5563,7 @@ mod tests {
             model: Some(model.into()),
             custom: false,
             oauth: false,
+            decision_only: false,
         };
         let mut login = Login::for_all_models(
             vec![
@@ -5637,6 +5644,7 @@ mod tests {
             model: None,
             custom: false,
             oauth: true,
+            decision_only: false,
         };
         let mut login = Login::new(
             vec![choice],
