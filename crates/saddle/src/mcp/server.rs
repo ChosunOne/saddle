@@ -3,6 +3,7 @@ use std::io::{self, BufRead, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -252,7 +253,7 @@ impl LocalBridge {
 pub fn relay(path: &Path) -> Result<()> {
     let stream = UnixStream::connect(path)?;
     let mut writer = stream.try_clone()?;
-    std::thread::spawn(move || {
+    thread::spawn(move || {
         let _ = io::copy(&mut io::stdin().lock(), &mut writer);
         let _ = writer.shutdown(Shutdown::Write);
     });

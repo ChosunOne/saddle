@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::env;
 use std::fmt::Write as _;
+use std::mem;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
@@ -1947,7 +1948,7 @@ impl Agent {
                             tool_number += 1;
                             let mut parts = Vec::new();
                             if !text.is_empty() {
-                                parts.push(Part::Text(std::mem::take(&mut text)));
+                                parts.push(Part::Text(mem::take(&mut text)));
                             }
                             let call = ToolCall {
                                 id: format!("claude-code-{tool_number}"),
