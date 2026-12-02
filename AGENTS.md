@@ -50,6 +50,7 @@ Inside `crates/saddle/src`:
 | --- | --- |
 | `agent` | the model loop (no request limit unless one is set, D37; a turn stops on a repeated call and answer, D38), the system prompt (base plus grants, so a policy reload replaces only the grants, D47), tool dispatch, and compaction — synchronous at the hard threshold, started in the background at three quarters (D78), and run by the worker thread when the session is idle (D77) |
 | `session` | opening the workspace, resolving roots, the policy engine and audit log for a session |
+| `resources` | the session's own descriptor ceiling: raising Saddle's soft `RLIMIT_NOFILE` to the machine's hard limit, clamped to 65536, and reporting both (D226) |
 | `plugins` | protected/digest-pinned loading, tool registration, provenance and CLI installation (D128); worker-to-session host calls through the one engine/audit log, reload revocation and bounded reads (D129) |
 | `network`, `search_transport` | per-hop attributed HTTP and protected provider/Exa communication, bounded per-principal raw search snapshots; parsing/presentation is guest-owned (D143) |
 | `execution` | shared foreground/background subprocess lowering, bounded capture and deadlines (D142, D152, D153, D185) |
@@ -180,6 +181,16 @@ Resource/presentation budgets are `[tool-limits]` in the protected user config (
 constants or grants. `saddle check` prints them and `/reload` updates host/guest snapshots without
 repinning. `docs/plugins.md` lists every key/default. Keep budget defaults in `saddle-limits`; keep
 permission checks independent, and do not add a hard-coded second ceiling in a guest or adapter.
+
+Descriptors are bounded the same way (D226). A session raises Saddle's own soft `RLIMIT_NOFILE` to
+the machine's hard limit, clamped to 65536, before it opens the audit log or the saved
+conversations — `check` prints it — so the host's own work is never starved by a command's fan-out. A
+command is capped at `[tool-limits] open-files` (default 4096) by `setrlimit` in the helper before
+landlock and seccomp, and the proxy carries at most `net-connections` (default 64) at once across the
+session and its workers, throttling by not accepting rather than by refusing: a spent budget is not
+a decision, so it writes no audit record and fabricates no denial. `accept` failing with `EMFILE`,
+`ENFILE`, `ENOBUFS` or `ENOMEM` is back-pressure and the listener keeps serving; it never ends the
+loop, which is the bug D226 fixed. Neither number reaches a path or a host.
 
 Every tool accepts optional `timeout_secs`, a positive integer total wall-clock deadline (D152),
 including component work and host waits, without raising protected limits. A deadline the model set

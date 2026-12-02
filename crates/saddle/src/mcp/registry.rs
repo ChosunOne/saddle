@@ -181,7 +181,10 @@ impl Registry {
             Transport::Stdio { command, args } => {
                 let helper = self.helper.clone().context("locating the saddle binary")?;
                 let mut spec = lower::spec(session, &grant, &entry, command, args, &self.host_env)?;
-                let mut bridge = self.tmp.as_deref().and_then(|dir| Bridge::start(dir).ok());
+                let mut bridge = self
+                    .tmp
+                    .as_deref()
+                    .and_then(|dir| Bridge::start(dir, session.net_in_flight.clone()).ok());
                 if let Some(bridge) = &bridge {
                     spec.net = Some(bridge.spec());
                 }

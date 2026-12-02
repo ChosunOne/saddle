@@ -161,6 +161,7 @@ pub fn prepare(
         },
     };
     let mut spec = lowered.spec;
+    spec.open_files = Some(budgets::open_files() as u64);
     spec.listen = listeners
         .iter()
         .map(|socket| {
@@ -266,7 +267,7 @@ pub fn execute(
         .get(&RootName::tmp())
         .context("no temporary root")?
         .to_path_buf();
-    let mut bridge = Bridge::start(&tmp).ok();
+    let mut bridge = Bridge::start(&tmp, session.net_in_flight.clone()).ok();
     if let Some(bridge) = &bridge {
         prepared.spec.net = Some(bridge.spec());
     }
@@ -421,6 +422,7 @@ pub fn claude_launch(session: &mut Session, argv: &[String], cwd: &Path) -> Resu
             write: Vec::new(),
             net: None,
             listen: Vec::new(),
+            open_files: None,
             named_launch: Some(NamedLaunch {
                 protected,
                 agent_write,
@@ -627,8 +629,8 @@ pub fn launch(
                 .any(|host| g.net.iter().any(|grant| grant.allows("ssh", host, 22)))
     });
     let mut bridge = if net_granted || unix_granted {
-        let bridge =
-            Bridge::start_named(dir.path()).context("starting named-launch network proxy")?;
+        let bridge = Bridge::start_named(dir.path(), session.net_in_flight.clone())
+            .context("starting named-launch network proxy")?;
         let proxy = format!("http://127.0.0.1:{PROXY_PORT}");
         for key in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] {
             environment.push((key.into(), proxy.clone()));
@@ -660,6 +662,7 @@ pub fn launch(
             .collect(),
         net: bridge.as_ref().map(Bridge::spec),
         listen: Vec::new(),
+        open_files: (!profile.host_execution).then(|| budgets::open_files() as u64),
         named_launch: Some(NamedLaunch {
             protected,
             agent_write,

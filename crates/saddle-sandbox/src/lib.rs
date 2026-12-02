@@ -212,6 +212,13 @@ pub fn enter(spec: &SandboxSpec) -> Result<Infallible, SandboxError> {
     if spec.argv.is_empty() {
         return Err(SandboxError::Spec("empty argv".into()));
     }
+    let host_execution = spec
+        .named_launch
+        .as_ref()
+        .is_some_and(|guard| guard.host_execution);
+    if !host_execution {
+        apply_open_files(spec)?;
+    }
     #[cfg(target_os = "linux")]
     {
         linux::enter(spec)
@@ -222,6 +229,20 @@ pub fn enter(spec: &SandboxSpec) -> Result<Infallible, SandboxError> {
             "the exec sandbox is Linux-only in v1".into(),
         ))
     }
+}
+
+fn apply_open_files(spec: &SandboxSpec) -> Result<(), SandboxError> {
+    let Some(limit) = spec.open_files else {
+        return Ok(());
+    };
+    let rlimit = libc::rlimit {
+        rlim_cur: limit,
+        rlim_max: limit,
+    };
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rlimit) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
 }
 
 fn resolve_program(program: &str, env: &[(String, String)]) -> Result<PathBuf, SandboxError> {

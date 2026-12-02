@@ -106,6 +106,7 @@ fn probe() {
         process::exit(0);
     }
     let result: Result<String> = match verb {
+        "open-files" => open_files(),
         "read" => fs::read(arg).map(|b| format!("{} bytes", b.len())),
         "write" => fs::write(arg, b"x").map(|_| "written".into()),
         "truncate" => OpenOptions::new()
@@ -169,16 +170,21 @@ impl Fixture {
             write,
             net: None,
             listen: Vec::new(),
+            open_files: None,
             named_launch: None,
         }
     }
 
     fn probe(&self, action: &str) -> String {
+        self.probe_spec(self.spec(action))
+    }
+
+    fn probe_spec(&self, spec: SandboxSpec) -> String {
         let helper = Path::new(env!("CARGO_BIN_EXE_saddle-sandbox"));
         let out = run(
             helper,
             &[],
-            &self.spec(action),
+            &spec,
             Duration::from_secs(30),
             1 << 20,
             &NEVER,
@@ -191,12 +197,43 @@ impl Fixture {
             .find_map(|l| l.split_once(MARK).map(|(_, r)| r))
             .unwrap_or_else(|| {
                 panic!(
-                    "no probe result for {action}: {out:?}\nstderr: {}",
+                    "no probe result: {out:?}\nstderr: {}",
                     String::from_utf8_lossy(&out.stderr)
                 )
             })
             .to_owned()
     }
+}
+
+fn open_files() -> Result<String> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(format!("{} {}", limit.rlim_cur, limit.rlim_max))
+}
+
+#[test]
+fn a_command_runs_under_the_descriptor_ceiling_its_spec_names() {
+    if !sandbox_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut spec = fixture.spec("open-files");
+    spec.open_files = Some(1024);
+    assert_eq!(fixture.probe_spec(spec), "ok 1024 1024");
+    let mut spec = fixture.spec("open-files");
+    spec.open_files = None;
+    let inherited: u64 = fixture
+        .probe_spec(spec)
+        .split_whitespace()
+        .nth(1)
+        .and_then(|soft| soft.parse().ok())
+        .expect("the probe reports its inherited ceiling");
+    assert_ne!(inherited, 1024);
 }
 
 #[test]

@@ -5,9 +5,11 @@ use crate::config::SkillsConfig;
 use crate::config::ToolPath;
 use crate::mcp::Exposure;
 use crate::mcp::registry::Registry;
+use crate::net::bridge::InFlight;
 use crate::paths;
 use crate::provider;
 use crate::provider::SearchTarget;
+use crate::resources;
 use crate::search_transport;
 use crate::search_transport::CachedSearch;
 use crate::skills;
@@ -16,6 +18,7 @@ use crate::standard::Profiles;
 use saddle_cap::policy;
 use saddle_cap::roots;
 use saddle_limits::Budgets;
+use saddle_limits::open_files as command_open_files;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
@@ -599,11 +602,13 @@ pub struct Session {
     pub team: Manager,
     pub team_label: String,
     pub cancel: Arc<AtomicBool>,
+    pub net_in_flight: InFlight,
     pub questions: Option<Box<dyn Questioner>>,
 }
 
 impl Session {
     pub fn open_with(start: &Path, id: Option<&str>, overrides: &Overrides) -> Result<Self> {
+        resources::raise_open_files();
         let id = id.map(str::to_owned).unwrap_or_else(session_id);
         let run = format!("{id}-{}", session_id());
         let tmp = PrivateTmp::create(&run)?;
@@ -631,6 +636,8 @@ impl Session {
                 },
                 "sandbox-config": setup.sandbox_audit(),
                 "sandbox": match &sandbox { Ok(abi) => json!({ "landlock-abi": abi }), Err(e) => json!({ "unavailable": e }) },
+                "open-files": match resources::open_files() { Ok(f) => json!({ "soft": f.soft, "hard": f.hard }), Err(e) => json!({ "unreadable": e.to_string() }) },
+                "open-files-per-command": command_open_files(),
             }),
             "session opened",
         )?;
@@ -682,6 +689,7 @@ impl Session {
             team: Default::default(),
             team_label: "lead".into(),
             cancel: Arc::new(AtomicBool::new(false)),
+            net_in_flight: InFlight::default(),
             questions: None,
         };
         session.tool_roots = configured_tool_roots(&session.setup);
@@ -744,6 +752,7 @@ impl Session {
             team: self.team.child(),
             team_label: id.to_owned(),
             cancel: Arc::new(AtomicBool::new(false)),
+            net_in_flight: self.net_in_flight.clone(),
             questions: None,
         };
         session.tool_roots = configured_tool_roots(&session.setup);

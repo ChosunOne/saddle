@@ -44,6 +44,8 @@ pub struct SandboxSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listen: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_files: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub named_launch: Option<NamedLaunch>,
 }
 
@@ -280,6 +282,7 @@ pub fn lower_exec(
             write,
             net: None,
             listen: Vec::new(),
+            open_files: None,
             named_launch: None,
         },
         timeout: exec.timeout,

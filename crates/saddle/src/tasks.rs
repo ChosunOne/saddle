@@ -356,7 +356,7 @@ pub fn start(
         .roots()
         .get(&RootName::tmp())
         .context("no temporary root")?;
-    let bridge = Bridge::start(tmp).ok();
+    let bridge = Bridge::start(tmp, session.net_in_flight.clone()).ok();
     if let Some(bridge) = &bridge {
         prepared.spec.net = Some(bridge.spec());
     }

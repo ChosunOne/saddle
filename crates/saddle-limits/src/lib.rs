@@ -13,6 +13,9 @@ macro_rules! budgets {
         }
         impl Budgets {
             pub fn validate(&self) -> Result<(), String> {
+                $(if stringify!($name) == "open_files" && self.$name < 256 {
+                    return Err("tool-limits.open-files must be at least 256: the sandbox moves a declared listener to descriptor 200 before the command starts".to_owned());
+                })*
                 $(if (self.$name == 0 && !matches!(stringify!($name), "http_redirects" | "exec_report_paths" | "exec_report_denials" | "web_quotes" | "image_count" | "team_steps" | "ask_wait_seconds" | "task_max_seconds")) || (stringify!($ty) == "usize" && self.$name as u64 > u64::from(u32::MAX)) {
                     return Err(format!("tool-limits.{} must be positive (except disabled report/redirect/image counts) and fit its ABI representation", stringify!($name).replace('_', "-")));
                 })*
@@ -112,10 +115,12 @@ budgets! {
     exec_report_denials: usize = 8,
     exec_seconds: usize = 300,
     exec_tasks: usize = 16,
+    open_files: usize = 4096,
     task_max_seconds: usize = 0,
     presentation_bytes: usize = 60 * 1024,
     http_capture_bytes: usize = 100 * 1024,
     network_seconds: usize = 30,
+    net_connections: usize = 64,
     http_redirects: usize = 5,
     http_headers: usize = 64,
     http_header_bytes: usize = 64 * 1024,
@@ -205,6 +210,37 @@ mod tests {
             }
             .validate()
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_command_descriptor_ceiling_keeps_room_for_a_transferred_listener() {
+        let base = DEFAULTS.clone();
+        assert_eq!(base.open_files, 4096);
+        assert_eq!(base.net_connections, 64);
+        assert!(
+            Budgets {
+                open_files: 255,
+                ..base.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Budgets {
+                open_files: 256,
+                ..base.clone()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            Budgets {
+                net_connections: 0,
+                ..base
+            }
+            .validate()
+            .is_err()
         );
     }
 }

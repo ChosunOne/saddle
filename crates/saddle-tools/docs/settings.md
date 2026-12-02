@@ -229,6 +229,14 @@ A directory reachable by a tool is a *claim*, not a root and not a grant: no pol
 `check` lists them as `tool paths` (D66). A typo in a tool name is an error, not a silent no-op, and
 a path in `[sandbox]` that names or contains the config or state directory is refused.
 
+Descriptors are a separate budget, not a claim. Saddle raises its own soft `RLIMIT_NOFILE` to the
+machine's hard limit (at most 65536) when a session opens, so its own work — the audit log, the
+saved conversations, the plugin instances — is never starved by a command's fan-out; `check` prints
+the result. Each command is then capped at `[tool-limits] open-files` before it starts, and the
+proxy carries at most `net-connections` at once across the session, so neither a build with many
+parallel downloads nor a test suite opening a thousand sockets can exhaust the table. Neither
+setting reaches a path: what a descriptor may open is still decided one call at a time (D226).
+
 A workspace file may override these lists: `+path` appends to the inherited list, `-path` removes,
 an unprefixed list replaces it, and a mixed list is an error (D157, D158). List subtraction is not a
 deny rule and cannot carve a hole in a parent claim.
@@ -669,12 +677,14 @@ most often wants:
 | `read-page-bytes`, `read-page-lines` | one `read` page |
 | `text-bytes`, `list-entries`, `grep-matches` | how much one tool result carries |
 | `exec-seconds` | how long one command may run |
+| `open-files` | the open-file ceiling a sandboxed command runs under, set as `RLIMIT_NOFILE` before it starts (default 4096); it bounds descriptors, never paths — landlock still decides every one — and it must be at least 256 so a declared listener can be moved to descriptor 200 |
 | `task-max-seconds` | whether a background task may ask for no deadline: `0` (the default) allows it, and the task then runs until it is cancelled or the session closes; a nonzero value refuses that request and names this key (D224) |
 | `exec-capture-bytes`, `exec-present-bytes` | how much of a command's output is captured, and how much is shown |
 | `mutation-bytes`, `diff-bytes` | the size of one write batch, and of the diff shown |
 | `image-bytes`, `image-count` | one picture, and how many one tool call may return |
 | `request-image-bytes` | the pictures one request carries; older ones become a note (D162) |
 | `network-seconds`, `http-redirects` | one HTTP request |
+| `net-connections` | how many proxied connections one session carries at once (default 64), counting the lead and its workers together; the proxy throttles instead of accepting a connection it cannot hold, so a command that opens a thousand sockets is slowed, not failed, and the process cannot exhaust its descriptor table |
 | `query-rows`, `query-result-bytes` | one `session_query` answer |
 | `team-workers`, `team-steps` | live workers per session, and, when set, the model requests one worker turn may take; `0` (the default) means no limit, as the lead's own turn has none |
 | `ask-bytes`, `ask-options` | one question's words, and how many choices it may offer |

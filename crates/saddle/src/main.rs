@@ -32,6 +32,7 @@ mod paths;
 mod plugins;
 mod provider;
 mod questions;
+mod resources;
 mod search_transport;
 mod session;
 mod skills;
@@ -1174,6 +1175,21 @@ fn check(dir: &Path, overrides: &config::Overrides) -> Result<ExitCode> {
         Ok(abi) => println!("exec       available (landlock ABI {abi})"),
         Err(reason) => println!("exec       unavailable: {reason}"),
     }
+    let raised = resources::raise_open_files();
+    match resources::open_files() {
+        Ok(now) => {
+            let inherited = raised.as_ref().map_or(now.soft, |(before, _)| before.soft);
+            let capped = setup
+                .tool_limits
+                .open_files
+                .min(usize::try_from(now.hard).unwrap_or(usize::MAX));
+            println!(
+                "open files {} of {} hard for saddle (inherited {inherited}), a command is capped at {capped} ([tool-limits] open-files)",
+                now.soft, now.hard
+            );
+        }
+        Err(reason) => println!("open files unreadable: {reason}"),
+    }
     match saddle_sandbox::network_availability() {
         Ok(what) => println!("net        a command gets {what}"),
         Err(reason) => println!("net        a command has no network: {reason}"),
@@ -1774,7 +1790,9 @@ impl OneServer<'_> {
             (Transport::Stdio { command, args }, Some(_)) => {
                 let mut spec =
                     mcp::lower::spec(session, grant, entry, command, args, self.host_env)?;
-                let bridge = self.tmp.and_then(|dir| Bridge::start(dir).ok());
+                let bridge = self
+                    .tmp
+                    .and_then(|dir| Bridge::start(dir, session.net_in_flight.clone()).ok());
                 if let Some(bridge) = &bridge {
                     spec.net = Some(bridge.spec());
                 }

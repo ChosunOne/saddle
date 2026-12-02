@@ -6,7 +6,7 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -17,12 +17,45 @@ use serde_json::json;
 
 use saddle_cap::sandbox::{NetBridge, PROXY_PORT};
 use saddle_cap::{Principal, Scope, validate_unix_socket_path};
+use saddle_limits::net_connections;
 use saddle_policy::{Kind, Request};
 
 use super::proxy::{self, Mode, Peer, UnixUpstream, Upstream};
 use super::unix::PinnedSocket;
 use crate::net::client::{self as fetch, Target};
 use crate::session::Session;
+
+const THROTTLE_PAUSE: Duration = Duration::from_millis(5);
+const EXHAUSTED_PAUSE: Duration = Duration::from_millis(20);
+
+#[derive(Clone, Default)]
+pub struct InFlight(Arc<AtomicUsize>);
+
+impl InFlight {
+    fn take(&self, limit: usize) -> Option<Permit> {
+        let mut held = self.0.load(Ordering::Acquire);
+        loop {
+            if held >= limit {
+                return None;
+            }
+            match self
+                .0
+                .compare_exchange_weak(held, held + 1, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Some(Permit(self.0.clone())),
+                Err(now) => held = now,
+            }
+        }
+    }
+}
+
+struct Permit(Arc<AtomicUsize>);
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 enum Ask {
     Decide {
@@ -254,15 +287,15 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    pub fn start(dir: &Path) -> io::Result<Self> {
-        Self::bind(dir, false)
+    pub fn start(dir: &Path, in_flight: InFlight) -> io::Result<Self> {
+        Self::bind(dir, false, in_flight)
     }
 
-    pub fn start_named(dir: &Path) -> io::Result<Self> {
-        Self::bind(dir, true)
+    pub fn start_named(dir: &Path, in_flight: InFlight) -> io::Result<Self> {
+        Self::bind(dir, true, in_flight)
     }
 
-    fn bind(dir: &Path, named: bool) -> io::Result<Self> {
+    fn bind(dir: &Path, named: bool, in_flight: InFlight) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("net-{}-{n}.sock", process::id()));
@@ -278,8 +311,13 @@ impl Bridge {
         let thread_connections = connections.clone();
         let thread_stop = stop.clone();
         let thread_path = path.clone();
+        let limit = net_connections();
         let handle = thread::spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
+                let Some(permit) = in_flight.take(limit) else {
+                    thread::sleep(THROTTLE_PAUSE);
+                    continue;
+                };
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let connection = if let Some(all) = &thread_connections {
@@ -292,14 +330,23 @@ impl Bridge {
                         };
                         let asks = ask_tx.clone();
                         let denials = denial_tx.clone();
-                        thread::spawn(move || {
-                            for why in answer(stream, asks, connection) {
-                                let _ = denials.send(why);
+                        let spawned = thread::Builder::new().name("net-carry".into()).spawn({
+                            move || {
+                                let _permit = permit;
+                                for why in answer(stream, asks, connection) {
+                                    let _ = denials.send(why);
+                                }
                             }
                         });
+                        if spawned.is_err() {
+                            thread::sleep(EXHAUSTED_PAUSE);
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) if exhausted(&e) || e.kind() == io::ErrorKind::Interrupted => {
+                        thread::sleep(EXHAUSTED_PAUSE);
                     }
                     Err(_) => break,
                 }
@@ -434,6 +481,13 @@ impl Drop for Bridge {
             let _ = handle.join();
         }
     }
+}
+
+fn exhausted(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE) | Some(libc::ENFILE) | Some(libc::ENOBUFS) | Some(libc::ENOMEM)
+    )
 }
 
 fn within_launch_ceiling(net: &Net, https: &[String], ssh: &[String]) -> bool {
@@ -665,7 +719,7 @@ fn resolve_as(
 
 #[cfg(test)]
 mod tests {
-    use super::{NamedCeiling, Net, unix_ceiling, within_launch_ceiling};
+    use super::{InFlight, NamedCeiling, Net, exhausted, unix_ceiling, within_launch_ceiling};
     use saddle_cap::{Policy, Principal, Roots};
     use std::path::Path;
 
@@ -679,6 +733,30 @@ mod tests {
     use std::time::Duration;
     #[cfg(target_os = "linux")]
     use tempfile::tempdir;
+
+    #[test]
+    fn a_spent_in_flight_budget_refuses_until_a_permit_is_released() {
+        let in_flight = InFlight::default();
+        let first = in_flight.take(2).unwrap();
+        let second = in_flight.take(2).unwrap();
+        assert!(in_flight.take(2).is_none());
+        let shared = in_flight.clone();
+        drop(first);
+        assert!(shared.take(2).is_some());
+        drop(second);
+        assert!(in_flight.take(2).is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_spent_descriptor_table_is_retried_and_everything_else_ends_the_listener() {
+        for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            assert!(exhausted(&io::Error::from_raw_os_error(code)));
+        }
+        for code in [libc::ECONNABORTED, libc::EBADF, libc::EINVAL] {
+            assert!(!exhausted(&io::Error::from_raw_os_error(code)));
+        }
+    }
 
     #[test]
     fn unix_ceiling_is_exact_and_never_overrides_write_reach() {
@@ -710,7 +788,7 @@ mod tests {
             other => other.unwrap(),
         };
         listener.set_nonblocking(true).unwrap();
-        let bridge = Bridge::start_named(&dir).unwrap();
+        let bridge = Bridge::start_named(&dir, InFlight::default()).unwrap();
         let timeout = Duration::from_secs(2);
         let mut guest = UnixStream::connect(bridge.spec().socket).unwrap();
         guest.set_read_timeout(Some(timeout)).unwrap();

@@ -3,6 +3,7 @@ use saddle_cap::narrow::narrow;
 use saddle_cap::policy::{Grants, McpGrant, NetGrant};
 use saddle_cap::sandbox::{ExecRequest, SandboxSpec, lower_exec};
 use saddle_cap::{Location, Principal, RelPath, RootName};
+use saddle_limits::open_files as command_open_files;
 
 use crate::mcp::{McpEntry, Transport};
 use crate::session::Session;
@@ -30,6 +31,7 @@ pub fn spec(
         },
     )
     .map_err(|e| anyhow!("{e}"))?;
+    lowered.spec.open_files = Some(command_open_files() as u64);
     if let Transport::Stdio { .. } = entry.transport()? {
         for (name, value) in &entry.env {
             lowered.spec.env.push((name.clone(), value.clone()));

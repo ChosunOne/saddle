@@ -5276,6 +5276,35 @@ by name to the parent's declarations, so a component or worker can select a list
 holds and can never invent one. The `command` record grows a `listen` field, so a third-party
 component built against the previous WIT is rebuilt rather than silently mismatched.
 
+**D226.** Descriptors are a bounded resource, and neither the host's table nor a command's is left to
+whatever the terminal happened to pass down. A session raises Saddle's own soft `RLIMIT_NOFILE` to the
+machine's hard limit, clamped to 65536, before it opens the audit log or the saved conversations, and
+records both numbers in its `SessionStart` event; `saddle check` prints them and the ceiling a command
+gets. A sandboxed command is then capped explicitly: `SandboxSpec.open_files`, taken from the protected
+`[tool-limits] open-files` budget (default 4096), is applied with `setrlimit` in the helper before
+landlock and seccomp, so a child inherits a stated number instead of an accident, and host execution
+profiles are exempt because they make no sandbox claim. The value is clamped to the hard limit rather
+than refused, since raising one is a privilege the process does not have, and it must be at least 256
+because a declared listener is moved to descriptor 200 before the command starts.
+
+The proxy carries at most `[tool-limits] net-connections` (default 64) proxied connections at once,
+counted across the session and its workers because the descriptors are the process's, not a
+session's. The accept loop takes that budget before it accepts and holds it until the connection
+ends, so a command that opens a thousand sockets is slowed to the budget and never reaches the
+descriptor wall: the kernel queues the rest in the listen backlog, where they cost nothing. Throttling
+rather than refusing is deliberate — a spent budget is not a decision, so it produces no audit record
+and no fabricated denial, and a client sees a slower connection, not a failed one. An `EMFILE`,
+`ENFILE`, `ENOBUFS` or `ENOMEM` from `accept` is back-pressure too: the loop pauses and keeps its
+listener instead of exiting, which is what it did before and what made one exhausted table take a
+command's network down for the rest of its life. A connection handler that cannot be spawned is
+dropped and retried rather than panicking the accept thread.
+
+Nothing here is authority. Both budgets bound work, as D145 requires, and neither grants or narrows a
+path, a host or an operation: landlock still decides what an opened descriptor may reach and the
+engine still decides every connection, so a command capped at 4096 descriptors can open nothing a
+command capped at 65536 could not. The two numbers join the same protected profile and the same
+`/reload` snapshot, and `saddle check` reports the effective value after clamping.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |
@@ -5380,6 +5409,12 @@ read bindings under a write capability must never let that principal read a file
 
 ## 8. Deferred
 
+- Carrying a proxied connection on fewer descriptors. One connection costs four in Saddle today — a
+  handle for each direction on the guest side and on the upstream side, because each direction is a
+  copying thread — and the named-launch registry holds a clone of each side so that a session close
+  can `shutdown` it. A `poll` loop over one descriptor per side would halve that, and keeping the
+  registered side alive by ownership rather than by a duplicate would remove the rest; D226's budgets
+  bound the cost in the meantime, so the change is an optimisation rather than a fix.
 - Long-lived plugin instances (`lifetime = "session"`, D13).
 - Isolating component compilation under independent time/memory limits before automatic loading
   of untrusted artifacts; D127 caps input bytes but fuel/epochs bound execution, not the compiler.
