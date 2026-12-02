@@ -221,6 +221,14 @@ also caps task lifetime; polling cannot renew it. A background task keeps the ex
 task runs until it is cancelled or the session closes, and the one budget that can refuse it is
 `task-max-seconds` (default `0`, no ceiling; a nonzero value refuses the request by name) (D224).
 A foreground call always keeps its deadline, since the turn waits on it.
+Inbound traffic reaches a sandboxed process only through a listener the `exec` grant declares by
+name, address and exact port and a background task selects with `listen` (D225). The saddle process
+binds that endpoint, records the bind once, and passes the listening socket in as descriptor 3 with
+`LISTEN_FDS`/`LISTEN_PID`/`LISTEN_FDNAMES`, so the child accepts connections without ever creating,
+binding or connecting a socket itself; the network namespace, the relay and the `net` decisions are
+unchanged. Because the kernel completes each connection first, there is one decision per listener and
+no per-peer policy: the reach is whatever the address implies, and `saddle check` lists the declared
+endpoints.
 `/tasks` and `/tasks cancel <id>` give the person status/control in TUI and line mode. Tasks stop
 and are audited before policy replacement on reload and before session close. They do not survive
 restart/resume; `exec-tasks` in `[tool-limits]` bounds retained records (16 by default). Never give a

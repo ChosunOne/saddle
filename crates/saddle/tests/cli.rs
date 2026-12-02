@@ -957,6 +957,54 @@ fn a_background_task_may_ask_for_no_deadline_unless_a_budget_refuses_it() {
 }
 
 #[test]
+fn a_declared_listener_is_bound_for_a_background_task_and_only_then() {
+    if let Err(reason) = saddle_sandbox::availability() {
+        eprintln!("skipping: {reason}");
+        return;
+    }
+    let env = ready();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let listen: toml::Table = format!(
+        "listen = [{{ name = \"web\", address = \"127.0.0.1\", port = {port}, why = \"serves\" }}]"
+    )
+    .parse()
+    .unwrap();
+    env.edit_agent(move |agent| {
+        let exec = agent["exec"].as_table_mut().unwrap();
+        exec.insert("listen".into(), listen["listen"].clone());
+    });
+
+    let (ok, text) = env.tool(
+        "bash",
+        serde_json::json!({"command": "sleep 5", "background": true, "listen": "web"}),
+    );
+    assert!(ok, "{text}");
+    assert!(text.contains("listener web was bound"), "{text}");
+
+    let (ok, text) = env.tool(
+        "bash",
+        serde_json::json!({"command": "sleep 5", "background": true, "listen": "api"}),
+    );
+    assert!(
+        !ok && text.contains("declares no listener named api"),
+        "{text}"
+    );
+
+    let (ok, text) = env.tool(
+        "bash",
+        serde_json::json!({"command": "echo hi", "listen": "web"}),
+    );
+    assert!(
+        !ok && text.contains("listen is only valid with background: true"),
+        "{text}"
+    );
+}
+
+#[test]
 fn a_provider_key_never_reaches_a_command_even_when_the_exec_grant_names_it() {
     if let Err(reason) = saddle_sandbox::availability() {
         eprintln!("skipping: {reason}");

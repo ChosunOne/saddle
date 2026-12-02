@@ -5,7 +5,9 @@ use std::io;
 use std::io::Read;
 use std::io::Result;
 use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::net::TcpStream;
+use std::os::fd::FromRawFd;
 #[cfg(target_os = "linux")]
 use std::os::linux::net::SocketAddrExt;
 #[cfg(target_os = "linux")]
@@ -16,6 +18,7 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::slice::from_ref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -26,7 +29,7 @@ use saddle_cap::sandbox::NamedLaunch;
 use saddle_cap::sandbox::{SYSTEM_READ, SYSTEM_WRITE};
 #[cfg(target_os = "linux")]
 use saddle_sandbox::{EXIT_SETUP_FAILED, launch_availability};
-use saddle_sandbox::{SandboxSpec, availability, run, spawn};
+use saddle_sandbox::{SandboxSpec, availability, run, run_observed, spawn};
 
 const PROBE: &str = "SADDLE_SANDBOX_PROBE";
 #[cfg(target_os = "linux")]
@@ -80,6 +83,26 @@ fn probe() {
         client.read_exact(&mut byte).unwrap();
         assert_eq!(byte, [b'?']);
         client.write_all(b"!").unwrap();
+        process::exit(0);
+    }
+    if verb == "accept" {
+        assert_eq!(env::var("LISTEN_FDS").unwrap(), "1");
+        assert_eq!(env::var("LISTEN_FDNAMES").unwrap(), "web");
+        assert_eq!(env::var("LISTEN_PID").unwrap(), process::id().to_string());
+        let listener = unsafe { TcpListener::from_raw_fd(3) };
+        let (mut client, _) = listener.accept().unwrap();
+        let mut byte = [0; 1];
+        client.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'?']);
+        client.write_all(b"!").unwrap();
+        assert_eq!(
+            TcpStream::connect("127.0.0.1:9")
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EPERM)
+        );
+        println!("{MARK}ok accepted");
+        io::stdout().flush().unwrap();
         process::exit(0);
     }
     let result: Result<String> = match verb {
@@ -145,6 +168,7 @@ impl Fixture {
             read,
             write,
             net: None,
+            listen: Vec::new(),
             named_launch: None,
         }
     }
@@ -173,6 +197,49 @@ impl Fixture {
             })
             .to_owned()
     }
+}
+
+#[test]
+fn a_host_bound_listener_reaches_the_sandboxed_process_as_descriptor_three() {
+    if !sandbox_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut spec = fixture.spec("accept");
+    spec.listen = vec!["web".to_owned()];
+    let helper = Path::new(env!("CARGO_BIN_EXE_saddle-sandbox")).to_path_buf();
+    let runner = thread::spawn(move || {
+        run_observed(
+            &helper,
+            &[],
+            &spec,
+            Some(Duration::from_secs(30)),
+            1 << 20,
+            &NEVER,
+            &mut || {},
+            None,
+            from_ref(&listener),
+        )
+        .unwrap()
+    });
+    let exchanged = (|| -> io::Result<u8> {
+        let mut client = TcpStream::connect(address)?;
+        client.write_all(b"?")?;
+        let mut byte = [0; 1];
+        client.read_exact(&mut byte)?;
+        Ok(byte[0])
+    })();
+    let out = runner.join().unwrap();
+    assert_eq!(
+        out.code,
+        Some(0),
+        "client: {exchanged:?}\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(exchanged.unwrap(), b'!');
 }
 
 #[test]

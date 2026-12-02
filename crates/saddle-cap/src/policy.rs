@@ -116,6 +116,16 @@ pub struct ExecGrant {
     pub why: String,
     pub env: Vec<String>,
     pub timeout: Duration,
+    pub listen: Vec<ListenGrant>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenGrant {
+    pub rule: RuleId,
+    pub why: String,
+    pub name: String,
+    pub address: IpAddr,
+    pub port: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -719,6 +729,18 @@ struct RawExec {
     #[serde(default)]
     env: Vec<String>,
     timeout_secs: Option<u64>,
+    #[serde(default)]
+    listen: Vec<RawListen>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct RawListen {
+    name: String,
+    address: String,
+    port: u16,
+    #[serde(default)]
+    why: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -846,6 +868,12 @@ impl Policy {
                     format!("{} = timeout {}s{env}", e.rule, e.timeout.as_secs()),
                     &e.why,
                 ));
+                for l in &e.listen {
+                    lines.push(with_why(
+                        format!("{} = listen {} {}:{}", l.rule, l.name, l.address, l.port),
+                        &l.why,
+                    ));
+                }
             }
             for launch in &g.run_binary {
                 lines.push(with_why(
@@ -1015,11 +1043,52 @@ fn lower(who: &Principal, raw: RawGrants, roots: &Roots) -> Result<Grants, Polic
             Some(s) => Duration::from_secs(s),
             None => DEFAULT_EXEC_TIMEOUT,
         };
+        let mut listen = Vec::new();
+        for want in &e.listen {
+            if !valid_listen_name(&want.name) {
+                return Err(invalid(
+                    &rule,
+                    format!(
+                        "`{}` is not a listener name (1-32 lowercase letters, digits, `-` or `_`)",
+                        want.name
+                    ),
+                ));
+            }
+            if listen
+                .iter()
+                .any(|known: &ListenGrant| known.name == want.name)
+            {
+                return Err(invalid(
+                    &rule,
+                    format!("listener `{}` is declared twice", want.name),
+                ));
+            }
+            let Ok(address) = want.address.parse::<IpAddr>() else {
+                return Err(invalid(
+                    &rule,
+                    format!(
+                        "`{}` is not an IP address; a listener names the address it binds, not a host name",
+                        want.address
+                    ),
+                ));
+            };
+            if want.port == 0 {
+                return Err(invalid(&rule, "a listener needs the exact port it binds"));
+            }
+            listen.push(ListenGrant {
+                rule: RuleId::new(who, Scope::Exec, Some(listen.len())),
+                why: why(want.why.clone()),
+                name: want.name.clone(),
+                address,
+                port: want.port,
+            });
+        }
         grants.exec = Some(ExecGrant {
             why: why(e.why),
             rule,
             env: e.env,
             timeout,
+            listen,
         });
     }
 
@@ -1170,6 +1239,13 @@ fn valid_env_name(s: &str) -> bool {
     let mut chars = s.chars();
     matches!(chars.next(), Some(c) if c == '_' || c.is_ascii_alphabetic())
         && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+fn valid_listen_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
 pub fn exclude_set(patterns: &[String]) -> Result<GlobSet, String> {

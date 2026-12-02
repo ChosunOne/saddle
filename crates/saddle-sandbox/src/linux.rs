@@ -6,6 +6,7 @@ use std::convert::Infallible;
 use std::env;
 use std::env::consts;
 use std::fs;
+use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -41,6 +42,7 @@ pub(crate) fn enter(spec: &SandboxSpec) -> Result<Infallible, SandboxError> {
         return launch::enter(spec, guard);
     }
     let networked = start_network(spec);
+    let listeners = listener_environment(spec)?;
     env::set_current_dir(&spec.cwd)?;
     let program = resolve_program(&spec.argv[0], &spec.env)?;
     apply_landlock(spec)?;
@@ -50,8 +52,33 @@ pub(crate) fn enter(spec: &SandboxSpec) -> Result<Infallible, SandboxError> {
         .args(&spec.argv[1..])
         .env_clear()
         .envs(spec.env.iter().map(|(k, v)| (k, v)))
+        .envs(listeners)
         .exec();
     Err(SandboxError::Exec { program, source })
+}
+
+fn listener_environment(spec: &SandboxSpec) -> Result<Vec<(String, String)>, SandboxError> {
+    if spec.listen.is_empty() {
+        return Ok(Vec::new());
+    }
+    for (index, name) in spec.listen.iter().enumerate() {
+        let from = crate::TRANSFER_LISTEN_FD
+            + i32::try_from(index).map_err(|_| SandboxError::Spec("too many listeners".into()))?;
+        let to = crate::FIRST_LISTEN_FD
+            + i32::try_from(index).map_err(|_| SandboxError::Spec("too many listeners".into()))?;
+        if unsafe { libc::dup2(from, to) } < 0 {
+            return Err(SandboxError::Spec(format!(
+                "listener {name} did not arrive: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        unsafe { libc::close(from) };
+    }
+    Ok(vec![
+        ("LISTEN_FDS".into(), spec.listen.len().to_string()),
+        ("LISTEN_PID".into(), unsafe { libc::getpid() }.to_string()),
+        ("LISTEN_FDNAMES".into(), spec.listen.join(":")),
+    ])
 }
 
 pub(crate) fn start_network(spec: &SandboxSpec) -> bool {

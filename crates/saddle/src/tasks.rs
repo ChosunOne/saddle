@@ -341,7 +341,14 @@ pub fn start(
     } else {
         Lifetime::Bounded(Duration::from_secs(request.timeout_secs))
     };
-    let mut prepared = match execution::prepare(session, who, call, request.argv, lifetime)? {
+    let mut prepared = match execution::prepare(
+        session,
+        who,
+        call,
+        request.argv,
+        lifetime,
+        request.listen.as_deref(),
+    )? {
         Ok(prepared) => prepared,
         Err(why) => return Ok(Err(why)),
     };

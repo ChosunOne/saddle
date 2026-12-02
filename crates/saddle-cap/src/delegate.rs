@@ -86,6 +86,17 @@ pub fn read_tool(agent: &Grants, plugin: &Grants) -> Result<Grants, DelegationEr
         }
         let mut grant = want.clone();
         grant.timeout = want.timeout.min(parent.timeout);
+        grant.listen = want
+            .listen
+            .iter()
+            .filter_map(|want| {
+                parent
+                    .listen
+                    .iter()
+                    .find(|parent| parent.name == want.name)
+                    .cloned()
+            })
+            .collect();
         out.exec = Some(grant);
     }
     for want in &plugin.run_binary {

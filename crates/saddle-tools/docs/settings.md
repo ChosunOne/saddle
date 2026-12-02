@@ -59,7 +59,7 @@ replaces a scope it names. `saddle check` prints the result, and `--grant`/`--re
 | --- | --- | --- |
 | `fs-read` | list of `{ root, exclude, why }` | reading a root's paths with the tools, minus the glob `exclude` patterns (D22, D65) |
 | `fs-write` | the same | creating, editing and removing them (D140) |
-| `exec` | `{ why, env, timeout-secs }` | running commands in the sandbox; `env` names variables to pass on, `timeout-secs` caps one foreground command and is the deadline a background task keeps unless it asks for no deadline (D19, D224) |
+| `exec` | `{ why, env, timeout-secs, listen }` | running commands in the sandbox; `env` names variables to pass on, `timeout-secs` caps one foreground command and is the deadline a background task keeps unless it asks for no deadline (D19, D224); `listen` declares the inbound endpoints a background task may be given (D225) |
 | `net` | list of `{ host, scheme, port, why }` | HTTP(S), by host name, `*.suffix` or `*`; loopback and private addresses need a grant naming the address itself (D28, D40) |
 | `tool-read` | `{ tools, why }` | `read`, `ls`, `find` and `grep` on a `[sandbox]` tool path — this is built from those declarations and is not widened by hand (D66, D141) |
 | `tool-write` | the same | `write`, `edit` and `patch` on one |
@@ -93,6 +93,31 @@ net = [{ host = "api.example.com", why = "the project's API" }]
 ```
 
 `version = 1` is the base document's own line and is accepted in either file.
+
+### Listeners
+
+`exec.listen` declares the inbound TCP endpoints a *background task* may be given (D225). Each has a
+name the call selects, the address and port saddle itself binds, and an optional `why`:
+
+```toml
+[agent]
+exec = { why = "runs builds and tests", timeout-secs = 300, listen = [
+  { name = "web", address = "127.0.0.1", port = 8080, why = "the project's dev server" },
+] }
+```
+
+A listener names an **address**, never a host name, and the exact port — `0` is refused because the
+grant is meant to say precisely which endpoint exists. `127.0.0.1` serves only this machine; a LAN or
+tailnet address serves whatever can reach it, so choose it the way you would choose any listening
+service's bind address. The endpoint is bound by saddle, not by the command: the command inherits the
+listening socket as descriptor 3 with `LISTEN_FDS`/`LISTEN_PID`/`LISTEN_FDNAMES` set, which is the
+socket-activation contract. It never creates, binds or connects a socket itself, so it still has no
+network reach of its own — outbound stays through the proxy under the `net` grants.
+
+Because the kernel accepts the connections, there is **one decision per listener**, recorded in the
+audit log when it is bound, and not one per connection. Who may connect is whatever the address
+implies, so a listener is a hole in the sandbox's isolation that you opened on purpose: point it at
+loopback and forward to it with your own tool if you want an authenticated front door.
 
 ### profiles
 

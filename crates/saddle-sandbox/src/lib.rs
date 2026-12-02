@@ -3,6 +3,7 @@ use std::fs;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::mem::ManuallyDrop;
+use std::net::TcpListener;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -140,6 +141,10 @@ pub fn helper_main() -> ! {
 
 const SPEC_FD: i32 = 3;
 
+pub const FIRST_LISTEN_FD: i32 = 3;
+
+pub const TRANSFER_LISTEN_FD: i32 = 200;
+
 fn helper() -> Result<Infallible, SandboxError> {
     let (spec, spec_was_on_stdin) = match spec_from_fd3() {
         Some(bytes) => (parse_spec(bytes)?, false),
@@ -271,6 +276,7 @@ pub fn run(
         cancel,
         service,
         None,
+        &[],
     )
 }
 
@@ -291,15 +297,30 @@ pub fn run_observed(
     cancel: &AtomicBool,
     service: &mut dyn FnMut(),
     capture: Option<Arc<Mutex<Capture>>>,
+    listeners: &[TcpListener],
 ) -> io::Result<Output> {
-    let mut child = Command::new(helper)
+    let mut command = Command::new(helper);
+    command
         .args(helper_args)
         .env_clear()
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    if !listeners.is_empty() {
+        let fds: Vec<i32> = listeners.iter().map(AsRawFd::as_raw_fd).collect();
+        unsafe {
+            command.pre_exec(move || {
+                for (index, fd) in fds.iter().enumerate() {
+                    if libc::dup2(*fd, TRANSFER_LISTEN_FD + index as i32) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = command.spawn()?;
     let pgid = child.id() as libc::pid_t;
 
     let payload = serde_json::to_vec(spec).map_err(io::Error::other)?;

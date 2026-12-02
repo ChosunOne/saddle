@@ -142,6 +142,56 @@ reloads; nothing detached survives. A person who will not have a task outlive it
 `task-max-seconds` in `[tool-limits]`, and this request is then refused with that key named rather
 than silently shortened. `saddle check` prints the budget in force.
 
+### Hosting an inbound listener
+
+A background task can serve inbound traffic when the `exec` grant declares the endpoint (D225):
+
+```json
+{"command":"./target/release/my-server", "background":true, "no_timeout":true, "listen":"web"}
+```
+
+`web` must be a listener the grant declares, with the exact address and port saddle binds:
+
+```toml
+exec = { why = "runs the project", timeout-secs = 300, listen = [
+  { name = "web", address = "127.0.0.1", port = 8080, why = "the dev server" },
+] }
+```
+
+Saddle binds the endpoint in its own process, records the bind in the audit log, and hands the
+listening socket into the sandbox as **descriptor 3**, with the socket-activation variables set:
+
+| variable | value |
+| --- | --- |
+| `LISTEN_FDS` | how many descriptors were passed (currently always 1) |
+| `LISTEN_PID` | the command's own pid |
+| `LISTEN_FDNAMES` | the declared listener name |
+
+The command accepts on that descriptor and never binds a port itself. It cannot: `socket`, `bind`
+and `connect` stay refused, so hosting an endpoint grants no network reach beyond the one socket.
+Outbound requests still go through the proxy under the `net` grants (D79), and the network namespace
+is unchanged.
+
+```rust
+let listener = unsafe { std::net::TcpListener::from_raw_fd(3) };
+for stream in listener.incoming() {
+    handle(stream?);
+}
+```
+
+What this costs you to remember:
+
+- **One decision per listener, not per connection.** The kernel completes each connection before the
+  command accepts it, so there is no per-peer policy, and no place to put one without a userspace
+  relay that cannot reach into a running sandbox.
+- **Who may connect is the address's own semantics.** `127.0.0.1` reaches only this machine; a LAN or
+  tailnet address reaches whatever can route to it. Saddle filters nothing, exactly as for a unix
+  listener (D209).
+- **The command must accept an inherited socket.** A server that only knows how to bind its own port
+  cannot use this; host it through `unix-listen` with your own forwarder instead.
+- **The endpoint is bound for as long as the task lives**, and the bind fails loudly if the port is
+  taken. `listen` is refused on a foreground call, since the listener would not outlive it.
+
 `background: true, "wake": false` opts out of resumption. Call `tasks` with `action: "wait"`
 once only if you want to arm that wake later (D174):
 

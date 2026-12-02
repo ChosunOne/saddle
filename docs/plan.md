@@ -5246,6 +5246,36 @@ seconds, so a task that never expires stays attributable after the fact. No sand
 the command's network namespace, its roots and its grants are what they were, so a task that never
 expires reaches exactly what its principal may reach and nothing more.
 
+**D225.** An inbound listener reaches a process inside the sandbox through a socket saddle binds and
+the process inherits, not through a network interface. A protected `exec` grant declares endpoints by
+name — address, exact port, optional `why` — and a background task selects one with `listen`. The
+saddle process, which holds the engine and the audit log, binds the endpoint, records the bind once,
+and passes the listening socket into the sandbox as descriptor 3. The helper sets `LISTEN_FDS`,
+`LISTEN_PID` and `LISTEN_FDNAMES` before `execve`, so the socket-activation contract is the interface.
+
+Nothing else about the sandbox moves. The command still has no socket vocabulary of its own:
+`socket`, `bind`, `listen` and `connect` remain refused, the network namespace and its one-way relay
+are untouched, and outbound traffic is still decided at the proxy under the `net` grants (D79). What
+the process gains is one already-bound descriptor it may `accept` on. That is why this needs no new
+seccomp rule, no veth, no host-network mode, and no privilege: a socket created and bound in the
+host namespace keeps working when its descriptor is handed to a process in another one, because the
+namespace is consulted when the address is bound, not when a connection is accepted.
+
+The authority is per listener, not per connection. The kernel completes each connection before the
+command accepts it, so there is no place for a per-peer decision, and none is claimed: the honesty of
+this decision is that a listener is a hole in the sandbox's isolation opened deliberately, whose
+reach is whatever its address implies. D209 already says the same about a unix listener ("a socket
+permission is not an authentication policy for its protocol"). A listener names an address and never
+a host name, and port `0` is refused, so the grant states the exact endpoint that exists rather than
+a range to explore.
+
+`listen` is valid only on `exec-tasks.start`: a foreground call's listener would not outlive the call,
+and `exec.run` refuses it rather than accepting one that cannot help. The endpoint lives exactly as
+long as the task, so cancellation, timeout and session close release it. The delegated grant narrows
+by name to the parent's declarations, so a component or worker can select a listener its principal
+holds and can never invent one. The `command` record grows a `listen` field, so a third-party
+component built against the previous WIT is rebuilt rather than silently mismatched.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

@@ -18,6 +18,7 @@ pub struct Arguments {
     pub command: String,
     pub timeout_secs: Option<u64>,
     pub no_timeout: Option<bool>,
+    pub listen: Option<String>,
     #[serde(default)]
     pub background: bool,
     pub wake: Option<bool>,
@@ -46,6 +47,9 @@ fn invoke_task(args: Arguments) -> Result<(String, bool), String> {
     if unbounded && args.timeout_secs.is_some() {
         return Err("no_timeout cannot be combined with timeout_secs".into());
     }
+    if args.listen.is_some() && !args.background {
+        return Err("listen is only valid with background: true".into());
+    }
     let timeout_secs = match (unbounded, args.timeout_secs) {
         (true, _) => 0,
         (false, Some(secs)) => secs,
@@ -54,6 +58,7 @@ fn invoke_task(args: Arguments) -> Result<(String, bool), String> {
     let request = Command {
         argv: vec!["sh".into(), "-c".into(), args.command.clone()],
         timeout_secs,
+        listen: args.listen.clone(),
     };
     if !args.background {
         if args.wake.is_some() {
@@ -66,6 +71,12 @@ fn invoke_task(args: Arguments) -> Result<(String, bool), String> {
     let task = wake_task(&started.id, wake)?;
     let mut text = format_task(&task);
     if task.running {
+        if let Some(name) = &args.listen {
+            let _ = write!(
+                text,
+                "\nlistener {name} was bound by saddle before the command started; the accepted socket is descriptor 3 and $LISTEN_FDS is 1."
+            );
+        }
         if unbounded {
             text.push_str(NO_DEADLINE_INSTRUCTIONS);
         }
@@ -151,8 +162,8 @@ impl Tool for Bash {
     fn describe() -> Definition {
         Definition {
             name:"bash".into(),
-            description:"run sh -c through the delegated exec sandbox. Filesystem, environment and network reach come from this plugin's runtime grants and protected sandbox settings; network uses the policy proxy or falls back to none. background=true returns a session-owned task id promptly. With wake enabled (the default), do independent work or end your turn now. Do not poll or call tasks.wait: Saddle resumes you at completion. Then call tasks with action=status for the result. Do not launch dependent commands or commands that edit the same files before completion. Tasks stop on session exit/reload. A background task keeps the exec timeout unless no_timeout asks for no deadline, and timeout_secs can only lower it. Capture is bounded per stream. Cancellation kills the process group.".into(),
-            input_schema:json!({"type":"object","properties":{"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1},"no_timeout":{"type":"boolean","description":"with background: run until cancelled or the session closes instead of keeping the exec timeout; never combined with timeout_secs"},"background":{"type":"boolean"},"wake":{"type":"boolean","description":"with background: whether the session resumes you when the task finishes (default true)"}},"required":["command"],"additionalProperties":false}).to_string(),
+            description:"run sh -c through the delegated exec sandbox. Filesystem, environment and network reach come from this plugin's runtime grants and protected sandbox settings; network uses the policy proxy or falls back to none. background=true returns a session-owned task id promptly. With wake enabled (the default), do independent work or end your turn now. Do not poll or call tasks.wait: Saddle resumes you at completion. Then call tasks with action=status for the result. Do not launch dependent commands or commands that edit the same files before completion. Tasks stop on session exit/reload. A background task keeps the exec timeout unless no_timeout asks for no deadline, and timeout_secs can only lower it. A background task may also name a listen endpoint declared in the exec grant: saddle binds it and the command accepts connections on descriptor 3, so the command itself never binds a port and cannot reach the network. Capture is bounded per stream. Cancellation kills the process group.".into(),
+            input_schema:json!({"type":"object","properties":{"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1},"no_timeout":{"type":"boolean","description":"with background: run until cancelled or the session closes instead of keeping the exec timeout; never combined with timeout_secs"},"listen":{"type":"string","description":"with background: the name of a listener the exec grant declares; saddle binds it and the command inherits the listening socket as descriptor 3"},"background":{"type":"boolean"},"wake":{"type":"boolean","description":"with background: whether the session resumes you when the task finishes (default true)"}},"required":["command"],"additionalProperties":false}).to_string(),
         }
     }
     fn invoke(arguments: String) -> Output {

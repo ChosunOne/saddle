@@ -1,6 +1,7 @@
 use saddle_limits as budgets;
 use std::env::{self, join_paths};
 use std::io;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +32,7 @@ pub struct Prepared {
     pub spec: SandboxSpec,
     deadline: Option<Instant>,
     capture_bytes: usize,
+    listeners: Vec<TcpListener>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +51,7 @@ pub fn prepare(
     call: &str,
     argv: Vec<String>,
     lifetime: Lifetime,
+    listen: Option<&str>,
 ) -> Result<Result<Prepared, String>> {
     if argv.is_empty()
         || argv.len() > budgets::exec_arguments()
@@ -105,10 +108,73 @@ pub fn prepare(
             Some(Instant::now() + timeout)
         }
     };
+    let declared = match listen {
+        None => None,
+        Some(name) => {
+            let declared = grants
+                .exec
+                .as_ref()
+                .and_then(|exec| exec.listen.iter().find(|known| known.name == name))
+                .cloned();
+            let Some(declared) = declared else {
+                session.audit.event(
+                    Kind::Decision,
+                    Some(who),
+                    Some(Scope::Exec),
+                    Some(false),
+                    json!({"call_id":call,"operation":"exec-listen","name":name}),
+                    "the listener is not declared by this principal's exec grant",
+                )?;
+                return Ok(Err(format!(
+                    "denied: this principal's exec grant declares no listener named {name}"
+                )));
+            };
+            Some(declared)
+        }
+    };
+    let listeners = match declared {
+        None => Vec::new(),
+        Some(declared) => match TcpListener::bind((declared.address, declared.port)) {
+            Ok(socket) => {
+                session.audit.event(
+                    Kind::Decision,
+                    Some(who),
+                    Some(Scope::Exec),
+                    Some(true),
+                    json!({
+                        "call_id":call,
+                        "operation":"exec-listen",
+                        "name":declared.name,
+                        "address":declared.address.to_string(),
+                        "port":declared.port,
+                    }),
+                    "inbound listener bound",
+                )?;
+                vec![socket]
+            }
+            Err(error) => {
+                return Ok(Err(format!(
+                    "denied: listener {} cannot bind {}:{}: {error}",
+                    declared.name, declared.address, declared.port
+                )));
+            }
+        },
+    };
+    let mut spec = lowered.spec;
+    spec.listen = listeners
+        .iter()
+        .map(|socket| {
+            socket
+                .local_addr()
+                .map(|address| address.to_string())
+                .unwrap_or_default()
+        })
+        .collect();
     Ok(Ok(Prepared {
-        spec: lowered.spec,
+        spec,
         deadline,
         capture_bytes: budgets::exec_capture_bytes(),
+        listeners,
     }))
 }
 
@@ -143,6 +209,7 @@ impl Prepared {
                 cancel,
                 service,
                 capture,
+                &self.listeners,
             )
         };
         Ok(Completed { output })
@@ -189,6 +256,7 @@ pub fn execute(
         call,
         argv,
         Lifetime::Bounded(requested_timeout),
+        None,
     )? {
         Ok(prepared) => prepared,
         Err(why) => return Ok(Err(why)),
@@ -352,6 +420,7 @@ pub fn claude_launch(session: &mut Session, argv: &[String], cwd: &Path) -> Resu
             read: Vec::new(),
             write: Vec::new(),
             net: None,
+            listen: Vec::new(),
             named_launch: Some(NamedLaunch {
                 protected,
                 agent_write,
@@ -590,6 +659,7 @@ pub fn launch(
             .cloned()
             .collect(),
         net: bridge.as_ref().map(Bridge::spec),
+        listen: Vec::new(),
         named_launch: Some(NamedLaunch {
             protected,
             agent_write,
@@ -686,6 +756,7 @@ pub fn launch(
             }
         },
         capture.clone(),
+        &[],
     );
     if let Some(bridge) = bridge {
         bridge.finish();

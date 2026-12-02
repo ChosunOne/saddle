@@ -935,7 +935,9 @@ fn execute_inner(
                 request,
                 answer,
             }) => {
-                let result = if invoking {
+                let result = if invoking && request.listen.is_some() {
+                    Ok(Err("listen is only valid for a background task".into()))
+                } else if invoking {
                     execution::execute(
                         session,
                         &who,

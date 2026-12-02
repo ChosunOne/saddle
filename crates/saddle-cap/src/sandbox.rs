@@ -41,6 +41,8 @@ pub struct SandboxSpec {
     pub write: Vec<PathBuf>,
     #[serde(default)]
     pub net: Option<NetBridge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listen: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub named_launch: Option<NamedLaunch>,
 }
@@ -277,6 +279,7 @@ pub fn lower_exec(
             read,
             write,
             net: None,
+            listen: Vec::new(),
             named_launch: None,
         },
         timeout: exec.timeout,

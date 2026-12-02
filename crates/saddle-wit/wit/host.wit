@@ -45,7 +45,9 @@ interface diagnostics {
 interface exec {
     // A deadline of zero means no deadline. Only `exec-tasks.start` honours it: a foreground
     // `run` clamps zero to one second, because a call must return to the turn.
-    record command { argv: list<string>, timeout-secs: u64 }
+    // `listen` names a listener the caller's `exec` grant declares. Only `exec-tasks.start`
+    // honors it: `run` refuses it, because a listener outlives one foreground call.
+    record command { argv: list<string>, timeout-secs: u64, listen: option<string> }
     record reply {
         code: option<s32>, signal: option<s32>, stdout: list<u8>, stderr: list<u8>,
         timed-out: bool, cancelled: bool, truncated: bool,
