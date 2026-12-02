@@ -128,6 +128,20 @@ also list or cancel tasks if needed:
 {"action":"cancel", "task_id":"task-<id>"}
 ```
 
+A background task keeps the exec deadline — the `exec-seconds` budget, or the `exec` grant's
+`timeout-secs` when that is smaller — unless it asks for none (D224):
+
+```json
+{"command":"./target/release/my-server", "background":true, "no_timeout":true}
+```
+
+`no_timeout` is valid only with `background: true` and never together with `timeout_secs`, because
+the two say opposite things. A foreground call always keeps its deadline: the turn cannot end while
+it waits. The task still stops when you cancel it, and still stops when the session closes or
+reloads; nothing detached survives. A person who will not have a task outlive its deadline sets
+`task-max-seconds` in `[tool-limits]`, and this request is then refused with that key named rather
+than silently shortened. `saddle check` prints the budget in force.
+
 `background: true, "wake": false` opts out of resumption. Call `tasks` with `action: "wait"`
 once only if you want to arm that wake later (D174):
 
@@ -207,6 +221,10 @@ arguments unless the tool's original schema declares it. Existing declared `time
 (such as bash's) are preserved and also interpreted as the host deadline. New plugin/MCP schemas
 should leave this execution-option name to the host. No guest rebuild or SDK change is needed.
 `saddle tool`, `saddle plugin call` and `saddle mcp call` accept it in their JSON arguments too.
+
+The one way past a deadline is a background task that asks for no deadline at all with `no_timeout`
+(D224). That is `bash`'s own field, not this execution option, so it cannot be passed to another
+tool, and it is never a way to run a foreground call longer.
 
 At expiry, guest execution stops, command process groups are killed and a failed result reports the
 timeout. Cleanup and audit finish before returning; completed mutations are **not rolled back**. A local MCP server that times out is stopped; restart it with `/mcp restart`.
@@ -754,6 +772,7 @@ exec-report-paths = 16
 exec-report-denials = 8
 exec-seconds = 300
 exec-tasks = 16
+task-max-seconds = 0
 presentation-bytes = 61440
 http-capture-bytes = 102400
 network-seconds = 30

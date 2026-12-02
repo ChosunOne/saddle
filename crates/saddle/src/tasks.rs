@@ -13,7 +13,7 @@ use saddle_wit::saddle::host::exec::{Command, Reply};
 use saddle_wit::saddle::host::exec_tasks::Task as TaskReply;
 use serde_json::json;
 
-use crate::execution::{self, Completed};
+use crate::execution::{self, Completed, Lifetime};
 use crate::net::bridge::Bridge;
 use crate::plugins::HostFailure;
 use crate::session::{Session, session_id};
@@ -330,13 +330,18 @@ pub fn start(
             return Ok(Err("background task retention limit reached".into()));
         }
     }
-    let mut prepared = match execution::prepare(
-        session,
-        who,
-        call,
-        request.argv,
-        Duration::from_secs(request.timeout_secs),
-    )? {
+    let lifetime = if request.timeout_secs == 0 {
+        let ceiling = budgets::task_max_seconds();
+        if ceiling != 0 {
+            return Ok(Err(format!(
+                "denied: a task with no deadline is not allowed while tool-limits.task-max-seconds is {ceiling}; pass timeout_secs"
+            )));
+        }
+        Lifetime::Unbounded
+    } else {
+        Lifetime::Bounded(Duration::from_secs(request.timeout_secs))
+    };
+    let mut prepared = match execution::prepare(session, who, call, request.argv, lifetime)? {
         Ok(prepared) => prepared,
         Err(why) => return Ok(Err(why)),
     };
@@ -349,12 +354,21 @@ pub fn start(
         prepared.spec.net = Some(bridge.spec());
     }
     let id = format!("task-{}", session_id());
+    let lifetime_record = match lifetime {
+        Lifetime::Unbounded => json!("none"),
+        Lifetime::Bounded(limit) => json!(limit.as_secs()),
+    };
     session.audit.event(
         Kind::Decision,
         Some(who),
         Some(Scope::Exec),
         Some(true),
-        json!({"call_id":call,"operation":"task-start","task":id}),
+        json!({
+            "call_id":call,
+            "operation":"task-start",
+            "task":id,
+            "lifetime":lifetime_record,
+        }),
         "background execution started",
     )?;
     let stop = Arc::new(AtomicBool::new(false));

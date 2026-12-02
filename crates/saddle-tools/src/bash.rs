@@ -17,6 +17,7 @@ pub struct Bash;
 pub struct Arguments {
     pub command: String,
     pub timeout_secs: Option<u64>,
+    pub no_timeout: Option<bool>,
     #[serde(default)]
     pub background: bool,
     pub wake: Option<bool>,
@@ -38,9 +39,21 @@ fn invoke_task(args: Arguments) -> Result<(String, bool), String> {
     if args.command.trim().is_empty() {
         return Err("run requires a nonempty command".into());
     }
+    let unbounded = args.no_timeout.unwrap_or(false);
+    if unbounded && !args.background {
+        return Err("no_timeout is only valid with background: true".into());
+    }
+    if unbounded && args.timeout_secs.is_some() {
+        return Err("no_timeout cannot be combined with timeout_secs".into());
+    }
+    let timeout_secs = match (unbounded, args.timeout_secs) {
+        (true, _) => 0,
+        (false, Some(secs)) => secs,
+        (false, None) => budgets::exec_seconds() as u64,
+    };
     let request = Command {
         argv: vec!["sh".into(), "-c".into(), args.command.clone()],
-        timeout_secs: args.timeout_secs.unwrap_or(budgets::exec_seconds() as u64),
+        timeout_secs,
     };
     if !args.background {
         if args.wake.is_some() {
@@ -53,6 +66,9 @@ fn invoke_task(args: Arguments) -> Result<(String, bool), String> {
     let task = wake_task(&started.id, wake)?;
     let mut text = format_task(&task);
     if task.running {
+        if unbounded {
+            text.push_str(NO_DEADLINE_INSTRUCTIONS);
+        }
         text.push_str(if wake {
             WAKE_INSTRUCTIONS
         } else {
@@ -61,6 +77,10 @@ fn invoke_task(args: Arguments) -> Result<(String, bool), String> {
     }
     Ok((text, true))
 }
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) const NO_DEADLINE_INSTRUCTIONS: &str =
+    "\nthis task has no deadline: it runs until you cancel it or the session closes.";
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) const WAKE_INSTRUCTIONS: &str = "\nthe session will be resumed when this finishes. Do independent work if useful; otherwise end your turn now. Do not poll or call wait. After the completion notice, use tasks with action: status to read the result.";
@@ -131,8 +151,8 @@ impl Tool for Bash {
     fn describe() -> Definition {
         Definition {
             name:"bash".into(),
-            description:"run sh -c through the delegated exec sandbox. Filesystem, environment and network reach come from this plugin's runtime grants and protected sandbox settings; network uses the policy proxy or falls back to none. background=true returns a session-owned task id promptly. With wake enabled (the default), do independent work or end your turn now. Do not poll or call tasks.wait: Saddle resumes you at completion. Then call tasks with action=status for the result. Do not launch dependent commands or commands that edit the same files before completion. Tasks stop on session exit/reload. Timeout bounds task lifetime without raising grants or limits. Capture is bounded per stream. Cancellation kills the process group.".into(),
-            input_schema:json!({"type":"object","properties":{"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1},"background":{"type":"boolean"},"wake":{"type":"boolean","description":"with background: whether the session resumes you when the task finishes (default true)"}},"required":["command"],"additionalProperties":false}).to_string(),
+            description:"run sh -c through the delegated exec sandbox. Filesystem, environment and network reach come from this plugin's runtime grants and protected sandbox settings; network uses the policy proxy or falls back to none. background=true returns a session-owned task id promptly. With wake enabled (the default), do independent work or end your turn now. Do not poll or call tasks.wait: Saddle resumes you at completion. Then call tasks with action=status for the result. Do not launch dependent commands or commands that edit the same files before completion. Tasks stop on session exit/reload. A background task keeps the exec timeout unless no_timeout asks for no deadline, and timeout_secs can only lower it. Capture is bounded per stream. Cancellation kills the process group.".into(),
+            input_schema:json!({"type":"object","properties":{"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1},"no_timeout":{"type":"boolean","description":"with background: run until cancelled or the session closes instead of keeping the exec timeout; never combined with timeout_secs"},"background":{"type":"boolean"},"wake":{"type":"boolean","description":"with background: whether the session resumes you when the task finishes (default true)"}},"required":["command"],"additionalProperties":false}).to_string(),
         }
     }
     fn invoke(arguments: String) -> Output {

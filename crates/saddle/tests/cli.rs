@@ -905,6 +905,58 @@ fn bash_runs_sandboxed_and_vcs_metadata_is_the_workspace_s_own() {
 }
 
 #[test]
+fn a_background_task_may_ask_for_no_deadline_unless_a_budget_refuses_it() {
+    if let Err(reason) = saddle_sandbox::availability() {
+        eprintln!("skipping: {reason}");
+        return;
+    }
+    let env = ready();
+    let (ok, text) = env.tool(
+        "bash",
+        serde_json::json!({"command": "sleep 30", "background": true}),
+    );
+    assert!(ok, "{text}");
+    assert!(!text.contains("no deadline"), "{text}");
+
+    let (ok, text) = env.tool(
+        "bash",
+        serde_json::json!({"command": "sleep 30", "background": true, "no_timeout": true}),
+    );
+    assert!(ok, "{text}");
+    assert!(text.contains("no deadline"), "{text}");
+
+    let (ok, text) = env.tool(
+        "bash",
+        serde_json::json!({"command": "echo hi", "no_timeout": true}),
+    );
+    assert!(
+        !ok && text.contains("no_timeout is only valid with background: true"),
+        "{text}"
+    );
+
+    let (ok, text) = env.tool(
+        "bash",
+        serde_json::json!({
+            "command": "sleep 30",
+            "background": true,
+            "no_timeout": true,
+            "timeout_secs": 5
+        }),
+    );
+    assert!(!ok && text.contains("cannot be combined"), "{text}");
+
+    let mut config: toml::Table = env.policy().parse().unwrap();
+    let limits: toml::Table = "task-max-seconds=60".parse().unwrap();
+    config.insert("tool-limits".into(), limits.into());
+    fs::write(env.policy_path(), toml::to_string(&config).unwrap()).unwrap();
+    let (ok, text) = env.tool(
+        "bash",
+        serde_json::json!({"command": "sleep 30", "background": true, "no_timeout": true}),
+    );
+    assert!(!ok && text.contains("task-max-seconds"), "{text}");
+}
+
+#[test]
 fn a_provider_key_never_reaches_a_command_even_when_the_exec_grant_names_it() {
     if let Err(reason) = saddle_sandbox::availability() {
         eprintln!("skipping: {reason}");

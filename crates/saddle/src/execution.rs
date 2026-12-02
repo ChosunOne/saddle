@@ -29,8 +29,14 @@ pub const HELPER_ARG: &str = "__sandbox";
 
 pub struct Prepared {
     pub spec: SandboxSpec,
-    deadline: Instant,
+    deadline: Option<Instant>,
     capture_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lifetime {
+    Bounded(Duration),
+    Unbounded,
 }
 
 pub struct Completed {
@@ -42,7 +48,7 @@ pub fn prepare(
     who: &Principal,
     call: &str,
     argv: Vec<String>,
-    requested_timeout: Duration,
+    lifetime: Lifetime,
 ) -> Result<Result<Prepared, String>> {
     if argv.is_empty()
         || argv.len() > budgets::exec_arguments()
@@ -85,15 +91,20 @@ pub fn prepare(
             host_env: &session.host_env,
         },
     )?;
-    let timeout = requested_timeout
-        .min(Duration::from_secs(budgets::exec_seconds() as u64))
-        .max(Duration::from_secs(1))
-        .min(lowered.timeout);
-    let timeout = match timeout::remaining(timeout) {
-        Ok(timeout) => timeout,
-        Err(why) => return Ok(Err(why.to_string())),
+    let deadline = match lifetime {
+        Lifetime::Unbounded => None,
+        Lifetime::Bounded(requested_timeout) => {
+            let timeout = requested_timeout
+                .min(Duration::from_secs(budgets::exec_seconds() as u64))
+                .max(Duration::from_secs(1))
+                .min(lowered.timeout);
+            let timeout = match timeout::remaining(timeout) {
+                Ok(timeout) => timeout,
+                Err(why) => return Ok(Err(why.to_string())),
+            };
+            Some(Instant::now() + timeout)
+        }
     };
-    let deadline = Instant::now() + timeout;
     Ok(Ok(Prepared {
         spec: lowered.spec,
         deadline,
@@ -109,8 +120,10 @@ impl Prepared {
         capture: Option<Arc<Mutex<Capture>>>,
     ) -> Result<Completed> {
         let helper = env::current_exe().context("locating the saddle binary")?;
-        let left = self.deadline.saturating_duration_since(Instant::now());
-        let output = if left.is_zero() {
+        let left = self
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let output = if left.is_some_and(|left| left.is_zero()) {
             Ok(Output {
                 code: None,
                 signal: None,
@@ -170,7 +183,13 @@ pub fn execute(
     effects: &mut bool,
 ) -> Result<Result<Reply, String>> {
     tasks::service(session)?;
-    let mut prepared = match prepare(session, who, call, argv, requested_timeout)? {
+    let mut prepared = match prepare(
+        session,
+        who,
+        call,
+        argv,
+        Lifetime::Bounded(requested_timeout),
+    )? {
         Ok(prepared) => prepared,
         Err(why) => return Ok(Err(why)),
     };
@@ -607,7 +626,7 @@ pub fn launch(
         &helper,
         &[HELPER_ARG],
         &spec,
-        left,
+        Some(left),
         limit,
         &stop,
         &mut || {

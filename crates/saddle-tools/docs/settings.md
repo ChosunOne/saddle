@@ -59,7 +59,7 @@ replaces a scope it names. `saddle check` prints the result, and `--grant`/`--re
 | --- | --- | --- |
 | `fs-read` | list of `{ root, exclude, why }` | reading a root's paths with the tools, minus the glob `exclude` patterns (D22, D65) |
 | `fs-write` | the same | creating, editing and removing them (D140) |
-| `exec` | `{ why, env, timeout-secs }` | running commands in the sandbox; `env` names variables to pass on, `timeout-secs` caps one command (D19) |
+| `exec` | `{ why, env, timeout-secs }` | running commands in the sandbox; `env` names variables to pass on, `timeout-secs` caps one foreground command and is the deadline a background task keeps unless it asks for no deadline (D19, D224) |
 | `net` | list of `{ host, scheme, port, why }` | HTTP(S), by host name, `*.suffix` or `*`; loopback and private addresses need a grant naming the address itself (D28, D40) |
 | `tool-read` | `{ tools, why }` | `read`, `ls`, `find` and `grep` on a `[sandbox]` tool path — this is built from those declarations and is not widened by hand (D66, D141) |
 | `tool-write` | the same | `write`, `edit` and `patch` on one |
@@ -644,6 +644,7 @@ most often wants:
 | `read-page-bytes`, `read-page-lines` | one `read` page |
 | `text-bytes`, `list-entries`, `grep-matches` | how much one tool result carries |
 | `exec-seconds` | how long one command may run |
+| `task-max-seconds` | whether a background task may ask for no deadline: `0` (the default) allows it, and the task then runs until it is cancelled or the session closes; a nonzero value refuses that request and names this key (D224) |
 | `exec-capture-bytes`, `exec-present-bytes` | how much of a command's output is captured, and how much is shown |
 | `mutation-bytes`, `diff-bytes` | the size of one write batch, and of the diff shown |
 | `image-bytes`, `image-count` | one picture, and how many one tool call may return |

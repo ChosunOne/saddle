@@ -266,7 +266,7 @@ pub fn run(
         helper,
         helper_args,
         spec,
-        timeout,
+        Some(timeout),
         output_limit,
         cancel,
         service,
@@ -286,7 +286,7 @@ pub fn run_observed(
     helper: &Path,
     helper_args: &[&str],
     spec: &SandboxSpec,
-    timeout: Duration,
+    timeout: Option<Duration>,
     output_limit: usize,
     cancel: &AtomicBool,
     service: &mut dyn FnMut(),
@@ -333,7 +333,7 @@ pub fn run_observed(
     }
     drop(tx);
 
-    let deadline = Instant::now() + timeout;
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
     let mut timed_out = false;
     let mut cancelled = false;
     let host_execution = spec
@@ -348,7 +348,7 @@ pub fn run_observed(
             cancelled = true;
             break stop_child(&mut child, pgid, host_execution)?;
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             timed_out = true;
             break stop_child(&mut child, pgid, host_execution)?;
         }

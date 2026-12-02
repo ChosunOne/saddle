@@ -13,7 +13,7 @@ macro_rules! budgets {
         }
         impl Budgets {
             pub fn validate(&self) -> Result<(), String> {
-                $(if (self.$name == 0 && !matches!(stringify!($name), "http_redirects" | "exec_report_paths" | "exec_report_denials" | "web_quotes" | "image_count" | "team_steps" | "ask_wait_seconds")) || (stringify!($ty) == "usize" && self.$name as u64 > u64::from(u32::MAX)) {
+                $(if (self.$name == 0 && !matches!(stringify!($name), "http_redirects" | "exec_report_paths" | "exec_report_denials" | "web_quotes" | "image_count" | "team_steps" | "ask_wait_seconds" | "task_max_seconds")) || (stringify!($ty) == "usize" && self.$name as u64 > u64::from(u32::MAX)) {
                     return Err(format!("tool-limits.{} must be positive (except disabled report/redirect/image counts) and fit its ABI representation", stringify!($name).replace('_', "-")));
                 })*
                 Ok(())
@@ -112,6 +112,7 @@ budgets! {
     exec_report_denials: usize = 8,
     exec_seconds: usize = 300,
     exec_tasks: usize = 16,
+    task_max_seconds: usize = 0,
     presentation_bytes: usize = 60 * 1024,
     http_capture_bytes: usize = 100 * 1024,
     network_seconds: usize = 30,

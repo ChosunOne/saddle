@@ -5224,6 +5224,28 @@ the target. A new session after an update resolves the link again. Trust the who
 on enrollment. This exception is only for the reserved D222 provider, not ordinary launch profiles,
 helpers, or workspace file tools.
 
+**D224.** A background task may ask for no deadline. `bash` takes `no_timeout`, valid only with
+`background: true` and never together with `timeout_secs`, because the two say opposite things. It
+travels to the host as `timeout-secs = 0` on `exec-tasks.start`: the record keeps its `u64`, so no
+third-party component is rebuilt for a shape change, and zero is not a model-facing value — D152
+still rejects zero in the `timeout_secs` execution option the host advertises. A foreground
+`exec.run` keeps clamping zero to one second, because the turn waits on the call.
+
+The default is unchanged. Omit both and a task keeps the exec deadline — `exec-seconds` or the
+`exec` grant's `timeout-secs`, whichever is smaller — exactly as D153 built it. The unbounded
+request is bounded by one budget, `tool-limits.task-max-seconds`, whose `0` default means no
+ceiling; a nonzero value refuses the request and names the key rather than silently shortening a
+lifetime the caller asked to be unlimited, since a task that dies an hour later is the surprise this
+decision exists to remove. That is the only ceiling for the unbounded case: the grant's
+`timeout-secs` remains the deadline a task starts with, not a second and disagreeing limit.
+
+A task with no deadline is still session-owned: still cancellable through `exec`, still stopped and
+audited before reload and session close, still bounded by `exec-tasks` retention. Unbounded is a
+lifetime, not a detached process. The start's audit record carries `lifetime` as `"none"` or the
+seconds, so a task that never expires stays attributable after the fact. No sandbox claim changes:
+the command's network namespace, its roots and its grants are what they were, so a task that never
+expires reaches exactly what its principal may reach and nothing more.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |
