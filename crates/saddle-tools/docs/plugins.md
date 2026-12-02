@@ -215,11 +215,12 @@ or cancel another's task, nor arm a wake on it, while the shipped `standard-*` t
 so `tasks` sees what `bash` started (D182). A start's timeout bounds the **task lifetime**; a timeout
 on a status call only bounds that call.
 
-**One shell command may be active per workspace.** Foreground and background commands, including
-other Saddle processes in that workspace, share an exclusive reservation lock. A second start
-returns a busy error; it is not queued. This restriction prevents competing Git config/hook
-snapshots. File tools remain available. Build/test tasks work well; a dev server would occupy the
-shell slot until stopped. Completed filesystem effects are not rolled back.
+**Independent shell commands overlap.** Foreground and background commands run at once, in this
+session or in another Saddle process on the same workspace (D185). Nothing queues them and no start
+returns busy, so you sequence the work that shares files or build outputs. Each launch keeps its own
+sandbox, deadline, cancellation and audit attribution, and the background-task budget still applies.
+A long-lived process such as a dev server holds no lock and blocks nothing else. Completed
+filesystem effects are not rolled back.
 
 `/tasks` lists tasks for the person; `/tasks cancel <id>` stops one. These commands also work in
 line mode and are handled between turns in the TUI. Running jobs keep their originating tool block on the theme's pending background with a spinner,
