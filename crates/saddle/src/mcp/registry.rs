@@ -67,6 +67,15 @@ fn parse(key: &str) -> Option<(&str, &str)> {
     (!server.is_empty() && !tool.is_empty()).then_some((server, tool))
 }
 
+fn describe_transport(entry: Option<&McpEntry>) -> String {
+    match entry.map(McpEntry::transport) {
+        Some(Ok(Transport::Stdio { command, .. })) => format!("stdio {command}"),
+        Some(Ok(Transport::Launch { profile, .. })) => format!("profile {}", profile.trim()),
+        Some(Ok(Transport::Http { url })) => format!("http {url}"),
+        Some(Err(_)) | None => "no transport".to_owned(),
+    }
+}
+
 pub enum Connection {
     Stdio(Client),
     Http(HttpClient),
@@ -344,53 +353,80 @@ impl Registry {
 
     pub fn report(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for grant in &self.grants {
-            let entry = self.entries.get(&grant.server);
+        let mut names: BTreeSet<String> = self.entries.keys().cloned().collect();
+        names.extend(self.grants.iter().map(|grant| grant.server.clone()));
+        let mut ungranted = false;
+        for name in names {
+            let server = name.as_str();
+            let grant = self.grants.iter().find(|grant| grant.server == server);
+            let entry = self.entries.get(server);
             let exposure = match entry.map(McpEntry::exposure) {
                 Some(Exposure::Direct) => "direct",
                 Some(Exposure::Hidden) => "hidden",
                 Some(Exposure::Deferred) | None => "deferred",
             };
-            let state = if self.servers.contains_key(&grant.server) {
+            let state = if self.servers.contains_key(server) {
                 "running".to_owned()
-            } else if let Some(why) = self.failures.get(&grant.server) {
+            } else if let Some(why) = self.failures.get(server) {
                 format!("failed: {}", first_line(why))
             } else if entry.is_none() {
-                "no [mcp.{}] table".to_owned().replace("{}", &grant.server)
-            } else if self.suspended.contains(&grant.server) {
+                format!("no [mcp.{server}] table")
+            } else if self.suspended.contains(server) {
                 "off (this session)".to_owned()
-            } else if entry.is_some_and(|e| e.exposure() == Exposure::Hidden) {
+            } else if self.is_hidden(server) {
                 "off".to_owned()
+            } else if grant.is_none() {
+                "not granted".to_owned()
             } else {
                 "not started".to_owned()
             };
-            let offered = self
-                .catalogue
-                .keys()
-                .filter(|key| key.starts_with(&format!("{PREFIX}{}__", grant.server)))
-                .count();
-            let granted = self
-                .catalogue
-                .iter()
-                .filter(|(_, (owner, tool))| owner == &grant.server && grant.allows(&tool.name))
-                .count();
-            let launched = entry
-                .and_then(|entry| entry.launch.as_deref())
-                .map(|profile| format!(" · profile {profile}"))
-                .unwrap_or_default();
-            out.push(format!(
-                "{:<16} {exposure:<9} {state:<24} {granted} of {offered} offered tool(s) granted, \
-                 {} declared{launched}",
-                grant.server,
-                self.loaded
-                    .iter()
-                    .filter(|key| key.starts_with(&format!("{PREFIX}{}__", grant.server)))
-                    .count(),
-            ));
+            let detail = match grant {
+                Some(grant) => {
+                    let offered = self
+                        .catalogue
+                        .keys()
+                        .filter(|key| key.starts_with(&format!("{PREFIX}{server}__")))
+                        .count();
+                    let granted = self
+                        .catalogue
+                        .iter()
+                        .filter(|(_, (owner, tool))| owner == &name && grant.allows(&tool.name))
+                        .count();
+                    let declared = self
+                        .loaded
+                        .iter()
+                        .filter(|key| key.starts_with(&format!("{PREFIX}{server}__")))
+                        .count();
+                    let launched = entry
+                        .and_then(|entry| entry.launch.as_deref())
+                        .map(|profile| format!(" · profile {profile}"))
+                        .unwrap_or_default();
+                    format!(
+                        "{granted} of {offered} offered tool(s) granted, {declared} declared{launched}"
+                    )
+                }
+                None => {
+                    ungranted = true;
+                    format!(
+                        "{} · not in the agent's `mcp` grant",
+                        describe_transport(entry)
+                    )
+                }
+            };
+            out.push(format!("{server:<16} {exposure:<9} {state:<24} {detail}"));
         }
         if out.is_empty() {
             out.push(
-                "no mcp server is granted: add `mcp = [...]` to the agent's grants".to_owned(),
+                "no mcp server is granted: add a [mcp.<name>] table and `mcp = [...]` to the \
+                 agent's grants"
+                    .to_owned(),
+            );
+        }
+        if ungranted {
+            out.push(
+                "a table above is configured but not granted: `mcp = [{ server = \"<name>\", \
+                 tools = [\"<tool>\"] }]` in the agent's grants is what lets it start"
+                    .to_owned(),
             );
         }
         out
@@ -730,6 +766,33 @@ mod tests {
         assert!(
             !searched.iter().any(|key| key.contains("rm_rf")),
             "a hidden tool was declared by a search: {searched:?}"
+        );
+    }
+
+    #[test]
+    fn a_configured_server_that_is_not_granted_is_listed_with_why_it_cannot_start() {
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "local".to_owned(),
+            McpEntry {
+                command: Some("mcp-local".to_owned()),
+                ..McpEntry::default()
+            },
+        );
+        let registry = Registry::new(Vec::new(), entries);
+        let report = registry.report().join("\n");
+        assert!(report.contains("local"), "{report}");
+        assert!(
+            report.contains("not granted"),
+            "a configured server with no grant is not called out: {report}"
+        );
+        assert!(
+            report.contains("stdio mcp-local"),
+            "the transport it would use is not shown: {report}"
+        );
+        assert!(
+            report.contains("agent's `mcp` grant"),
+            "the report does not say what would let it start: {report}"
         );
     }
 

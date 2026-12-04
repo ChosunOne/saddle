@@ -5369,6 +5369,16 @@ file defined or tuned, and the merged table is what the session's registry, `sad
 No other section joins the file here: `[roots]`, `[providers]`, `[standard-tools]` and `[tool-limits]`
 stay global, and widening that set needs its own decision.
 
+**D229.** `/mcp` lists a person's configured servers, not only their granted ones: a
+`[mcp.<name>]` table with no `mcp` grant is one line with the state `not granted`, the transport it
+would use (`stdio <command>`, `http <url>` or `profile <name>`), and a closing line naming the grant
+form that would start it. D118's report could only show a server the grant already named, so a person
+who had written a table and not yet granted it saw a session claiming no server existed — the one
+question the report is for. The states D118 and D123 define are unchanged and still mean what they
+said; `not granted` is about the table, not a sixth state of a running server. The command is listed
+in `COMMANDS` with the others, so `/help` and the slash menu name it: a command a person has to
+remember is one they will ask for again.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

@@ -498,6 +498,11 @@ pub const COMMANDS: &[SlashCommand] = &[
         about: "name this conversation, or show and clear its name",
     },
     SlashCommand {
+        name: "/mcp",
+        args: "[restart|disable|enable <server>]",
+        about: "the MCP servers: which are configured, which are running, and one's restart or on/off",
+    },
+    SlashCommand {
         name: "/tasks",
         args: "[cancel <id>]",
         about: "list background shell tasks or cancel one",

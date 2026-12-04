@@ -371,7 +371,8 @@ mcp = [{ server = "exa", tools = ["web_search_exa"] }]
   `tool-exposure` tuned, while what it runs stays global (D228). `saddle check` says which came from
   the workspace file.
 - `saddle mcp auth <server>` performs a discovered OAuth sign-in, with tokens in `auth.json`;
-  `saddle mcp logout` removes them; `/mcp` reports and restarts for one session.
+  `saddle mcp logout` removes them; `/mcp` reports the configured and running servers, and restarts,
+  disables or enables one for a single session.
 
 ## 9. Providers and credentials
 
