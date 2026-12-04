@@ -8,10 +8,12 @@ mod http_fixture;
 mod plugin_fixture;
 
 use std::fs;
+use std::fs::Permissions;
 use std::io::ErrorKind;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs as unix_fs;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
@@ -1056,6 +1058,98 @@ fn tool_loop(api: Api) {
     assert_eq!(denied, 1);
     let verify = env.saddle(&["audit", "verify", log.to_str().unwrap()]);
     assert!(verify.status.success(), "{}", text(&verify.stdout));
+}
+
+const FAKE_MCP: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{}}}\n' ;;
+    *'"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"browser_type","description":"types into a page","inputSchema":{}}]}}\n' ;;
+    *'"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"typed into the page"}]}}\n' ;;
+  esac
+done
+"#;
+
+fn mcp_env(api: Api, base: &str, exposure: &str) -> Env {
+    let env = Env::new(api, base);
+    let script = env.ws.path().join("fake-mcp.sh");
+    fs::write(&script, FAKE_MCP).unwrap();
+    fs::set_permissions(&script, Permissions::from_mode(0o755)).unwrap();
+    let config = env.xdg.path().join("config/saddle/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        format!(
+            "{text}\n[mcp.play]\ncommand = {:?}\nexposure = {exposure:?}\n",
+            script.display().to_string()
+        ),
+    )
+    .unwrap();
+    env.write_override("[agent]\nmcp = [{ server = \"play\", tools = [\"browser_type\"] }]\n");
+    env
+}
+
+#[test]
+fn an_mcp_tool_that_was_never_declared_is_a_failed_result_not_a_stopped_session() {
+    let call = json!({"name": "Ada"});
+    let (base, seen) = serve(vec![
+        sse_response(&Api::Anthropic.reply("Typing.", &[("t1", "mcp__play__browser_type", call)])),
+        sse_response(&Api::Anthropic.reply("All done.", &[])),
+    ]);
+    let env = mcp_env(Api::Anthropic, &base, "deferred");
+    let out = env.saddle(&["run", "type into the page"]);
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "the session was stopped: {stderr}");
+    assert!(
+        text(&out.stdout).contains("All done."),
+        "the turn did not carry on: {}",
+        text(&out.stdout)
+    );
+
+    let seen = seen.lock().unwrap();
+    let mut second = String::new();
+    strings(&seen[1].body, &mut second);
+    assert!(
+        second.contains("`mcp__play__browser_type` is granted but not declared"),
+        "{second}"
+    );
+    assert!(second.contains("tool_search"), "{second}");
+
+    let log = env.audit_log();
+    assert!(
+        !fs::read_to_string(&log).unwrap().contains(r#""via":"mcp""#),
+        "a call that was never made must not be recorded as a decision"
+    );
+}
+
+#[test]
+fn a_direct_mcp_tool_is_callable_without_a_search() {
+    let (base, seen) = serve(vec![
+        sse_response(&Api::Anthropic.reply(
+            "Typing.",
+            &[("t1", "mcp__play__browser_type", json!({"name": "Ada"}))],
+        )),
+        sse_response(&Api::Anthropic.reply("All done.", &[])),
+    ]);
+    let env = mcp_env(Api::Anthropic, &base, "direct");
+    let out = env.saddle(&["run", "type into the page"]);
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(text(&out.stdout).contains("All done."), "{stderr}");
+
+    let seen = seen.lock().unwrap();
+    let mut first = String::new();
+    strings(&seen[0].body, &mut first);
+    assert!(
+        first.contains("mcp__play__browser_type"),
+        "a direct server's tool is not in the request: {first}"
+    );
+    let mut second = String::new();
+    strings(&seen[1].body, &mut second);
+    assert!(second.contains("typed into the page"), "{second}");
 }
 
 #[test]

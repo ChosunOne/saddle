@@ -5379,6 +5379,23 @@ said; `not granted` is about the table, not a sixth state of a running server. T
 in `COMMANDS` with the others, so `/help` and the slash menu name it: a command a person has to
 remember is one they will ask for again.
 
+**D230.** Naming a tool this session cannot see is an ordinary failed tool result, never a stopped
+session. D108 calls a granted-but-undeclared call a protocol error rather than a denial, and the
+shape of a protocol error is a result the model reads and acts on — `tool_search` declares the tool
+and the next call works — not a host error that ends the turn and leaves a person pressing ctrl+c
+over a name the model produced. Three a model can produce, each answered in the transcript: a
+`mcp__<server>__<tool>` name no granted server has offered says it is not one of the session's tools
+and names `tool_search` and `/mcp`; a tool the grant names that no search has declared says it is
+granted and not declared and names `tool_search`; a server left not running by a failed or timed-out
+call names `/mcp restart`. The registry's `Err` is now only a host failure (an audit write), so a
+mistake in the model's words cannot end a conversation. Authority is untouched: a name the grant
+refuses is still a denial, `ToolOutput::denied` and recorded (D112), and a call that never happened
+is not a decision record at all. What counts as visible is what the model was handed, not what a
+search wrote down: a `direct` server's tools are in its list from the first request (D117), so they
+are callable without a search, which the `loaded` set alone denied — a bug the shape of the check
+hid. A deferred tool is still uncallable until a search declares it, because a name the model cannot
+see comes with no schema, and calling it would be a second way in.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

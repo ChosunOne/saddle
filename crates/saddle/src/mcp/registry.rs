@@ -507,6 +507,26 @@ impl Registry {
             .is_some_and(|g| g.allows(tool))
     }
 
+    fn visible(&self, server: &str, tool: &str) -> bool {
+        let key = Self::name(server, tool);
+        !self.is_off(server)
+            && (self.loaded.contains(&key)
+                || (self.exposure(server, tool) == Exposure::Direct && self.granted(server, tool)))
+    }
+
+    fn unknown(&self, key: &str) -> String {
+        match parse(key) {
+            Some((server, tool)) if self.granted(server, tool) => format!(
+                "`{key}` is granted but not declared in this session, so it was not called: \
+                 `tool_search` declares it and starts `{server}`, and then it is in your list"
+            ),
+            _ => format!(
+                "`{key}` is not a tool of this session: `tool_search` declares the tools of a \
+                 server the grant names, and `/mcp` reports every configured server"
+            ),
+        }
+    }
+
     pub fn declared(&self) -> Vec<ToolDef> {
         let mut keys: BTreeSet<String> = self.loaded.clone();
         for (key, (server, tool)) in &self.catalogue {
@@ -554,11 +574,9 @@ impl Registry {
     }
 
     pub fn call(&mut self, key: &str, input: &Value, session: &mut Session) -> Result<ToolOutput> {
-        let (server, tool) = self
-            .catalogue
-            .get(key)
-            .cloned()
-            .ok_or_else(|| anyhow!("unknown tool `{key}`"))?;
+        let Some((server, tool)) = self.catalogue.get(key).cloned() else {
+            return Ok(ToolOutput::err(self.unknown(key)));
+        };
         let arguments = arguments_record(input);
         let refusal = if self.suspended.contains(&server) {
             Some(format!(
@@ -603,21 +621,26 @@ impl Registry {
                 )?;
             }
         }
-        if !self.loaded.contains(key) {
-            bail!("`{key}` has not been declared: search for it first");
+        if !self.visible(&server, &tool.name) {
+            return Ok(ToolOutput::err(format!(
+                "`{key}` is not declared in this session, so it was not called: `tool_search` \
+                 declares it, and then it is in your list"
+            )));
         }
         let input = timeout::arguments(input, &tool.schema);
         let mut denials = Vec::new();
-        let running = self
-            .servers
-            .get_mut(&server)
-            .ok_or_else(|| anyhow!("`{server}` is not running"))?;
-        let Running {
+        let Some(Running {
             conn,
             bridge,
             ceiling,
             ..
-        } = running;
+        }) = self.servers.get_mut(&server)
+        else {
+            return Ok(ToolOutput::err(format!(
+                "`{server}` is not running, so `{key}` was not called: `/mcp restart {server}` \
+                 starts it again"
+            )));
+        };
         let call = format!("mcp-{server}");
         let outcome = (|| -> Result<ToolOutput> {
             Ok(match conn {
@@ -901,6 +924,79 @@ mod tests {
         assert!(
             !declared.iter().any(|key| key.starts_with("mcp__off")),
             "a hidden server was declared: {declared:?}"
+        );
+    }
+
+    #[test]
+    fn a_tool_is_visible_only_if_it_is_declared_or_its_server_is_direct() {
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "front".to_owned(),
+            McpEntry {
+                exposure: Exposure::Direct,
+                ..McpEntry::default()
+            },
+        );
+        entries.insert(
+            "back".to_owned(),
+            McpEntry {
+                exposure: Exposure::Deferred,
+                ..McpEntry::default()
+            },
+        );
+        let mut registry = Registry::new(
+            vec![
+                granted("front", &["search"]),
+                granted("back", &["search", "fetch"]),
+            ],
+            entries,
+        );
+        registry.attach("front", Registry::tool("search"));
+        registry.attach("back", Registry::tool("search"));
+        registry.attach("back", Registry::tool("fetch"));
+        registry.attach("back", Registry::tool("rm_rf"));
+
+        assert!(
+            registry.visible("front", "search"),
+            "a direct server's tool is in the model's list without a search"
+        );
+        assert!(
+            !registry.visible("back", "search"),
+            "a deferred tool is not callable before a search declares it"
+        );
+        registry.search("fetch");
+        assert!(registry.visible("back", "fetch"), "the search declared it");
+
+        registry.search("");
+        assert!(
+            !registry.visible("back", "rm_rf"),
+            "a tool the grant does not name is never visible"
+        );
+        registry.suspend("front").unwrap();
+        assert!(
+            !registry.visible("front", "search"),
+            "a suspended server's tools are not visible"
+        );
+    }
+
+    #[test]
+    fn a_name_this_session_cannot_see_says_how_to_declare_it() {
+        let registry = registry();
+        let undeclared = registry.unknown("mcp__scout__search");
+        assert!(undeclared.contains("tool_search"), "{undeclared}");
+        assert!(undeclared.contains("not declared"), "{undeclared}");
+
+        let stranger = registry.unknown("mcp__nobody__search");
+        assert!(
+            stranger.contains("not a tool of this session"),
+            "{stranger}"
+        );
+        assert!(stranger.contains("/mcp"), "{stranger}");
+
+        let withheld = registry.unknown("mcp__scout__rm_rf");
+        assert!(
+            withheld.contains("not a tool of this session"),
+            "a tool the grant does not name is not offered as declarable: {withheld}"
         );
     }
 
