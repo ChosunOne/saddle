@@ -1,4 +1,7 @@
+use serde::Deserialize;
 use std::fmt::Write as _;
+
+use crate::guest::arguments as parse_arguments;
 
 pub struct Section<'a> {
     pub name: String,
@@ -17,69 +20,88 @@ fn name_of(title: &str) -> String {
     base.to_lowercase()
 }
 
-pub fn sections(text: &'static str) -> Vec<Section<'static>> {
-    let mut headings: Vec<(usize, &'static str, usize)> = Vec::new();
-    let mut at = 0;
-    for line in text.split_inclusive('\n') {
-        if let Some(title) = line.strip_prefix("## ") {
-            headings.push((at, title.trim(), at + line.len()));
-        }
-        at += line.len();
-    }
-    let mut out = Vec::new();
-    for index in 0..headings.len() {
-        let (_, title, body_at) = headings[index];
-        let end = headings.get(index + 1).map_or(text.len(), |next| next.0);
-        out.push(Section {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Arguments {
+    #[serde(default)]
+    section: Option<String>,
+}
+
+pub fn section_argument(arguments: &str) -> Result<Option<String>, String> {
+    let args: Arguments = parse_arguments(arguments)?;
+    Ok(args.section)
+}
+
+pub fn sections(text: &str) -> Vec<Section<'_>> {
+    let mut offset = 0;
+    let mut headings = text
+        .split_inclusive('\n')
+        .filter_map(move |line| {
+            let at = offset;
+            offset += line.len();
+            line.strip_prefix("## ")
+                .map(|title| (at, title.trim(), offset))
+        })
+        .peekable();
+    let mut sections = Vec::new();
+    while let Some((_, title, start)) = headings.next() {
+        let end = headings.peek().map_or(text.len(), |next| next.0);
+        sections.push(Section {
             name: name_of(title),
             title,
-            body: &text[body_at..end],
+            body: &text[start..end],
         });
     }
-    out
+    sections
+}
+
+fn append_section(
+    out: &mut String,
+    section: &Section<'_>,
+    append_annotation: &mut impl FnMut(&str, &mut String),
+) {
+    let _ = write!(out, "## {}\n{}", section.title, section.body.trim_end());
+    append_annotation(&section.name, out);
+    out.truncate(out.trim_end().len());
 }
 
 pub fn answer(
     reference: &'static str,
     introduction: &str,
     asked: Option<&str>,
-    mut annotate: impl FnMut(&str, &mut String),
+    mut append_annotation: impl FnMut(&str, &mut String),
 ) -> Result<String, String> {
     let asked = asked.unwrap_or_default().trim();
     let all = sections(reference);
-    let names: Vec<&str> = all.iter().map(|part| part.name.as_str()).collect();
-    let wanted: Vec<&Section> = if asked.is_empty() {
-        all.iter().collect()
-    } else {
-        match all
-            .iter()
-            .find(|part| part.name.eq_ignore_ascii_case(asked))
-        {
-            Some(part) => vec![part],
-            None => {
-                return Err(format!(
-                    "no section `{asked}`; the sections are: {}. Ask for one by name, or leave `section` out for all of them.",
-                    names.join(", ")
-                ));
-            }
-        }
+    let names = || {
+        all.iter()
+            .map(|part| part.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
     };
-    let mut parts: Vec<String> = Vec::new();
-    for part in wanted {
-        let mut text = format!("## {}\n{}", part.title, part.body.trim_end());
-        annotate(&part.name, &mut text);
-        parts.push(text.trim_end().to_owned());
-    }
     let mut out = String::new();
     if asked.is_empty() {
         let _ = write!(
             out,
-            "{introduction}, in these sections: {}.\nAsk for one by name to get just that one.\n\n",
-            names.join(", ")
+            "{introduction}, in these sections: {}.\nAsk for one by name to get just that one.",
+            names()
         );
+        for section in &all {
+            out.push_str("\n\n");
+            append_section(&mut out, section, &mut append_annotation);
+        }
+    } else if let Some(section) = all
+        .iter()
+        .find(|part| part.name.eq_ignore_ascii_case(asked))
+    {
+        append_section(&mut out, section, &mut append_annotation);
+    } else {
+        return Err(format!(
+            "no section `{asked}`; the sections are: {}. Ask for one by name, or leave `section` out for all of them.",
+            names()
+        ));
     }
-    out.push_str(&parts.join("\n\n"));
-    Ok(out.trim_end().to_owned())
+    Ok(out)
 }
 
 #[cfg(test)]

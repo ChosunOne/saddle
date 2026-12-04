@@ -71,6 +71,18 @@ impl Tool for Ls {
     }
 }
 
+pub(crate) fn valid_page(page: &DirectoryPage) -> bool {
+    page.entries.len() <= budgets::directory_page_entries()
+        && (!page.more || !page.entries.is_empty())
+}
+
+pub(crate) fn valid_entry(name: &str, after: &str) -> bool {
+    name > after
+        && name.len() <= budgets::directory_name_bytes()
+        && !name.contains(['/', '\0'])
+        && !matches!(name, "." | "..")
+}
+
 pub fn list_with(
     arguments: &str,
     mut read: impl FnMut(&str, &str, &str, u32) -> Result<DirectoryPage, String>,
@@ -88,36 +100,38 @@ pub fn list_with(
             &after,
             budgets::directory_page_entries() as u32,
         )?;
-        if page.entries.len() > budgets::directory_page_entries() as usize
-            || (page.more && page.entries.is_empty())
-        {
+        if !valid_page(&page) {
             return Err("invalid reply from directory service".into());
         }
         total = page.total;
         skipped = page.skipped;
-        for entry in page.entries {
-            if entry.name <= after
-                || entry.name.len() > budgets::directory_name_bytes()
-                || entry.name.contains(['/', '\0'])
-                || matches!(entry.name.as_str(), "." | "..")
-            {
+        let mut last = after.as_str();
+        for entry in &page.entries {
+            if !valid_entry(&entry.name, last) {
                 return Err("invalid directory entry or non-advancing cursor".into());
             }
-            after = entry.name;
-            let suffix = match entry.kind {
-                EntryKind::Directory => "/",
-                EntryKind::Symlink => "@",
-                _ => "",
-            };
-            if names.len() < budgets::list_entries() {
-                names.push(format!("{after}{suffix}"));
+            last = &entry.name;
+        }
+        if let Some(last) = page.entries.last() {
+            after.clone_from(&last.name);
+        }
+        for mut entry in page
+            .entries
+            .into_iter()
+            .take(budgets::list_entries() - names.len())
+        {
+            match entry.kind {
+                EntryKind::Directory => entry.name.push('/'),
+                EntryKind::Symlink => entry.name.push('@'),
+                _ => {}
             }
+            names.push(entry.name);
         }
         if !page.more {
             break;
         }
     }
-    names.sort();
+    names.sort_unstable();
     let mut text = String::new();
     let mut shown = 0;
     for name in names {
@@ -231,5 +245,76 @@ mod tests {
         })
         .unwrap();
         assert!(out.contains("1 path skipped"));
+    }
+
+    #[test]
+    fn generated_pages_sort_decorated_names_before_text_truncation() {
+        let mut entries = Vec::new();
+        for i in 0..19 {
+            entries.extend([
+                entry(&format!("α{i:02}"), EntryKind::Directory),
+                entry(&format!("α{i:02}-f"), EntryKind::File),
+                entry(&format!("α{i:02}a"), EntryKind::Symlink),
+                entry(&format!("α{i:02}a@"), EntryKind::File),
+            ]);
+        }
+        let total = entries.len();
+        for directory_page_entries in [1, 3, 5, 13] {
+            for list_entries in [1, 4, 35, total] {
+                let mut names: Vec<_> = entries
+                    .iter()
+                    .take(list_entries)
+                    .map(|entry| {
+                        let suffix = match entry.kind {
+                            EntryKind::Directory => "/",
+                            EntryKind::Symlink => "@",
+                            _ => "",
+                        };
+                        format!("{}{suffix}", entry.name)
+                    })
+                    .collect();
+                names.sort();
+                let limits = budgets::Budgets {
+                    directory_page_entries,
+                    list_entries,
+                    text_bytes: 89,
+                    ..budgets::Budgets::default()
+                };
+                let mut expected = String::new();
+                let mut shown = 0;
+                for name in names {
+                    if expected.len() + name.len() + 1 > limits.text_bytes {
+                        break;
+                    }
+                    if shown != 0 {
+                        expected.push('\n');
+                    }
+                    expected.push_str(&name);
+                    shown += 1;
+                }
+                if shown < total {
+                    expected.push_str(&format!("\n(first {shown} of {total} entries)"));
+                }
+                let mut start: usize = 0;
+                let actual = budgets::using(&limits, || {
+                    list_with("{}", |_, _, after, _| {
+                        assert_eq!(
+                            after,
+                            if start == 0 {
+                                ""
+                            } else {
+                                entries[start - 1].name.as_str()
+                            }
+                        );
+                        let end = (start + directory_page_entries).min(total);
+                        let result = page(entries[start..end].to_vec(), total as u32, end < total);
+                        start = end;
+                        Ok(result)
+                    })
+                })
+                .unwrap();
+                assert_eq!(actual, expected);
+            }
+        }
     }
 }

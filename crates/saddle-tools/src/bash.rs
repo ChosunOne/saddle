@@ -1,6 +1,7 @@
-use saddle_limits as budgets;
+use crate::guest::prefix;
 #[cfg(target_arch = "wasm32")]
-use saddle_sdk::configure_limits;
+use crate::guest::{arguments as parse_arguments, output_with_status, with_limits};
+use saddle_limits as budgets;
 use std::fmt::Write as _;
 
 use saddle_sdk::ExecReply;
@@ -56,9 +57,9 @@ fn invoke_task(args: Arguments) -> Result<(String, bool), String> {
         (false, None) => budgets::exec_seconds() as u64,
     };
     let request = Command {
-        argv: vec!["sh".into(), "-c".into(), args.command.clone()],
+        argv: vec!["sh".into(), "-c".into(), args.command],
         timeout_secs,
-        listen: args.listen.clone(),
+        listen: args.listen,
     };
     if !args.background {
         if args.wake.is_some() {
@@ -71,7 +72,7 @@ fn invoke_task(args: Arguments) -> Result<(String, bool), String> {
     let task = wake_task(&started.id, wake)?;
     let mut text = format_task(&task);
     if task.running {
-        if let Some(name) = &args.listen {
+        if let Some(name) = &request.listen {
             let _ = write!(
                 text,
                 "\nlistener {name} was bound by saddle before the command started; the accepted socket is descriptor 3 and $LISTEN_FDS is 1."
@@ -97,11 +98,11 @@ pub(crate) const NO_DEADLINE_INSTRUCTIONS: &str =
 pub(crate) const WAKE_INSTRUCTIONS: &str = "\nthe session will be resumed when this finishes. Do independent work if useful; otherwise end your turn now. Do not poll or call wait. After the completion notice, use tasks with action: status to read the result.";
 
 pub fn format_reply(reply: &ExecReply) -> (String, bool) {
-    let text = render(reply, true);
-    (
-        text,
-        reply.code == Some(0) && !reply.timed_out && !reply.cancelled,
-    )
+    (render(reply, true), succeeded(reply))
+}
+
+pub(crate) fn succeeded(reply: &ExecReply) -> bool {
+    reply.code == Some(0) && !reply.timed_out && !reply.cancelled
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -133,12 +134,9 @@ pub fn render(reply: &ExecReply, finished: bool) -> String {
     for (label, bytes) in [("stdout", &reply.stdout), ("stderr", &reply.stderr)] {
         if !bytes.is_empty() {
             let body = String::from_utf8_lossy(bytes);
-            let mut end = body.len().min(budgets::exec_present_bytes());
-            while !body.is_char_boundary(end) {
-                end -= 1;
-            }
-            let _ = writeln!(text, "--- {label} ---\n{}", body[..end].trim_end());
-            if end < body.len() {
+            let shown = prefix(&body, budgets::exec_present_bytes());
+            let _ = writeln!(text, "--- {label} ---\n{}", shown.trim_end());
+            if shown.len() < body.len() {
                 let _ = writeln!(text, "({label} presentation truncated at configured limit)");
             }
         }
@@ -149,12 +147,12 @@ pub fn render(reply: &ExecReply, finished: bool) -> String {
     for why in reply.denials.iter().take(budgets::exec_report_denials()) {
         let _ = writeln!(text, "--- net ---\n{why}");
     }
-    let mut end = text.len().min(budgets::presentation_bytes());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.truncate(end);
-    text.trim_end().to_owned()
+    text.truncate(
+        prefix(&text, budgets::presentation_bytes())
+            .trim_end()
+            .len(),
+    );
+    text
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -167,25 +165,7 @@ impl Tool for Bash {
         }
     }
     fn invoke(arguments: String) -> Output {
-        if let Err(text) = configure_limits() {
-            return Output {
-                text,
-                is_error: true,
-            };
-        }
-        let result = serde_json::from_str::<Arguments>(&arguments)
-            .map_err(|error| format!("invalid arguments: {error}"))
-            .and_then(invoke_task);
-        match result {
-            Ok((text, ok)) => Output {
-                text,
-                is_error: !ok,
-            },
-            Err(text) => Output {
-                text,
-                is_error: true,
-            },
-        }
+        output_with_status(with_limits(|| invoke_task(parse_arguments(&arguments)?)))
     }
 }
 

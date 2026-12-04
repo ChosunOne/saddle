@@ -18,8 +18,6 @@ pub enum Route {
     Absolute {
         target: Target,
         head: Vec<u8>,
-        /// Where the head ended in what was read, so the bytes that follow
-        /// it (a request body) are relayed along with it.
         end: usize,
     },
     Origin {

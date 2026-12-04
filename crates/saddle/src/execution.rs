@@ -16,7 +16,7 @@ use saddle_sandbox::{Capture, Output, launch_availability, run_observed, spawn};
 use saddle_wit::saddle::host::exec::Reply;
 use saddle_wit::saddle::host::run_binary::{Launch, Reply as LaunchReply};
 use serde_json::json;
-use tempfile::Builder;
+use tempfile::{Builder, TempDir};
 
 use crate::config::sandbox_overrides::resolve_missing;
 use crate::net::bridge::{Bridge, NamedCeiling};
@@ -437,86 +437,28 @@ pub fn claude_launch(session: &mut Session, argv: &[String], cwd: &Path) -> Resu
     .context("starting the authorized claude code launch")
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "launch carries the audited invocation and an optional display sink"
-)]
-pub fn launch(
-    session: &mut Session,
+pub struct PreparedLaunch {
+    pub spec: SandboxSpec,
+    pub bridge: Option<Bridge>,
+    pub ceiling: Option<NamedCeiling>,
+    pub dir: TempDir,
+}
+
+pub fn named_spec(
+    session: &Session,
     who: &Principal,
-    call: &str,
-    request: Launch,
+    name: &str,
+    argv: Vec<String>,
     allow_children: bool,
-    deadline: Instant,
-    effects: &mut bool,
-    mut live: LiveOutput<'_>,
-) -> Result<Result<LaunchReply, String>> {
-    let Launch {
-        profile: name,
-        argv,
-        ..
-    } = request;
-    if name == CLAUDE_PROFILE {
-        session.audit.event(
-            Kind::Decision,
-            Some(who),
-            Some(Scope::RunBinary),
-            Some(false),
-            json!({"call_id":call,"operation":"run-binary","profile":name}),
-            "the claude-code launch profile is reserved for provider turns",
-        )?;
-        return Ok(Err(
-            "denied: the claude-code launch profile is reserved for provider turns".into(),
-        ));
-    }
-    let request = Request::RunBinary { profile: &name };
-    let decision = session.engine.decide(who, &request);
-    let profile = session.setup.launch_profiles.get(&name);
-    let mut details = json!({"operation":"run-binary","allow_children":allow_children});
-    if let Some(profile) = profile {
-        details["execution"] = json!(if profile.host_execution {
-            "host"
-        } else {
-            "sandbox"
-        });
-    }
-    if decision.allow
-        && let Some(profile) = profile
-        && !profile.unix_listen.is_empty()
-    {
-        details["unix_listen"] = json!(profile.unix_listen);
-        details["preserve_primary_gid"] = json!(profile.preserve_primary_gid);
-    }
-    session
-        .audit
-        .decision_for_call_details(who, &request, &decision, call, details)?;
-    if !decision.allow {
-        return Ok(Err(format!("denied: {}", decision.explanation)));
-    }
-    let Some(profile) = profile else {
+) -> Result<Result<PreparedLaunch, String>> {
+    let Some(profile) = session.setup.launch_profiles.get(name) else {
         return Ok(Err("denied: launch profile is undefined".into()));
     };
-    if profile.host_execution && !allow_children {
-        return Ok(Err(
-            "host execution cannot enforce allow_children = false".into()
-        ));
-    }
     if !profile.host_execution
         && let Err(why) = launch_availability()
     {
         return Ok(Err(format!("denied: {why}")));
     }
-    let limit = Duration::from_secs(
-        profile
-            .timeout_secs
-            .map_or(budgets::exec_seconds() as u64, |s| u64::from(s.get())),
-    );
-    let timeout =
-        match timeout::remaining(limit.min(deadline.saturating_duration_since(Instant::now()))) {
-            Ok(timeout) if !timeout.is_zero() => timeout,
-            _ => return Ok(Err("named launch timed out before starting".into())),
-        };
-    let end = Instant::now() + timeout;
     let Some(program) = profile.executable.to_str() else {
         return Ok(Err("launch executable path is not UTF-8".into()));
     };
@@ -628,7 +570,7 @@ pub fn launch(
                 .iter()
                 .any(|host| g.net.iter().any(|grant| grant.allows("ssh", host, 22)))
     });
-    let mut bridge = if net_granted || unix_granted {
+    let bridge = if net_granted || unix_granted {
         let bridge = Bridge::start_named(dir.path(), session.net_in_flight.clone())
             .context("starting named-launch network proxy")?;
         let proxy = format!("http://127.0.0.1:{PROXY_PORT}");
@@ -673,6 +615,99 @@ pub fn launch(
             host_execution: profile.host_execution,
         }),
     };
+    Ok(Ok(PreparedLaunch {
+        spec,
+        bridge,
+        ceiling: Some(ceiling),
+        dir,
+    }))
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "launch carries the audited invocation and an optional display sink"
+)]
+pub fn launch(
+    session: &mut Session,
+    who: &Principal,
+    call: &str,
+    request: Launch,
+    allow_children: bool,
+    deadline: Instant,
+    effects: &mut bool,
+    mut live: LiveOutput<'_>,
+) -> Result<Result<LaunchReply, String>> {
+    let Launch {
+        profile: name,
+        argv,
+        ..
+    } = request;
+    if name == CLAUDE_PROFILE {
+        session.audit.event(
+            Kind::Decision,
+            Some(who),
+            Some(Scope::RunBinary),
+            Some(false),
+            json!({"call_id":call,"operation":"run-binary","profile":name}),
+            "the claude-code launch profile is reserved for provider turns",
+        )?;
+        return Ok(Err(
+            "denied: the claude-code launch profile is reserved for provider turns".into(),
+        ));
+    }
+    let request = Request::RunBinary { profile: &name };
+    let decision = session.engine.decide(who, &request);
+    let profile = session.setup.launch_profiles.get(&name);
+    let mut details = json!({"operation":"run-binary","allow_children":allow_children});
+    if let Some(profile) = profile {
+        details["execution"] = json!(if profile.host_execution {
+            "host"
+        } else {
+            "sandbox"
+        });
+    }
+    if decision.allow
+        && let Some(profile) = profile
+        && !profile.unix_listen.is_empty()
+    {
+        details["unix_listen"] = json!(profile.unix_listen);
+        details["preserve_primary_gid"] = json!(profile.preserve_primary_gid);
+    }
+    session
+        .audit
+        .decision_for_call_details(who, &request, &decision, call, details)?;
+    if !decision.allow {
+        return Ok(Err(format!("denied: {}", decision.explanation)));
+    }
+    let Some(profile) = profile else {
+        return Ok(Err("denied: launch profile is undefined".into()));
+    };
+    if profile.host_execution && !allow_children {
+        return Ok(Err(
+            "host execution cannot enforce allow_children = false".into()
+        ));
+    }
+    let limit = Duration::from_secs(
+        profile
+            .timeout_secs
+            .map_or(budgets::exec_seconds() as u64, |s| u64::from(s.get())),
+    );
+    let timeout =
+        match timeout::remaining(limit.min(deadline.saturating_duration_since(Instant::now()))) {
+            Ok(timeout) if !timeout.is_zero() => timeout,
+            _ => return Ok(Err("named launch timed out before starting".into())),
+        };
+    let end = Instant::now() + timeout;
+    let prepared = match named_spec(session, who, &name, argv, allow_children)? {
+        Ok(prepared) => prepared,
+        Err(why) => return Ok(Err(why)),
+    };
+    let PreparedLaunch {
+        spec,
+        mut bridge,
+        ceiling,
+        dir: _dir,
+    } = prepared;
     let helper = env::current_exe().context("locating the saddle binary")?;
     let stop = AtomicBool::new(cancel::FLAG.load(Ordering::Relaxed));
     let session_cancel = session.cancel.clone();
@@ -745,7 +780,12 @@ pub fn launch(
                 stop.store(true, Ordering::Relaxed);
             }
             if let Some(bridge) = bridge.as_mut() {
-                match bridge.service_bounded(session, who, Some(call), Some(ceiling.as_ref())) {
+                match bridge.service_bounded(
+                    session,
+                    who,
+                    Some(call),
+                    ceiling.as_ref().map(NamedCeiling::as_ref),
+                ) {
                     Ok(notes) => denials.extend(
                         notes
                             .into_iter()

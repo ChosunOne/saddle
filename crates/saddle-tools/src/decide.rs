@@ -1,3 +1,6 @@
+use crate::guest::arguments as parse_arguments;
+#[cfg(target_arch = "wasm32")]
+use crate::guest::output;
 use serde_json::{Value, json};
 
 #[cfg(target_arch = "wasm32")]
@@ -244,8 +247,7 @@ fn run(
     arguments: &str,
     evaluate: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<String, String> {
-    let value: Value =
-        serde_json::from_str(arguments).map_err(|error| format!("invalid arguments: {error}"))?;
+    let value: Value = parse_arguments(arguments)?;
     let fields = value
         .as_object()
         .filter(|fields| fields.len() == 2)
@@ -273,16 +275,7 @@ impl Tool for Decide {
     }
 
     fn invoke(arguments: String) -> Output {
-        match run(&arguments, evaluate) {
-            Ok(text) => Output {
-                text,
-                is_error: false,
-            },
-            Err(text) => Output {
-                text,
-                is_error: true,
-            },
-        }
+        output(run(&arguments, evaluate))
     }
 }
 

@@ -1,13 +1,15 @@
+use crate::guest::{arguments as parse_arguments, prefix};
+#[cfg(target_arch = "wasm32")]
+use crate::guest::{output, with_limits};
 use saddle_limits as budgets;
 use saddle_sdk::SearchSnapshot;
 #[cfg(target_arch = "wasm32")]
-use saddle_sdk::configure_limits;
-#[cfg(target_arch = "wasm32")]
 use saddle_sdk::{Definition, Output, Tool, last_search, search_web};
 use serde::Deserialize;
-use serde_json::Value;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 use serde_json::json;
+use serde_json::{Value, from_str};
+use std::iter::once;
 
 pub struct Websearch;
 pub trait Transport {
@@ -24,12 +26,11 @@ struct Arguments {
 }
 
 pub fn search_with(arguments: &str, transport: &mut impl Transport) -> Result<String, String> {
-    let args: Arguments =
-        serde_json::from_str(arguments).map_err(|error| format!("invalid arguments: {error}"))?;
+    let args: Arguments = parse_arguments(arguments)?;
     if args.result == Some(0) || args.num_results == Some(0) {
         return Err("result and num_results must be a positive whole number".into());
     }
-    let query = args.query.unwrap_or_default().trim().to_owned();
+    let query = args.query.as_deref().unwrap_or_default().trim();
     let count = args
         .num_results
         .unwrap_or(budgets::web_default_results() as u64)
@@ -38,7 +39,7 @@ pub fn search_with(arguments: &str, transport: &mut impl Transport) -> Result<St
         match transport.last()? {
             Some(last) if query.is_empty() || last.query == query => last,
             _ if !query.is_empty() => {
-                transport.search(&query, budgets::web_default_results() as u32)?
+                transport.search(query, budgets::web_default_results() as u32)?
             }
             _ => {
                 return Err(
@@ -51,7 +52,7 @@ pub fn search_with(arguments: &str, transport: &mut impl Transport) -> Result<St
         if query.is_empty() {
             return Err("`query` is empty; to read a result pass `result`".into());
         }
-        transport.search(&query, count)?
+        transport.search(query, count)?
     };
     if snapshot.status != 200 {
         return Err(if snapshot.via == "provider" {
@@ -77,10 +78,10 @@ pub fn search_with(arguments: &str, transport: &mut impl Transport) -> Result<St
             cut(text)
         ));
     }
-    let mut hits = parse_exa(&snapshot.body)?;
-    hits.truncate(snapshot.count as usize);
+    let response = parse_exa(&snapshot.body)?;
+    let hits = hits_from(&response, snapshot.count as usize)?;
     let last = LastSearch {
-        query: snapshot.query.clone(),
+        query: snapshot.query,
         via: if snapshot.via == "provider" {
             "provider"
         } else {
@@ -123,7 +124,7 @@ pub fn search_with(arguments: &str, transport: &mut impl Transport) -> Result<St
         Ok(format!(
             "{}\n\n({count} asked of Exa, {})",
             format_hits(&last.hits),
-            describe(&snapshot.body)
+            describe(&response)
         ))
     }
 }
@@ -145,22 +146,7 @@ impl Tool for Websearch {
         Definition {name:"websearch".into(),description:"search the web with the configured provider or Exa fallback, under this plugin's delegated net grants. Returns numbered excerpts; pass result to read a page from this plugin's last search without another network request. Query with result searches only if it differs from the cached query. Credentials stay in the core. Response and presentation byte budgets are host-configurable. Anonymous MCP answers may be unstructured.".into(),input_schema:json!({"type":"object","properties":{"query":{"type":"string"},"num_results":{"type":"integer","minimum":1},"result":{"type":"integer","minimum":1}},"additionalProperties":false}).to_string()}
     }
     fn invoke(arguments: String) -> Output {
-        if let Err(text) = configure_limits() {
-            return Output {
-                text,
-                is_error: true,
-            };
-        }
-        match search_with(&arguments, &mut HostTransport) {
-            Ok(text) => Output {
-                text,
-                is_error: false,
-            },
-            Err(text) => Output {
-                text,
-                is_error: true,
-            },
-        }
+        output(with_limits(|| search_with(&arguments, &mut HostTransport)))
     }
 }
 
@@ -179,24 +165,6 @@ pub struct LastSearch {
     pub query: String,
     pub via: &'static str,
     pub hits: Vec<Hit>,
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Plan {
-    FromCache,
-    Fresh,
-    Nothing,
-}
-
-#[cfg(test)]
-fn plan(last: Option<&LastSearch>, query: &str) -> Plan {
-    match (last, query.is_empty()) {
-        (Some(_), true) => Plan::FromCache,
-        (Some(last), false) if last.query == query => Plan::FromCache,
-        (_, true) => Plan::Nothing,
-        (_, false) => Plan::Fresh,
-    }
 }
 
 fn one_in_full(hit: &Hit, index: u64, of: usize, last: &LastSearch) -> String {
@@ -226,19 +194,16 @@ fn whole_text(text: &str, url: &str) -> String {
     if text.len() <= budgets::presentation_bytes() {
         return text.to_owned();
     }
-    let mut end = budgets::presentation_bytes();
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let shown = prefix(text, budgets::presentation_bytes());
     format!(
-        "{}\n\n(showing the first {end} of {} bytes; the page itself is at {url})",
-        &text[..end],
+        "{shown}\n\n(showing the first {} of {} bytes; the page itself is at {url})",
+        shown.len(),
         text.len()
     )
 }
 
 fn provider_explain(status: u16, body: &str, provider: &str) -> String {
-    let detail = serde_json::from_str::<Value>(body)
+    let detail = from_str::<Value>(body)
         .ok()
         .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
         .unwrap_or_else(|| body.chars().take(200).collect());
@@ -256,14 +221,16 @@ fn provider_explain(status: u16, body: &str, provider: &str) -> String {
     }
 }
 
-fn parse_exa(body: &str) -> Result<Vec<Hit>, String> {
-    let value: Value =
-        serde_json::from_str(body).map_err(|e| format!("Exa's answer is not JSON: {e}"))?;
-    let results = value
+fn parse_exa(body: &str) -> Result<Value, String> {
+    from_str(body).map_err(|e| format!("Exa's answer is not JSON: {e}"))
+}
+
+fn hits_from(response: &Value, count: usize) -> Result<Vec<Hit>, String> {
+    let results = response
         .get("results")
         .and_then(Value::as_array)
         .ok_or_else(|| "Exa's answer has no results".to_owned())?;
-    Ok(results.iter().map(hit).collect())
+    Ok(results.iter().take(count).map(hit).collect())
 }
 
 fn hit(result: &Value) -> Hit {
@@ -285,8 +252,9 @@ fn hit(result: &Value) -> Hit {
             .map(|list| {
                 list.iter()
                     .filter_map(Value::as_str)
-                    .map(|s| s.trim().to_owned())
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
                     .collect()
             })
             .unwrap_or_default(),
@@ -311,7 +279,7 @@ pub fn format_hits(hits: &[Hit]) -> String {
         if !line.is_empty() {
             out.push_str(&format!("   {}\n", line.join(", ")));
         }
-        for passage in h.excerpts().iter().take(budgets::web_quotes()) {
+        for passage in h.excerpts().take(budgets::web_quotes()) {
             out.push_str(&format!("   > {}\n", passage_for_model(passage)));
         }
     }
@@ -320,30 +288,30 @@ pub fn format_hits(hits: &[Hit]) -> String {
 }
 
 fn passage_for_model(text: &str) -> String {
-    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one_line.chars().count() <= budgets::web_quote_chars() {
-        return one_line;
+    let mut chars = text
+        .split_whitespace()
+        .flat_map(|word| once(' ').chain(word.chars()))
+        .skip(1);
+    let mut kept: String = chars.by_ref().take(budgets::web_quote_chars()).collect();
+    if chars.next().is_some() {
+        kept.push('…');
     }
-    let kept: String = one_line.chars().take(budgets::web_quote_chars()).collect();
-    format!("{kept}…")
+    kept
 }
 
 impl Hit {
-    fn excerpts(&self) -> Vec<&str> {
-        let chosen: Vec<&str> = self
+    fn excerpts(&self) -> impl Iterator<Item = &str> {
+        let mut highlights = self
             .highlights
             .iter()
             .map(String::as_str)
             .filter(|s| !s.trim().is_empty())
-            .collect();
-        if !chosen.is_empty() {
-            return chosen;
-        }
-        self.text
+            .peekable();
+        let fallback = self
+            .text
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|t| vec![t])
-            .unwrap_or_default()
+            .filter(|s| highlights.peek().is_none() && !s.trim().is_empty());
+        highlights.chain(fallback)
     }
 }
 
@@ -369,21 +337,11 @@ fn cut(text: &str) -> String {
     if text.len() <= budgets::presentation_bytes() {
         return text.to_owned();
     }
-    let mut end = budgets::presentation_bytes();
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!(
-        "{}\n\n(cut at {} bytes)",
-        &text[..end],
-        budgets::presentation_bytes()
-    )
+    let limit = budgets::presentation_bytes();
+    format!("{}\n\n(cut at {limit} bytes)", prefix(text, limit))
 }
 
-fn describe(body: &str) -> String {
-    let Ok(value) = serde_json::from_str::<Value>(body) else {
-        return "no request id".to_owned();
-    };
+fn describe(value: &Value) -> String {
     let id = value
         .get("requestId")
         .and_then(Value::as_str)
@@ -397,7 +355,7 @@ fn describe(body: &str) -> String {
 }
 
 fn explain(status: u16, body: &str) -> String {
-    let detail = serde_json::from_str::<Value>(body)
+    let detail = from_str::<Value>(body)
         .ok()
         .and_then(|v| {
             v.get("error")
@@ -437,7 +395,7 @@ fn mcp_session(body: &str) -> Option<String> {
 }
 
 fn parse_mcp(body: &str) -> Option<Value> {
-    if let Ok(value) = serde_json::from_str::<Value>(body)
+    if let Ok(value) = from_str::<Value>(body)
         && value.get("result").is_some()
     {
         return Some(value);
@@ -446,7 +404,7 @@ fn parse_mcp(body: &str) -> Option<Value> {
         let Some(payload) = line.strip_prefix("data:") else {
             continue;
         };
-        if let Ok(value) = serde_json::from_str::<Value>(payload.trim())
+        if let Ok(value) = from_str::<Value>(payload.trim())
             && (value.get("result").is_some() || value.get("error").is_some())
         {
             return Some(value);
@@ -473,7 +431,8 @@ mod tests {
                  "highlights": []}
             ]
         }"#;
-        let hits = parse_exa(body).unwrap();
+        let response = parse_exa(body).unwrap();
+        let hits = hits_from(&response, usize::MAX).unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].title, "trishume/syntect");
         assert_eq!(hits[1].title, "", "a result with no title keeps none");
@@ -488,7 +447,9 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("2. https://docs.rs/syntect"), "{text}");
-        assert!(describe(body).contains("request abc") && describe(body).contains("$0.0050"));
+        assert!(
+            describe(&response).contains("request abc") && describe(&response).contains("$0.0050")
+        );
     }
 
     #[test]
@@ -501,7 +462,8 @@ mod tests {
                 "published": "2025-11-05T00:00:00.000Z"
             }]
         }"#;
-        let hits = parse_exa(body).unwrap();
+        let response = parse_exa(body).unwrap();
+        let hits = hits_from(&response, usize::MAX).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(
             hits[0].published.as_deref(),
@@ -599,18 +561,73 @@ mod tests {
         assert!(str::from_utf8(whole_text(&multibyte, "https://x/").as_bytes()).is_ok());
     }
 
+    struct SearchFixture {
+        cached: Option<SearchSnapshot>,
+        requests: Vec<(String, u32)>,
+    }
+
+    fn snapshot(query: &str, body: &str, count: u32) -> SearchSnapshot {
+        SearchSnapshot {
+            query: query.into(),
+            via: "exa".into(),
+            provider: String::new(),
+            count,
+            status: 200,
+            body: body.into(),
+        }
+    }
+
+    impl Transport for SearchFixture {
+        fn search(&mut self, query: &str, count: u32) -> Result<SearchSnapshot, String> {
+            self.requests.push((query.into(), count));
+            Ok(snapshot(query, r#"{"results":[{"title":"fresh"}]}"#, count))
+        }
+
+        fn last(&mut self) -> Result<Option<SearchSnapshot>, String> {
+            Ok(self.cached.take())
+        }
+    }
+
     #[test]
     fn an_expansion_reads_the_search_it_names_or_searches_once_more() {
-        let held = last_search(vec![]);
+        let cached = || {
+            snapshot(
+                "rust atomics",
+                r#"{"results":[{"title":"cached"},{"title":"not numbered"}]}"#,
+                1,
+            )
+        };
+        for query in ["", "  rust atomics\n", "something else"] {
+            let mut transport = SearchFixture {
+                cached: Some(cached()),
+                requests: Vec::new(),
+            };
+            let args = json!({"query": query, "result": 1, "num_results": 3}).to_string();
+            let answer = search_with(&args, &mut transport).unwrap();
+            if query == "something else" {
+                assert!(answer.starts_with("1. fresh\n"), "{answer}");
+                assert_eq!(
+                    transport.requests,
+                    [(query.to_owned(), budgets::web_default_results() as u32)]
+                );
+            } else {
+                assert!(answer.starts_with("1. cached\n"), "{answer}");
+                assert!(transport.requests.is_empty());
+            }
+        }
+        let mut transport = SearchFixture {
+            cached: Some(cached()),
+            requests: Vec::new(),
+        };
+        let err = search_with(r#"{"result":2}"#, &mut transport).unwrap_err();
         assert_eq!(
-            plan(Some(&held), ""),
-            Plan::FromCache,
-            "no query, use the held"
+            err,
+            "`result` is 2 and the search of `rust atomics` returned 1; numbering starts at 1"
         );
-        assert_eq!(plan(Some(&held), "rust atomics"), Plan::FromCache);
-        assert_eq!(plan(Some(&held), "something else"), Plan::Fresh);
-        assert_eq!(plan(None, "rust atomics"), Plan::Fresh);
-        assert_eq!(plan(None, ""), Plan::Nothing);
+        assert!(transport.requests.is_empty());
+        let err = search_with(r#"{"result":1}"#, &mut transport).unwrap_err();
+        assert!(err.starts_with("no search to expand"), "{err}");
+        assert!(transport.requests.is_empty());
     }
 
     #[test]
@@ -629,9 +646,13 @@ mod tests {
     #[test]
     fn an_answer_with_no_results_says_so() {
         assert_eq!(format_hits(&[]), "no results");
-        assert_eq!(parse_exa(r#"{"results": []}"#).unwrap(), []);
+        assert!(
+            hits_from(&parse_exa(r#"{"results": []}"#).unwrap(), 5)
+                .unwrap()
+                .is_empty()
+        );
         assert!(parse_exa("not json").is_err());
-        assert!(parse_exa(r#"{"nope": 1}"#).is_err());
+        assert!(hits_from(&parse_exa(r#"{"nope": 1}"#).unwrap(), 5).is_err());
     }
 
     #[test]

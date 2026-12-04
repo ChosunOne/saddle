@@ -75,13 +75,53 @@ impl Page {
 
 pub fn read_with(
     arguments: &str,
-    mut read: impl FnMut(&str, &str, u64, u32) -> Result<(Vec<u8>, bool), String>,
+    read: impl FnMut(&str, &str, u64, u32) -> Result<(Vec<u8>, bool), String>,
 ) -> Result<String, String> {
     let args: Arguments =
         serde_json::from_str(arguments).map_err(|error| format!("invalid arguments: {error}"))?;
     if args.format != ReadFormat::Text {
         return Err("text pagination requires format=text".into());
     }
+    read_text(&args, read)
+}
+
+#[derive(Default)]
+struct Utf8Tail {
+    bytes: [u8; 4],
+    len: usize,
+}
+
+impl Utf8Tail {
+    fn check(&mut self, mut bytes: &[u8]) -> Result<(), &'static str> {
+        if self.len != 0 {
+            let width = self.bytes[0].leading_ones() as usize;
+            let take = (width - self.len).min(bytes.len());
+            self.bytes[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+            self.len += take;
+            match str::from_utf8(&self.bytes[..self.len]) {
+                Ok(_) => self.len = 0,
+                Err(error) if error.error_len().is_none() => return Ok(()),
+                Err(_) => return Err("file is not UTF-8"),
+            }
+            bytes = &bytes[take..];
+        }
+        match str::from_utf8(bytes) {
+            Ok(_) => Ok(()),
+            Err(error) if error.error_len().is_none() => {
+                let tail = &bytes[error.valid_up_to()..];
+                self.bytes[..tail.len()].copy_from_slice(tail);
+                self.len = tail.len();
+                Ok(())
+            }
+            Err(_) => Err("file is not UTF-8"),
+        }
+    }
+}
+
+pub(crate) fn read_text(
+    args: &Arguments,
+    mut read: impl FnMut(&str, &str, u64, u32) -> Result<(Vec<u8>, bool), String>,
+) -> Result<String, String> {
     if args.offset == 0 || args.limit == 0 {
         return Err("offset and limit must be positive integers".into());
     }
@@ -99,8 +139,8 @@ pub fn read_with(
         body: Vec::new(),
     };
     let mut offset = 0;
-    let mut original = Vec::new();
-    let mut pending = Vec::new();
+    let mut original = (args.offset == 1).then(Vec::new);
+    let mut pending = Utf8Tail::default();
     let mut ended_newline = false;
     loop {
         if offset >= (budgets::read_scan_bytes() as u64) {
@@ -119,25 +159,32 @@ pub fn read_with(
         if bytes.contains(&0) {
             return Err("file contains NUL bytes; this tool reads text only".into());
         }
-        pending.extend_from_slice(&bytes);
-        match str::from_utf8(&pending) {
-            Ok(_) => pending.clear(),
-            Err(error) if error.error_len().is_none() => {
-                let tail = pending[error.valid_up_to()..].to_vec();
-                pending.clear();
-                pending.extend_from_slice(&tail);
-            }
-            Err(_) => return Err("file is not UTF-8".into()),
+        pending.check(&bytes)?;
+        if offset > budgets::read_page_bytes() as u64 {
+            original = None;
+        } else if let Some(original) = &mut original {
+            original.extend_from_slice(&bytes);
         }
-        let room = (budgets::read_page_bytes()).saturating_sub(original.len());
-        original.extend_from_slice(&bytes[..bytes.len().min(room)]);
         let mut start = 0;
-        for newline in memchr_iter(b'\n', &bytes) {
+        let mut newlines = memchr_iter(b'\n', &bytes);
+        while !page.stopped {
+            let Some(newline) = newlines.next() else {
+                break;
+            };
             page.segment(&bytes[start..newline]);
             page.end_line(true)?;
             start = newline + 1;
         }
-        page.segment(&bytes[start..]);
+        if page.stopped {
+            original = None;
+            let remaining = newlines.count() as u64;
+            page.total += remaining;
+            if remaining > 0 || !bytes[start..].is_empty() {
+                page.line_bytes = u64::from(bytes.last() != Some(&b'\n'));
+            }
+        } else {
+            page.segment(&bytes[start..]);
+        }
         if let Some(last) = bytes.last() {
             ended_newline = *last == b'\n';
         }
@@ -145,7 +192,7 @@ pub fn read_with(
             break;
         }
     }
-    if !pending.is_empty() {
+    if pending.len != 0 {
         return Err("file is not UTF-8".into());
     }
     if page.line_bytes != 0 {
@@ -161,7 +208,9 @@ pub fn read_with(
         ));
     }
     let more = page.last < page.total;
-    if !more && page.first == 1 && !page.truncated && offset <= (budgets::read_page_bytes()) as u64
+    if !more
+        && !page.truncated
+        && let Some(original) = original
     {
         return String::from_utf8(original).map_err(|_| "file is not UTF-8".into());
     }
@@ -179,4 +228,134 @@ pub fn read_with(
         ));
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{budgets, read_with};
+
+    fn expected(text: &str, first: usize, want: usize, cap: usize) -> String {
+        let lines: Vec<_> = text.lines().collect();
+        if lines.is_empty() {
+            return "\n\nthe file is empty".into();
+        }
+        if first > lines.len() {
+            return format!(
+                "\n\noffset {first} is past the end of the file, which has {} lines",
+                lines.len()
+            );
+        }
+        let mut body = String::new();
+        let mut last = first - 1;
+        let mut truncated = false;
+        for line in lines.iter().skip(first - 1).take(want) {
+            if body.len() + line.len() + 1 > cap {
+                if last < first {
+                    let valid = line.floor_char_boundary(cap.min(line.len()));
+                    body = format!(
+                        "{}\n[line {first} is {} bytes; the first {valid} are shown]",
+                        &line[..valid],
+                        line.len()
+                    );
+                    last += 1;
+                    truncated = true;
+                }
+                break;
+            }
+            if last >= first {
+                body.push('\n');
+            }
+            body.push_str(line);
+            last += 1;
+        }
+        if last < lines.len() {
+            body.push_str(&format!(
+                "\n\n[showing lines {first}-{last} of {}; call read again with offset={} for more]",
+                lines.len(),
+                last + 1
+            ));
+        } else if first == 1 && !truncated && text.len() <= cap {
+            return text.into();
+        } else if text.ends_with('\n') {
+            body.push('\n');
+        }
+        body
+    }
+
+    #[test]
+    fn generated_range_splits_preserve_page_boundaries_and_exact_text() {
+        let segments = ["\r\n", "\n", "🙂\n", "éøl\r\n", "\tlong line\n", "a\rb\n"];
+        for seed in 0..48 {
+            let mut text = String::new();
+            for i in 0..seed % 13 {
+                text.push_str(segments[(seed + i * 11 + i * i) % segments.len()]);
+            }
+            if seed % 2 == 0 {
+                text.push_str("lasté🙂\r");
+            }
+            for range_bytes in [1, 2, 3, 7, 13, 64] {
+                for read_page_bytes in [1, 5, 13, 128] {
+                    let limits = budgets::Budgets {
+                        range_bytes,
+                        read_page_bytes,
+                        ..budgets::Budgets::default()
+                    };
+                    budgets::using(&limits, || {
+                        for first in [1, 2, 5, 14] {
+                            for want in [1, 2, 16] {
+                                let args = json!({"path":"file", "offset":first, "limit":want})
+                                    .to_string();
+                                let actual = read_with(&args, |_, _, offset, limit| {
+                                    let start = offset as usize;
+                                    let end = (start + limit as usize).min(text.len());
+                                    Ok((text.as_bytes()[start..end].to_vec(), end == text.len()))
+                                })
+                                .unwrap();
+                                assert_eq!(
+                                    actual,
+                                    expected(&text, first, want, read_page_bytes),
+                                    "seed {seed}, range {range_bytes}, cap {read_page_bytes}, first {first}, want {want}"
+                                );
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generated_utf8_splits_validate_even_after_the_displayed_page() {
+        for invalid in [
+            &[0xf0, 0x9f, 0x92][..],
+            &[0xf0, 0x9f, b'!'],
+            &[0xed, 0xa0, 0x80],
+            &[0xc0, 0x80],
+            &[0x80],
+        ] {
+            for padding in 0..4 {
+                let mut text = b"first\nsecond\n".to_vec();
+                text.resize(text.len() + padding, b'z');
+                text.extend(invalid);
+                for range_bytes in 1..=8 {
+                    let limits = budgets::Budgets {
+                        range_bytes,
+                        ..budgets::Budgets::default()
+                    };
+                    budgets::using(&limits, || {
+                        let error =
+                            read_with(r#"{"path":"file","limit":1}"#, |_, _, offset, limit| {
+                                let start = offset as usize;
+                                let end = (start + limit as usize).min(text.len());
+                                Ok((text[start..end].to_vec(), end == text.len()))
+                            })
+                            .unwrap_err();
+                        assert_eq!(error, "file is not UTF-8");
+                    });
+                }
+            }
+        }
+    }
 }

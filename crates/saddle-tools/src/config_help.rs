@@ -1,12 +1,11 @@
+#[cfg(target_arch = "wasm32")]
+use crate::guest::{output, with_limits};
 use std::fmt::Write as _;
 
 use saddle_limits::Budgets;
-use serde::Deserialize;
 
 #[cfg(target_arch = "wasm32")]
 use saddle_limits as budgets;
-#[cfg(target_arch = "wasm32")]
-use saddle_sdk::configure_limits;
 #[cfg(target_arch = "wasm32")]
 use saddle_sdk::{Definition, Output, Tool};
 #[cfg(target_arch = "wasm32")]
@@ -18,17 +17,8 @@ const REFERENCE: &str = include_str!("../docs/settings.md");
 
 pub struct ConfigHelp;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Arguments {
-    #[serde(default)]
-    section: Option<String>,
-}
-
 pub fn answer_arguments(arguments: &str, limits: &Budgets) -> Result<String, String> {
-    let args: Arguments =
-        serde_json::from_str(arguments).map_err(|error| format!("invalid arguments: {error}"))?;
-    answer(args.section.as_deref(), limits)
+    answer(reference::section_argument(arguments)?.as_deref(), limits)
 }
 
 pub fn answer(section: Option<&str>, limits: &Budgets) -> Result<String, String> {
@@ -84,22 +74,9 @@ impl Tool for ConfigHelp {
     }
 
     fn invoke(arguments: String) -> Output {
-        if let Err(text) = configure_limits() {
-            return Output {
-                text,
-                is_error: true,
-            };
-        }
-        match answer_arguments(&arguments, &budgets::current()) {
-            Ok(text) => Output {
-                text,
-                is_error: false,
-            },
-            Err(text) => Output {
-                text,
-                is_error: true,
-            },
-        }
+        output(with_limits(|| {
+            answer_arguments(&arguments, &budgets::current())
+        }))
     }
 }
 

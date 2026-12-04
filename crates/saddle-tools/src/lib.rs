@@ -5,6 +5,7 @@ pub mod config_help;
 pub mod decide;
 mod diff;
 pub mod fetch;
+mod guest;
 pub mod listing;
 pub mod mutation;
 mod pagination;
@@ -134,6 +135,11 @@ impl Tool for Read {
 
 #[cfg(target_arch = "wasm32")]
 fn normalize_path(arguments: &str, default: Option<&str>) -> Result<String, String> {
+    normalize_path_value(arguments, default).map(|arguments| arguments.to_string())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn normalize_path_value(arguments: &str, default: Option<&str>) -> Result<Value, String> {
     let mut arguments: Value =
         serde_json::from_str(arguments).map_err(|error| format!("invalid arguments: {error}"))?;
     let object = arguments
@@ -149,7 +155,7 @@ fn normalize_path(arguments: &str, default: Option<&str>) -> Result<String, Stri
         object.insert("root".into(), json!(path.root));
         object.insert("path".into(), json!(path.relative));
     }
-    Ok(arguments.to_string())
+    Ok(arguments)
 }
 
 pub fn read_with_media(
@@ -160,7 +166,7 @@ pub fn read_with_media(
     let args: Arguments =
         serde_json::from_str(arguments).map_err(|error| format!("invalid arguments: {error}"))?;
     if args.format == ReadFormat::Text {
-        return read_with(arguments, read);
+        return pagination::read_text(&args, read);
     }
     if args.offset == 0 || args.limit == 0 {
         return Err("offset and limit must be positive integers".into());

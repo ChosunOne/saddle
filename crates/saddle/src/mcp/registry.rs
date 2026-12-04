@@ -4,10 +4,12 @@ use crate::mcp::host;
 use crate::mcp::http::Client as HttpClient;
 use crate::mcp::http::Outcome;
 use crate::mcp::lower;
+use saddle_cap::Principal;
 use saddle_policy::audit;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::PathBuf;
+use tempfile::TempDir;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -15,7 +17,7 @@ use serde_json::{Value, json};
 use crate::mcp::protocol::Tool;
 use crate::mcp::stdio::Client;
 use crate::mcp::{McpEntry, first_line};
-use crate::net::bridge::Bridge;
+use crate::net::bridge::{Bridge, NamedCeiling};
 use crate::provider::ToolDef;
 use crate::session::Session;
 use crate::tools::{ToolOutput, timeout};
@@ -73,6 +75,8 @@ pub enum Connection {
 pub struct Running {
     conn: Connection,
     bridge: Option<Bridge>,
+    ceiling: Option<NamedCeiling>,
+    _dir: Option<TempDir>,
 }
 
 #[derive(Default)]
@@ -84,23 +88,14 @@ pub struct Registry {
     servers: BTreeMap<String, Running>,
     suspended: BTreeSet<String>,
     failures: BTreeMap<String, String>,
-    host_env: Vec<(String, String)>,
-    tmp: Option<PathBuf>,
     helper: Option<PathBuf>,
 }
 
 impl Registry {
-    pub fn new(
-        grants: Vec<saddle_cap::McpGrant>,
-        entries: BTreeMap<String, McpEntry>,
-        host_env: Vec<(String, String)>,
-        tmp: Option<PathBuf>,
-    ) -> Self {
+    pub fn new(grants: Vec<saddle_cap::McpGrant>, entries: BTreeMap<String, McpEntry>) -> Self {
         Self {
             grants,
             entries,
-            host_env,
-            tmp,
             helper: env::current_exe().ok(),
             ..Self::default()
         }
@@ -142,7 +137,13 @@ impl Registry {
     }
 
     fn refresh(&mut self, server: &str, session: &mut Session) -> Result<()> {
-        let Some(Running { conn, bridge }) = self.servers.get_mut(server) else {
+        let Some(Running {
+            conn,
+            bridge,
+            ceiling,
+            ..
+        }) = self.servers.get_mut(server)
+        else {
             return Ok(());
         };
         let tools = match conn {
@@ -150,9 +151,15 @@ impl Registry {
                 if !client.stale() {
                     return Ok(());
                 }
+                let call = format!("mcp-{server}");
                 let mut service = || {
                     if let Some(bridge) = bridge.as_mut() {
-                        bridge.service(session);
+                        let _ = bridge.service_bounded(
+                            session,
+                            &Principal::Agent,
+                            Some(&call),
+                            ceiling.as_ref().map(NamedCeiling::as_ref),
+                        );
                     }
                 };
                 let tools = client.tools(&mut service)?;
@@ -179,22 +186,24 @@ impl Registry {
             .cloned()
             .ok_or_else(|| anyhow!("`{server}` has no [mcp.{server}] table in config.toml"))?;
         match entry.transport()? {
-            Transport::Stdio { command, args } => {
+            Transport::Stdio { .. } | Transport::Launch { .. } => {
                 let helper = self.helper.clone().context("locating the saddle binary")?;
-                let mut spec = lower::spec(session, &grant, &entry, command, args, &self.host_env)?;
-                let mut bridge = self
-                    .tmp
-                    .as_deref()
-                    .and_then(|dir| Bridge::start(dir, session.net_in_flight.clone()).ok());
-                if let Some(bridge) = &bridge {
-                    spec.net = Some(bridge.spec());
-                }
+                let prepared = lower::prepare(session, &grant, &entry)?;
+                let mut bridge = prepared.bridge;
+                let ceiling = prepared.ceiling;
                 let roots = host::roots(session);
-                let mut client = Client::start(server, &helper, &spec, entry.timeout(), roots)?;
+                let call = format!("mcp-{server}");
+                let mut client =
+                    Client::start(server, &helper, &prepared.spec, entry.timeout(), roots)?;
                 let tools = {
                     let mut service = || {
                         if let Some(bridge) = bridge.as_mut() {
-                            bridge.service(session);
+                            let _ = bridge.service_bounded(
+                                session,
+                                &Principal::Agent,
+                                Some(&call),
+                                ceiling.as_ref().map(NamedCeiling::as_ref),
+                            );
                         }
                     };
                     client.initialize(&mut service)?;
@@ -206,6 +215,8 @@ impl Registry {
                     Running {
                         conn: Connection::Stdio(client),
                         bridge,
+                        ceiling,
+                        _dir: prepared.dir,
                     },
                 );
             }
@@ -220,6 +231,8 @@ impl Registry {
                     Running {
                         conn: Connection::Http(client),
                         bridge: None,
+                        ceiling: None,
+                        _dir: None,
                     },
                 );
             }
@@ -361,9 +374,13 @@ impl Registry {
                 .iter()
                 .filter(|(_, (owner, tool))| owner == &grant.server && grant.allows(&tool.name))
                 .count();
+            let launched = entry
+                .and_then(|entry| entry.launch.as_deref())
+                .map(|profile| format!(" · profile {profile}"))
+                .unwrap_or_default();
             out.push(format!(
                 "{:<16} {exposure:<9} {state:<24} {granted} of {offered} offered tool(s) granted, \
-                 {} declared",
+                 {} declared{launched}",
                 grant.server,
                 self.loaded
                     .iter()
@@ -559,13 +576,26 @@ impl Registry {
             .servers
             .get_mut(&server)
             .ok_or_else(|| anyhow!("`{server}` is not running"))?;
-        let Running { conn, bridge } = running;
+        let Running {
+            conn,
+            bridge,
+            ceiling,
+            ..
+        } = running;
+        let call = format!("mcp-{server}");
         let outcome = (|| -> Result<ToolOutput> {
             Ok(match conn {
                 Connection::Stdio(client) => {
                     let mut service = || {
-                        if let Some(bridge) = bridge.as_mut() {
-                            denials.extend(bridge.service(session));
+                        if let Some(bridge) = bridge.as_mut()
+                            && let Ok(more) = bridge.service_bounded(
+                                session,
+                                &Principal::Agent,
+                                Some(&call),
+                                ceiling.as_ref().map(NamedCeiling::as_ref),
+                            )
+                        {
+                            denials.extend(more);
                         }
                     };
                     let (ok, text) = client.call(&tool.name, &input, &mut service)?;
@@ -645,12 +675,7 @@ mod tests {
                 ..McpEntry::default()
             },
         );
-        let mut registry = Registry::new(
-            vec![granted("scout", &["search"])],
-            entries,
-            Vec::new(),
-            None,
-        );
+        let mut registry = Registry::new(vec![granted("scout", &["search"])], entries);
         registry.attach("scout", Registry::tool("search"));
         assert_eq!(registry.declared().len(), 1, "declared while it is on");
 
@@ -687,12 +712,7 @@ mod tests {
                 ..McpEntry::default()
             },
         );
-        let mut registry = Registry::new(
-            vec![granted("scout", &["search", "rm_rf"])],
-            entries,
-            Vec::new(),
-            None,
-        );
+        let mut registry = Registry::new(vec![granted("scout", &["search", "rm_rf"])], entries);
         registry.attach("scout", Registry::tool("search"));
         registry.attach("scout", Registry::tool("rm_rf"));
 
@@ -737,8 +757,6 @@ mod tests {
                 granted("ghost", &["search"]),
             ],
             entries,
-            Vec::new(),
-            None,
         );
         registry.attach("front", Registry::tool("search"));
         registry.attach("front", Registry::tool("rm_rf"));
@@ -795,8 +813,6 @@ mod tests {
                 granted("off", &["search"]),
             ],
             entries,
-            Vec::new(),
-            None,
         );
         registry.attach("front", tool("search"));
         registry.attach("front", tool("fetch"));
@@ -827,12 +843,7 @@ mod tests {
 
     #[test]
     fn a_restored_declaration_is_checked_against_the_grant_again() {
-        let mut registry = Registry::new(
-            vec![granted("fake", &["search"])],
-            BTreeMap::new(),
-            Vec::new(),
-            None,
-        );
+        let mut registry = Registry::new(vec![granted("fake", &["search"])], BTreeMap::new());
         registry.restore(&[
             Registry::name("fake", "search"),
             Registry::name("fake", "rm_rf"),
@@ -861,8 +872,6 @@ mod tests {
         Registry::new(
             vec![granted("scout", &["search"]), granted("db", &["query"])],
             BTreeMap::new(),
-            Vec::new(),
-            None,
         )
     }
 

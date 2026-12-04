@@ -1,3 +1,5 @@
+#[cfg(target_arch = "wasm32")]
+use crate::guest::{arguments as parse_arguments, output_with_status, with_limits};
 use saddle_limits as budgets;
 use saddle_sdk::question::{Outcome, Reply, Selection};
 use serde::Deserialize;
@@ -210,43 +212,26 @@ impl Tool for Ask {
     }
 
     fn invoke(arguments: String) -> Output {
-        if let Err(text) = configure_limits() {
-            return Output {
-                text,
-                is_error: true,
-            };
-        }
-        let result = serde_json::from_str::<Arguments>(&arguments)
-            .map_err(|error| format!("invalid arguments: {error}"))
-            .and_then(|arguments| {
-                arguments.validate()?;
-                question::ask(&Question {
-                    question: arguments.question.clone(),
-                    choices: arguments
-                        .options
-                        .iter()
-                        .map(|choice| WireChoice {
-                            label: choice.label.clone(),
-                            description: choice.description.clone(),
-                            preview: choice.preview.clone(),
-                            recommended: choice.recommended,
-                        })
-                        .collect(),
-                    allow_other: arguments.allow_other,
-                    allow_note: arguments.allow_note,
-                })
-                .map(|outcome| arguments.answer(&outcome))
-            });
-        match result {
-            Ok((text, ok)) => Output {
-                text,
-                is_error: !ok,
-            },
-            Err(text) => Output {
-                text,
-                is_error: true,
-            },
-        }
+        output_with_status(with_limits(|| {
+            let arguments: Arguments = parse_arguments(&arguments)?;
+            arguments.validate()?;
+            question::ask(&Question {
+                question: arguments.question.clone(),
+                choices: arguments
+                    .options
+                    .iter()
+                    .map(|choice| WireChoice {
+                        label: choice.label.clone(),
+                        description: choice.description.clone(),
+                        preview: choice.preview.clone(),
+                        recommended: choice.recommended,
+                    })
+                    .collect(),
+                allow_other: arguments.allow_other,
+                allow_note: arguments.allow_note,
+            })
+            .map(|outcome| arguments.answer(&outcome))
+        }))
     }
 }
 

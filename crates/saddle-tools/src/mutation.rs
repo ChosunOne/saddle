@@ -1,3 +1,4 @@
+use memchr::memchr_iter;
 use saddle_limits as budgets;
 #[cfg(target_arch = "wasm32")]
 use saddle_sdk::configure_limits;
@@ -6,6 +7,7 @@ use saddle_sdk::failure_message;
 use saddle_sdk::{Change, Expectation};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 
 #[cfg(target_arch = "wasm32")]
 use saddle_sdk::{
@@ -76,13 +78,15 @@ struct PatchArguments {
 }
 
 fn hash(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
-fn submit(fs: &mut impl Filesystem, changes: &[Change]) -> Result<(), String> {
+fn submit(fs: &mut impl Filesystem, changes: &[Change], presentation: &str) -> Result<(), String> {
+    fs.present_diff(presentation)?;
     if changes.is_empty()
         || changes.len() > budgets::mutation_changes()
         || changes
@@ -114,18 +118,15 @@ pub fn write_with(arguments: &str, fs: &mut impl Filesystem) -> Result<String, S
         .map_err(|_| "write requires a UTF-8 preimage")?
         .unwrap_or_default();
     let presentation = diff::lines(&args.path, &before, &args.content);
-    fs.present_diff(&presentation)?;
-    submit(
-        fs,
-        &[Change {
-            path: args.path.clone(),
-            content: Some(args.content.into_bytes()),
-            expected,
-        }],
-    )?;
+    let changes = [Change {
+        path: args.path,
+        content: Some(args.content.into_bytes()),
+        expected,
+    }];
+    submit(fs, &changes, &presentation)?;
     Ok(format!(
         "wrote {} ({bytes} bytes, {lines} lines)",
-        args.path
+        changes[0].path
     ))
 }
 
@@ -140,30 +141,30 @@ pub fn edit_with(arguments: &str, fs: &mut impl Filesystem) -> Result<String, St
         return Err("mutation input file exceeds configured limit".into());
     }
     let text = String::from_utf8(bytes).map_err(|_| "edit requires UTF-8 text")?;
-    match text.matches(&args.old).count() {
-        0 => return Err(format!("{}: old does not occur", args.path)),
-        1 => {}
-        n => {
-            return Err(format!(
-                "{}: old occurs {n} times; include more context",
-                args.path
-            ));
-        }
+    let mut matches = text.match_indices(&args.old);
+    let Some((at, _)) = matches.next() else {
+        return Err(format!("{}: old does not occur", args.path));
+    };
+    if matches.next().is_some() {
+        let n = matches.count() + 2;
+        return Err(format!(
+            "{}: old occurs {n} times; include more context",
+            args.path
+        ));
     }
-    let at = text.find(&args.old).ok_or("old does not occur")?;
-    let line = text[..at].bytes().filter(|byte| *byte == b'\n').count() + 1;
-    let updated = text.replacen(&args.old, &args.new, 1);
+    let line = memchr_iter(b'\n', &text.as_bytes()[..at]).count() + 1;
+    let mut updated = String::with_capacity(text.len() - args.old.len() + args.new.len());
+    updated.push_str(&text[..at]);
+    updated.push_str(&args.new);
+    updated.push_str(&text[at + args.old.len()..]);
     let presentation = diff::lines(&args.path, &text, &updated);
-    fs.present_diff(&presentation)?;
-    submit(
-        fs,
-        &[Change {
-            path: args.path.clone(),
-            content: Some(updated.into_bytes()),
-            expected: Expectation::Sha256(hash(text.as_bytes())),
-        }],
-    )?;
-    Ok(format!("edited {} at line {line}", args.path))
+    let changes = [Change {
+        path: args.path,
+        content: Some(updated.into_bytes()),
+        expected: Expectation::Sha256(hash(text.as_bytes())),
+    }];
+    submit(fs, &changes, &presentation)?;
+    Ok(format!("edited {} at line {line}", changes[0].path))
 }
 
 pub fn patch_with(arguments: &str, fs: &mut impl Filesystem) -> Result<String, String> {
@@ -211,12 +212,21 @@ pub fn patch_with(arguments: &str, fs: &mut impl Filesystem) -> Result<String, S
                     return Err("mutation input file exceeds configured limit".into());
                 }
                 let text = String::from_utf8(bytes).map_err(|_| "patch requires UTF-8 text")?;
-                let updated = patch::apply(&text, &hunks)
-                    .map_err(|error| format!("{path}: {error}; nothing was written"))?;
+                let updated = if hunks.is_empty() {
+                    None
+                } else {
+                    Some(
+                        patch::apply(&text, &hunks)
+                            .map_err(|error| format!("{path}: {error}; nothing was written"))?,
+                    )
+                };
                 let expected = Expectation::Sha256(hash(text.as_bytes()));
-                if presentation.len() < budgets::diff_present_bytes() {
-                    presentation.push_str(&diff::lines(&path, &text, &updated));
+                if presentation.len() < budgets::diff_present_bytes()
+                    && let Some(updated) = &updated
+                {
+                    presentation.push_str(&diff::lines(&path, &text, updated));
                 }
+                let content = Some(updated.unwrap_or(text).into_bytes());
                 if let Some(destination) = destination {
                     report.push(format!("moved {path} to {destination}"));
                     changes.push(Change {
@@ -226,14 +236,14 @@ pub fn patch_with(arguments: &str, fs: &mut impl Filesystem) -> Result<String, S
                     });
                     changes.push(Change {
                         path: destination,
-                        content: Some(updated.into_bytes()),
+                        content,
                         expected: Expectation::Missing,
                     });
                 } else {
                     report.push(format!("updated {path}"));
                     changes.push(Change {
                         path,
-                        content: Some(updated.into_bytes()),
+                        content,
                         expected,
                     });
                 }
@@ -245,8 +255,7 @@ pub fn patch_with(arguments: &str, fs: &mut impl Filesystem) -> Result<String, S
         end -= 1;
     }
     presentation.truncate(end);
-    fs.present_diff(&presentation)?;
-    submit(fs, &changes)?;
+    submit(fs, &changes, &presentation)?;
     Ok(report.join(", "))
 }
 
@@ -380,5 +389,86 @@ mod tests {
         let args = json!({"patch":"*** Add File: first\n+ok\n*** Add File: denied\n+bad\n"});
         assert!(patch_with(&args.to_string(), &mut fs).is_err());
         assert!(!fs.files.contains_key("first"));
+    }
+
+    #[test]
+    fn generated_edit_plans_match_non_overlapping_string_replacements() {
+        let old = "éé";
+        let new = "🙂\nx";
+        for left in 0..=4 {
+            for right in 0..=5 {
+                let text = format!("{}\r\n{}!", "é".repeat(left), "é".repeat(right));
+                let args = json!({"path":"file", "old":old, "new":new}).to_string();
+                let mut fs = Memory::default();
+                fs.files.insert("file".into(), text.as_bytes().to_vec());
+                let actual = edit_with(&args, &mut fs);
+                let matches = text.matches(old).count();
+                if matches == 1 {
+                    let line = if left >= 2 { 1 } else { 2 };
+                    assert_eq!(actual.unwrap(), format!("edited file at line {line}"));
+                    assert_eq!(fs.files["file"], text.replacen(old, new, 1).as_bytes());
+                } else {
+                    let msg = if matches == 0 {
+                        "file: old does not occur".into()
+                    } else {
+                        format!("file: old occurs {matches} times; include more context")
+                    };
+                    assert_eq!(actual.unwrap_err(), msg);
+                    assert_eq!(fs.files["file"], text.as_bytes());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pure_moves_preserve_bytes_and_stage_before_effects() {
+        struct Trace {
+            bytes: Vec<u8>,
+            presented: bool,
+            refuse: bool,
+        }
+        impl Filesystem for Trace {
+            fn read_optional(&mut self, path: &str) -> Result<Option<Vec<u8>>, String> {
+                assert_eq!(path, "a");
+                Ok(Some(self.bytes.clone()))
+            }
+            fn present_diff(&mut self, text: &str) -> Result<(), String> {
+                assert_eq!(text, "");
+                self.presented = true;
+                if self.refuse {
+                    Err("presentation denied".into())
+                } else {
+                    Ok(())
+                }
+            }
+            fn apply(&mut self, changes: &[Change]) -> Result<(), String> {
+                assert!(self.presented && !self.refuse);
+                assert_eq!(changes.len(), 2);
+                assert_eq!(changes[0].path, "a");
+                assert!(
+                    matches!(&changes[0].expected, Expectation::Sha256(actual) if actual == &hash(&self.bytes))
+                );
+                assert!(changes[0].content.is_none());
+                assert_eq!(changes[1].path, "b");
+                assert!(matches!(changes[1].expected, Expectation::Missing));
+                assert_eq!(changes[1].content.as_deref(), Some(self.bytes.as_slice()));
+                Ok(())
+            }
+        }
+        let args = json!({"patch":"*** Update File: a\n*** Move to: b"}).to_string();
+        for text in ["", "α\r\nβ\r", "α\r\nβ\n"] {
+            let mut fs = Trace {
+                bytes: text.as_bytes().to_vec(),
+                presented: false,
+                refuse: true,
+            };
+            assert_eq!(
+                patch_with(&args, &mut fs).unwrap_err(),
+                "presentation denied"
+            );
+            fs.presented = false;
+            fs.refuse = false;
+            assert_eq!(patch_with(&args, &mut fs).unwrap(), "moved a to b");
+        }
     }
 }

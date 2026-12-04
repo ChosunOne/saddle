@@ -1,3 +1,6 @@
+use crate::guest::arguments as parse_arguments;
+#[cfg(target_arch = "wasm32")]
+use crate::guest::output;
 use serde_json::Value;
 
 #[cfg(target_arch = "wasm32")]
@@ -11,8 +14,7 @@ use serde_json::json;
 pub struct SaddleCheck;
 
 fn run(arguments: &str, check: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
-    let value: Value =
-        serde_json::from_str(arguments).map_err(|error| format!("invalid arguments: {error}"))?;
+    let value: Value = parse_arguments(arguments)?;
     if !value.as_object().is_some_and(|fields| fields.is_empty()) {
         return Err("saddle_check expects an empty object".into());
     }
@@ -34,16 +36,7 @@ impl Tool for SaddleCheck {
     }
 
     fn invoke(arguments: String) -> Output {
-        match run(&arguments, check) {
-            Ok(text) => Output {
-                text,
-                is_error: false,
-            },
-            Err(text) => Output {
-                text,
-                is_error: true,
-            },
-        }
+        output(run(&arguments, check))
     }
 }
 

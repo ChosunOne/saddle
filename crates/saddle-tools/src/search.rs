@@ -8,9 +8,12 @@ use saddle_sdk::configure_limits;
 use saddle_sdk::failure_message;
 use saddle_sdk::{DirectoryPage, EntryKind};
 use serde::Deserialize;
+use std::fmt::Write as _;
+
+use crate::listing::{valid_entry, valid_page};
 
 #[cfg(target_arch = "wasm32")]
-use crate::normalize_path;
+use crate::normalize_path_value;
 use crate::workspace;
 #[cfg(target_arch = "wasm32")]
 use saddle_sdk::{Definition, FilePath, Output, Tool, label_root, read_directory, read_range};
@@ -64,7 +67,11 @@ impl Filesystem for HostFilesystem {
             if chunk.bytes.len() > limit as usize || (chunk.bytes.is_empty() && !chunk.eof) {
                 return Err("invalid reply from range service".into());
             }
-            bytes.extend_from_slice(&chunk.bytes);
+            if bytes.is_empty() {
+                bytes = chunk.bytes;
+            } else {
+                bytes.extend_from_slice(&chunk.bytes);
+            }
             if chunk.eof {
                 return Ok(FileRead::Bytes(bytes));
             }
@@ -154,9 +161,7 @@ impl Tool for Grep {
 
 #[cfg(target_arch = "wasm32")]
 fn normalize_search_path(arguments: &str) -> Result<String, String> {
-    let arguments = normalize_path(arguments, Some("."))?;
-    let mut value: Value =
-        serde_json::from_str(&arguments).map_err(|error| format!("invalid arguments: {error}"))?;
+    let mut value = normalize_path_value(arguments, Some("."))?;
     let root = value
         .get("root")
         .and_then(Value::as_str)
@@ -288,7 +293,7 @@ fn walk<F: Filesystem>(
         queued_bytes -= directory.len();
         ignores(fs, root, &directory, &mut rules, &mut ignore_bytes)?;
         let mut after = String::new();
-        let mut children = Vec::new();
+        let siblings = stack.len();
         let mut child_bytes = 0;
         let mut observed_skips = 0;
         loop {
@@ -300,9 +305,7 @@ fn walk<F: Filesystem>(
                     break;
                 }
             };
-            if page.entries.len() > budgets::directory_page_entries()
-                || (page.more && page.entries.is_empty())
-            {
+            if !valid_page(&page) {
                 return Err("invalid directory page".into());
             }
             result.skipped = result
@@ -310,11 +313,7 @@ fn walk<F: Filesystem>(
                 .saturating_add(page.skipped.saturating_sub(observed_skips));
             observed_skips = observed_skips.max(page.skipped);
             for entry in page.entries {
-                if entry.name <= after
-                    || entry.name.contains(['/', '\0'])
-                    || matches!(entry.name.as_str(), "." | "..")
-                    || entry.name.len() > budgets::directory_name_bytes()
-                {
+                if !valid_entry(&entry.name, &after) {
                     return Err("invalid directory cursor or entry".into());
                 }
                 after = entry.name;
@@ -332,14 +331,14 @@ fn walk<F: Filesystem>(
                     continue;
                 }
                 if is_dir {
-                    if stack.len() + children.len() >= budgets::search_pending()
+                    if stack.len() >= budgets::search_pending()
                         || queued_bytes + child_bytes + path.len() > budgets::search_path_bytes()
                     {
                         result.tree_limit = true;
                         return Ok(result);
                     }
                     child_bytes += path.len();
-                    children.push(path);
+                    stack.push(path);
                 } else if !visit(fs, &path)? {
                     result.result_limit = true;
                     return Ok(result);
@@ -350,7 +349,7 @@ fn walk<F: Filesystem>(
             }
         }
         queued_bytes += child_bytes;
-        stack.extend(children.into_iter().rev());
+        stack[siblings..].reverse();
     }
     Ok(result)
 }
@@ -418,6 +417,7 @@ pub fn grep_with<F: Filesystem>(arguments: &str, fs: &mut F) -> Result<String, S
     let mut text = String::new();
     let mut count = 0;
     let mut files = 0;
+    let mut row = String::new();
     let mut inspect =
         |fs: &mut F, path: &str, contents: Option<FileRead>| -> Result<bool, String> {
             if filter
@@ -441,7 +441,7 @@ pub fn grep_with<F: Filesystem>(arguments: &str, fs: &mut F) -> Result<String, S
             let Ok(contents) = String::from_utf8(bytes) else {
                 return Ok(true);
             };
-            let mut matched = false;
+            let mut display_path = None;
             for (number, line) in contents.lines().enumerate() {
                 if !regex.is_match(line) {
                     continue;
@@ -452,9 +452,12 @@ pub fn grep_with<F: Filesystem>(arguments: &str, fs: &mut F) -> Result<String, S
                     end -= 1;
                 }
                 let suffix = if end < line.len() { "…" } else { "" };
-                let row = format!(
-                    "{}:{}: {}{suffix}",
-                    shown(&args.root, path, args.display_root.as_deref()),
+                let display_path = display_path
+                    .get_or_insert_with(|| shown(&args.root, path, args.display_root.as_deref()));
+                row.clear();
+                let _ = write!(
+                    row,
+                    "{display_path}:{}: {}{suffix}",
                     number + 1,
                     &line[..end]
                 );
@@ -468,9 +471,8 @@ pub fn grep_with<F: Filesystem>(arguments: &str, fs: &mut F) -> Result<String, S
                 }
                 text.push_str(&row);
                 count += 1;
-                matched = true;
             }
-            files += usize::from(matched);
+            files += usize::from(display_path.is_some());
             Ok(true)
         };
     let direct = if start.is_empty() {
@@ -691,5 +693,53 @@ mod tests {
                 .unwrap_err()
                 .contains("ignore file exceeds")
         );
+    }
+
+    #[test]
+    fn generated_trees_keep_lexical_depth_first_order_and_exact_grep_rows() {
+        for width in 1..=8 {
+            let mut fs = Memory::default();
+            fs.put(".ignore", "blocked/\n");
+            fs.put("blocked/never.txt", "hit");
+            let mut expected_find = Vec::new();
+            let mut expected_grep = Vec::new();
+            let mut files = 0;
+            for i in (0..width).rev() {
+                for j in (0..3).rev() {
+                    fs.put(
+                        &format!("d{i}/n{j}/file.txt"),
+                        "miss\r\nhit 🌱  \r\nmiss\nhité\n",
+                    );
+                }
+            }
+            for i in 0..width {
+                for j in 0..3 {
+                    let path = format!("/project/d{i}/n{j}/file.txt");
+                    expected_grep.push(format!("{path}:2: hit …"));
+                    expected_grep.push(format!("{path}:4: hité"));
+                    expected_find.push(path);
+                    files += 1;
+                }
+            }
+            expected_grep.push(format!("({} matches in {files} files)", files * 2));
+            let limits = budgets::Budgets {
+                grep_line_bytes: 5,
+                ..budgets::Budgets::default()
+            };
+            budgets::using(&limits, || {
+                let find = find_with(
+                    r#"{"pattern":"*.txt","__display-root":"/project/"}"#,
+                    &mut fs,
+                )
+                .unwrap();
+                assert_eq!(find, expected_find.join("\n"));
+                let grep = grep_with(
+                    r#"{"pattern":"^hit","__display-root":"/project/"}"#,
+                    &mut fs,
+                )
+                .unwrap();
+                assert_eq!(grep, expected_grep.join("\n"));
+            });
+        }
     }
 }

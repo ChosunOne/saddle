@@ -371,33 +371,6 @@ impl Bridge {
         }
     }
 
-    pub fn service(&mut self, session: &mut Session) -> Vec<String> {
-        while let Ok(ask) = self.asks.try_recv() {
-            match ask {
-                Ask::Decide { net, reply } => {
-                    let _ = reply.send(decide(session, &net));
-                }
-                Ask::UnixConnect { reply, .. } => {
-                    let _ = reply.send(Err(
-                        "unix socket tunnels require a named launch proxy".into()
-                    ));
-                }
-            }
-        }
-        let denials: Vec<_> = self.denials.try_iter().collect();
-        for (scope, why) in &denials {
-            let _ = session.audit.event(
-                Kind::Decision,
-                Some(&Principal::Agent),
-                Some(*scope),
-                Some(false),
-                json!({ "via": "exec" }),
-                why,
-            );
-        }
-        denials.into_iter().map(|(_, why)| why).collect()
-    }
-
     pub fn service_as(
         &mut self,
         session: &mut Session,
@@ -606,38 +579,6 @@ fn decide_unix(
     })
 }
 
-fn decide(session: &mut Session, net: &Net) -> Result<Vec<SocketAddr>, String> {
-    let who = Principal::Agent;
-    let target = Target {
-        scheme: net.scheme.clone(),
-        host: net.host.clone(),
-        port: net.port,
-        path: net.path.clone(),
-    };
-    if !session.net_names_host(&who, &target.host)
-        && let Some(why) = fetch::local(&target)
-    {
-        return Err(why);
-    }
-    let d = session
-        .decide(
-            &who,
-            &Request::Net {
-                method: &net.method,
-                scheme: &net.scheme,
-                host: &net.host,
-                port: net.port,
-                path: &net.path,
-                headers: &net.headers,
-            },
-        )
-        .map_err(|e| format!("{e:#}"))?;
-    if !d.allow {
-        return Err(d.explanation);
-    }
-    resolve(session, &net.host, net.port)
-}
-
 fn decide_as(
     session: &mut Session,
     who: &Principal,
@@ -683,10 +624,6 @@ fn decide_as(
         return Ok(Err(decision.explanation));
     }
     Ok(resolve_as(session, who, &net.host, net.port))
-}
-
-fn resolve(session: &mut Session, host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
-    resolve_as(session, &Principal::Agent, host, port)
 }
 
 fn resolve_as(

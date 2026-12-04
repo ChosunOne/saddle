@@ -1,7 +1,6 @@
+use crate::guest::{arguments as parse_arguments, output_with_status, with_limits};
 use saddle_limits as budgets;
-use saddle_sdk::{
-    Definition, ExecReply, Launch, Output, Tool, configure_limits, run_binary_with_options,
-};
+use saddle_sdk::{Definition, ExecReply, Launch, Output, Tool, run_binary_with_options};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -28,9 +27,8 @@ impl Tool for RunBinary {
     }
 
     fn invoke(arguments: String) -> Output {
-        let result = configure_limits().and_then(|()| {
-            let args: Arguments = serde_json::from_str(&arguments)
-                .map_err(|error| format!("invalid arguments: {error}"))?;
+        output_with_status(with_limits(|| {
+            let args: Arguments = parse_arguments(&arguments)?;
             run_binary_with_options(
                 &Launch {
                     profile: args.profile,
@@ -51,16 +49,6 @@ impl Tool for RunBinary {
                     denials: reply.denials,
                 })
             })
-        });
-        match result {
-            Ok((text, ok)) => Output {
-                text,
-                is_error: !ok,
-            },
-            Err(text) => Output {
-                text,
-                is_error: true,
-            },
-        }
+        }))
     }
 }

@@ -242,9 +242,6 @@ fn decide_http(buf: &[u8], mode: Mode, peer: &mut dyn Peer) -> io::Result<Step> 
             end,
         } => {
             let headers = head::header_names(&rewritten);
-            // The read that finished the head may have carried part of the
-            // body with it. The upstream is waiting for that under the
-            // request's content-length, so it is relayed before the copy.
             let mut first = rewritten;
             first.extend_from_slice(&buf[end..]);
             permit(&method_of(buf), &target, &headers, first, peer)

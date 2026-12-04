@@ -12,7 +12,10 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use saddle_cap::policy::valid_launch_profile_name;
 use serde::Deserialize;
+
+use crate::provider::CLAUDE_CODE;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -33,6 +36,8 @@ pub struct McpEntry {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub cwd: Option<String>,
+    #[serde(default)]
+    pub launch: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
@@ -110,6 +115,10 @@ pub enum Transport<'a> {
         command: &'a str,
         args: &'a [String],
     },
+    Launch {
+        profile: &'a str,
+        args: &'a [String],
+    },
     Http {
         url: &'a str,
     },
@@ -132,14 +141,22 @@ impl McpEntry {
     }
 
     pub fn transport(&self) -> Result<Transport<'_>> {
-        match (&self.command, &self.url) {
-            (Some(command), None) => Ok(Transport::Stdio {
+        match (&self.command, &self.url, &self.launch) {
+            (Some(command), None, None) => Ok(Transport::Stdio {
                 command,
                 args: &self.args,
             }),
-            (None, Some(url)) => Ok(Transport::Http { url }),
-            (Some(_), Some(_)) => bail!("names both a `command` and a `url`"),
-            (None, None) => bail!("names neither a `command` nor a `url`"),
+            (None, None, Some(profile)) => Ok(Transport::Launch {
+                profile,
+                args: &self.args,
+            }),
+            (None, Some(url), None) => Ok(Transport::Http { url }),
+            (Some(_), Some(_), _) => bail!("names both a `command` and a `url`"),
+            (Some(_), None, Some(_)) => bail!(
+                "names both a `command` and a `launch`: a launch profile supplies the executable"
+            ),
+            (None, Some(_), Some(_)) => bail!("names both a `url` and a `launch`"),
+            (None, None, None) => bail!("names none of a `command`, a `url` and a `launch`"),
         }
     }
 
@@ -148,6 +165,27 @@ impl McpEntry {
             Transport::Stdio { command, .. } => {
                 if command.trim().is_empty() {
                     bail!("`command` is empty");
+                }
+            }
+            Transport::Launch { profile, .. } => {
+                let name = profile.trim();
+                if name.is_empty() {
+                    bail!("`launch` is empty");
+                }
+                if !valid_launch_profile_name(name) {
+                    bail!(
+                        "`launch` names {name:?}, which is not a profile name: use 1-64 letters, \
+                         digits, `-` or `_`"
+                    );
+                }
+                if name == CLAUDE_CODE {
+                    bail!("`launch = \"{name}\"` is reserved for provider turns");
+                }
+                if self.cwd.is_some() {
+                    bail!(
+                        "`cwd` comes from the launch profile: a profile that claims the workspace \
+                         starts there, and a host launch starts in a private directory"
+                    );
                 }
             }
             Transport::Http { url } => {
@@ -241,6 +279,39 @@ cwd = "."
             }
         );
         assert_eq!(entry.env["BOARD"], "jobs");
+    }
+
+    #[test]
+    fn a_stdio_server_may_be_a_protected_launch_profile_instead_of_a_command() {
+        let table = valid_table(
+            r#"
+[dev]
+launch = "dev-server"
+args = ["--port", "8787"]
+env = { PORT = "8787" }
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            table["dev"].transport().unwrap(),
+            Transport::Launch {
+                profile: "dev-server",
+                args: &["--port".to_owned(), "8787".to_owned()],
+            }
+        );
+        for body in [
+            "launch = \"dev\"\ncommand = \"npx\"".to_owned(),
+            "launch = \"dev\"\nurl = \"https://x.example/mcp\"".to_owned(),
+            "url = \"https://x.example/mcp\"\nlaunch = \"dev\"".to_owned(),
+            "launch = \"  \"".to_owned(),
+            "launch = \"dev server\"".to_owned(),
+            "launch = \"claude-code\"".to_owned(),
+            "launch = \"dev\"\ncwd = \".\"".to_owned(),
+        ] {
+            let text = format!("[dev]\n{body}\n");
+            let err = format!("{:#}", valid_table(&text).unwrap_err());
+            assert!(err.contains("mcp.dev"), "{body}: {err}");
+        }
     }
 
     #[test]

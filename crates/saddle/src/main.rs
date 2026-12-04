@@ -54,19 +54,20 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
+use saddle_cap::Principal;
 use saddle_cap::policy::McpGrant;
-use saddle_cap::{Principal, RootName};
 
 use crate::agent::{Agent, End};
 use crate::config::UserConfig;
 use crate::mcp::stdio::Client;
 use crate::mcp::{McpEntry, Transport};
-use crate::net::bridge::Bridge;
+use crate::net::bridge::{Bridge, NamedCeiling};
 use crate::plugins::HostFailure;
 use crate::provider::Provider;
 use crate::session::{PrivateTmp, Session, Setup, session_id};
 use crate::term::Terminal;
 use crate::tools::{ToolOutput, timeout};
+use tempfile::TempDir;
 
 #[derive(Parser)]
 #[command(
@@ -1558,7 +1559,7 @@ fn mcp_auth(
     };
     let url = match entry.transport()? {
         Transport::Http { url } => url.to_owned(),
-        Transport::Stdio { .. } => {
+        Transport::Stdio { .. } | Transport::Launch { .. } => {
             session.close()?;
             bail!("`{server}` is a stdio server: it needs no sign-in");
         }
@@ -1630,13 +1631,7 @@ fn mcp_call(
         session.close()?;
         bail!("`{server}` has no [mcp.{server}] table in config.toml");
     }
-    let tmp = session.roots().get(&RootName::tmp()).map(Path::to_path_buf);
-    let mut registry = mcp::registry::Registry::new(
-        agent.mcp.clone(),
-        user.mcp.clone(),
-        session.host_env.clone(),
-        tmp,
-    );
+    let mut registry = mcp::registry::Registry::new(agent.mcp.clone(), user.mcp.clone());
     let key = format!("mcp__{server}__{tool}");
     let out = match timeout::parse(&arguments) {
         Err(why) => {
@@ -1699,8 +1694,6 @@ fn mcp_list(
         return Ok(ExitCode::SUCCESS);
     }
     let helper = env::current_exe().context("locating the saddle binary")?;
-    let tmp = session.roots().get(&RootName::tmp()).map(Path::to_path_buf);
-    let host_env = session.host_env.clone();
     let mut failed = false;
     for grant in &agent.mcp {
         let Some(entry) = user.mcp.get(&grant.server) else {
@@ -1711,21 +1704,13 @@ fn mcp_list(
             failed = true;
             continue;
         };
-        let stdio = match entry.transport() {
-            Ok(Transport::Stdio { command, args }) => Some((command.to_owned(), args.to_vec())),
-            Ok(Transport::Http { .. }) => None,
-            Err(e) => {
-                println!("{}  {e:#}", grant.server);
-                failed = true;
-                continue;
-            }
-        };
-        let one = OneServer {
-            helper: &helper,
-            tmp: tmp.as_deref(),
-            host_env: &host_env,
-        };
-        match one.list(&mut session, grant, entry, stdio.as_ref()) {
+        if let Err(e) = entry.transport() {
+            println!("{}  {e:#}", grant.server);
+            failed = true;
+            continue;
+        }
+        let one = OneServer { helper: &helper };
+        match one.list(&mut session, grant, entry) {
             Ok(lines) => {
                 for line in lines {
                     println!("{line}");
@@ -1747,45 +1732,39 @@ fn mcp_list(
 
 struct OneServer<'a> {
     helper: &'a Path,
-    tmp: Option<&'a Path>,
-    host_env: &'a [(String, String)],
+}
+
+struct Stdio {
+    client: Box<Client>,
+    bridge: Option<Bridge>,
+    ceiling: Option<NamedCeiling>,
+    dir: Option<TempDir>,
 }
 
 enum Opened {
-    Stdio(Box<Client>, Option<Bridge>),
+    Stdio(Box<Stdio>),
     Http(Box<mcp::http::Client>),
 }
 
 impl OneServer<'_> {
-    fn open(
-        &self,
-        session: &mut Session,
-        grant: &McpGrant,
-        entry: &McpEntry,
-        stdio: Option<&(String, Vec<String>)>,
-    ) -> Result<Opened> {
-        match (entry.transport()?, stdio) {
-            (Transport::Stdio { command, args }, Some(_)) => {
-                let mut spec =
-                    mcp::lower::spec(session, grant, entry, command, args, self.host_env)?;
-                let bridge = self
-                    .tmp
-                    .and_then(|dir| Bridge::start(dir, session.net_in_flight.clone()).ok());
-                if let Some(bridge) = &bridge {
-                    spec.net = Some(bridge.spec());
-                }
-                Ok(Opened::Stdio(
-                    Box::new(Client::start(
+    fn open(&self, session: &mut Session, grant: &McpGrant, entry: &McpEntry) -> Result<Opened> {
+        match entry.transport()? {
+            Transport::Stdio { .. } | Transport::Launch { .. } => {
+                let prepared = mcp::lower::prepare(session, grant, entry)?;
+                Ok(Opened::Stdio(Box::new(Stdio {
+                    client: Box::new(Client::start(
                         &grant.server,
                         self.helper,
-                        &spec,
+                        &prepared.spec,
                         entry.timeout(),
                         mcp::host::roots(session),
                     )?),
-                    bridge,
-                ))
+                    bridge: prepared.bridge,
+                    ceiling: prepared.ceiling,
+                    dir: prepared.dir,
+                })))
             }
-            (Transport::Http { url }, _) => {
+            Transport::Http { url } => {
                 let reach = mcp::lower::net_reach(session, grant)?;
                 Ok(Opened::Http(Box::new(mcp::http::Client::start(
                     &grant.server,
@@ -1793,9 +1772,6 @@ impl OneServer<'_> {
                     reach,
                     entry.timeout(),
                 )?)))
-            }
-            (Transport::Stdio { .. }, None) => {
-                bail!("`{}` is a stdio server with no command", grant.server)
             }
         }
     }
@@ -1805,14 +1781,27 @@ impl OneServer<'_> {
         session: &mut Session,
         grant: &McpGrant,
         entry: &McpEntry,
-        stdio: Option<&(String, Vec<String>)>,
     ) -> Result<Vec<String>> {
         let mut denials: Vec<String> = Vec::new();
-        let tools = match self.open(session, grant, entry, stdio)? {
-            Opened::Stdio(mut client, mut bridge) => {
+        let tools = match self.open(session, grant, entry)? {
+            Opened::Stdio(stdio) => {
+                let Stdio {
+                    mut client,
+                    mut bridge,
+                    ceiling,
+                    dir: _dir,
+                } = *stdio;
+                let call = format!("mcp-{}", grant.server);
                 let mut service = || {
-                    if let Some(bridge) = bridge.as_mut() {
-                        denials.extend(bridge.service(session));
+                    if let Some(bridge) = bridge.as_mut()
+                        && let Ok(more) = bridge.service_bounded(
+                            session,
+                            &Principal::Agent,
+                            Some(&call),
+                            ceiling.as_ref().map(NamedCeiling::as_ref),
+                        )
+                    {
+                        denials.extend(more);
                     }
                 };
                 client.initialize(&mut service)?;
@@ -1825,8 +1814,21 @@ impl OneServer<'_> {
                 client.tools(session)?
             }
         };
+        let launched = match (entry.transport(), &entry.launch) {
+            (Ok(Transport::Launch { profile, .. }), Some(_)) => {
+                let profile = profile.trim();
+                match session.setup.launch_profiles.get(profile) {
+                    Some(resolved) if resolved.host_execution => {
+                        format!("  profile {profile} (host)")
+                    }
+                    Some(_) => format!("  profile {profile} (sandbox)"),
+                    None => format!("  profile {profile} (undefined)"),
+                }
+            }
+            _ => String::new(),
+        };
         let mut out = vec![format!(
-            "{}  {} tool(s)  {}",
+            "{}  {} tool(s)  {}{launched}",
             grant.server,
             tools.len(),
             exposure(entry)

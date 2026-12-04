@@ -1,5 +1,5 @@
 #[derive(Debug)]
-pub enum Op {
+pub enum Op<'a> {
     Add {
         path: String,
         text: String,
@@ -10,17 +10,17 @@ pub enum Op {
     Update {
         path: String,
         destination: Option<String>,
-        hunks: Vec<Hunk>,
+        hunks: Vec<Hunk<'a>>,
     },
 }
 #[derive(Debug, Default)]
-pub struct Hunk {
-    at: String,
-    old: Vec<String>,
-    new: Vec<String>,
+pub struct Hunk<'a> {
+    at: &'a str,
+    old: Vec<&'a str>,
+    new: Vec<&'a str>,
 }
 
-pub fn parse(text: &str) -> Result<Vec<Op>, String> {
+pub fn parse(text: &str) -> Result<Vec<Op<'_>>, String> {
     let mut lines = text.lines().peekable();
     let mut ops = Vec::new();
     while let Some(line) = lines.next() {
@@ -32,16 +32,13 @@ pub fn parse(text: &str) -> Result<Vec<Op>, String> {
             break;
         }
         if let Some(path) = line.strip_prefix("*** Add File:") {
-            let mut body = Vec::new();
+            let mut text = String::new();
             while let Some(line) = lines.peek() {
                 if line.starts_with("*** ") {
                     break;
                 }
                 let line = lines.next().unwrap_or_default();
-                body.push(line.strip_prefix('+').unwrap_or(line));
-            }
-            let mut text = body.join("\n");
-            if !body.is_empty() {
+                text.push_str(line.strip_prefix('+').unwrap_or(line));
                 text.push('\n');
             }
             ops.push(Op::Add {
@@ -54,7 +51,7 @@ pub fn parse(text: &str) -> Result<Vec<Op>, String> {
             });
         } else if let Some(path) = line.strip_prefix("*** Update File:") {
             let mut destination = None;
-            let mut hunks: Vec<Hunk> = Vec::new();
+            let mut hunks: Vec<Hunk<'_>> = Vec::new();
             while let Some(line) = lines.peek() {
                 let line = line.trim_end();
                 if line.starts_with("*** ") && !line.starts_with("*** Move to:") {
@@ -68,7 +65,7 @@ pub fn parse(text: &str) -> Result<Vec<Op>, String> {
                     destination = Some(to.trim().into());
                 } else if line.starts_with("@@") {
                     hunks.push(Hunk {
-                        at: line.into(),
+                        at: line,
                         ..Hunk::default()
                     });
                 } else {
@@ -83,13 +80,13 @@ pub fn parse(text: &str) -> Result<Vec<Op>, String> {
                     }
                     let hunk = hunks.last_mut().ok_or("missing patch hunk")?;
                     if let Some(line) = line.strip_prefix('+') {
-                        hunk.new.push(line.into());
+                        hunk.new.push(line);
                     } else if let Some(line) = line.strip_prefix('-') {
-                        hunk.old.push(line.into());
+                        hunk.old.push(line);
                     } else {
                         let line = line.strip_prefix(' ').unwrap_or(line);
-                        hunk.old.push(line.into());
-                        hunk.new.push(line.into());
+                        hunk.old.push(line);
+                        hunk.new.push(line);
                     }
                 }
             }
@@ -117,31 +114,61 @@ pub fn parse(text: &str) -> Result<Vec<Op>, String> {
     Ok(ops)
 }
 
-pub fn apply(text: &str, hunks: &[Hunk]) -> Result<String, String> {
+fn occurrences(lines: &[&str], pattern: &[&str]) -> (usize, usize) {
+    if pattern.is_empty() || pattern.len() > lines.len() {
+        return (0, 0);
+    }
+    let mut count = 0;
+    let mut at = 0;
+    if let [only] = pattern {
+        for (i, line) in lines.iter().enumerate() {
+            if line == only {
+                count += 1;
+                at = i;
+            }
+        }
+        return (count, at);
+    }
+
+    let mut fallback = vec![0; pattern.len()];
+    let mut matched = 0;
+    for i in 1..pattern.len() {
+        while matched != 0 && pattern[matched] != pattern[i] {
+            matched = fallback[matched - 1];
+        }
+        matched += usize::from(pattern[matched] == pattern[i]);
+        fallback[i] = matched;
+    }
+    matched = 0;
+    for (i, line) in lines.iter().enumerate() {
+        while matched != 0 && pattern[matched] != *line {
+            matched = fallback[matched - 1];
+        }
+        matched += usize::from(pattern[matched] == *line);
+        if matched == pattern.len() {
+            count += 1;
+            at = i + 1 - matched;
+            matched = fallback[matched - 1];
+        }
+    }
+    (count, at)
+}
+
+pub fn apply(text: &str, hunks: &[Hunk<'_>]) -> Result<String, String> {
     if hunks.is_empty() {
         return Ok(text.into());
     }
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let mut lines: Vec<&str> = text.lines().collect();
     let trailing = text.ends_with('\n') || text.is_empty();
     for hunk in hunks {
-        let places: Vec<usize> = if hunk.old.is_empty() || hunk.old.len() > lines.len() {
-            Vec::new()
-        } else {
-            lines
-                .windows(hunk.old.len())
-                .enumerate()
-                .filter_map(|(i, window)| (window == hunk.old).then_some(i))
-                .collect()
-        };
-        if places.len() != 1 {
+        let (count, at) = occurrences(&lines, &hunk.old);
+        if count != 1 {
             return Err(format!(
-                "hunk `{}` matches {} places; include unique surrounding context",
+                "hunk `{}` matches {count} places; include unique surrounding context",
                 hunk.at,
-                places.len()
             ));
         }
-        let at = places[0];
-        lines.splice(at..at + hunk.old.len(), hunk.new.iter().cloned());
+        lines.splice(at..at + hunk.old.len(), hunk.new.iter().copied());
     }
     let mut out = lines.join("\n");
     if trailing && !out.is_empty() {
@@ -196,5 +223,48 @@ mod tests {
             assert!(parse(text).is_err(), "{text}");
         }
         assert_eq!(apply("a\r\nb", &[]).unwrap(), "a\r\nb");
+    }
+
+    #[test]
+    fn generated_repetitive_context_counts_overlapping_windows() {
+        fn sequence(bits: usize, len: usize) -> Vec<&'static str> {
+            (0..len).map(|i| ["", "é"][bits >> i & 1]).collect()
+        }
+        for len in 0..=7 {
+            for bits in 0..1 << len {
+                let lines = sequence(bits, len);
+                for n in 1..=5 {
+                    for pattern_bits in 0..1 << n {
+                        let pattern = sequence(pattern_bits, n);
+                        let reference: Vec<_> = lines
+                            .windows(n)
+                            .enumerate()
+                            .filter_map(|(i, lines)| (lines == pattern).then_some(i))
+                            .collect();
+                        let (count, at) = occurrences(&lines, &pattern);
+                        assert_eq!(count, reference.len());
+                        if let Some(last) = reference.last() {
+                            assert_eq!(at, *last);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn later_hunks_match_the_result_of_earlier_hunks() {
+        for end in ["", "\n", "\r\n"] {
+            let text = format!("old\r\nkeep{end}");
+            let ops =
+                parse("*** Update File: file\n@@\n-old\n+stage\n@@\n-stage\n keep\n+new").unwrap();
+            let Op::Update { hunks, .. } = &ops[0] else {
+                panic!("expected update");
+            };
+            assert_eq!(
+                apply(&text, hunks).unwrap(),
+                format!("keep\nnew{}", if end.is_empty() { "" } else { "\n" })
+            );
+        }
     }
 }

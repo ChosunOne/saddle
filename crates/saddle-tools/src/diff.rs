@@ -1,44 +1,63 @@
 use saddle_limits as budgets;
 use similar::{ChangeTag, TextDiff};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
+
+struct Bounded {
+    text: String,
+    limit: usize,
+}
+
+impl fmt::Write for Bounded {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let room = self.limit - self.text.len();
+        if text.len() <= room {
+            self.text.push_str(text);
+            return Ok(());
+        }
+        self.text.push_str(&text[..text.floor_char_boundary(room)]);
+        Err(fmt::Error)
+    }
+}
 
 pub fn lines(path: &str, old: &str, new: &str) -> String {
+    if old == new {
+        return String::new();
+    }
     let diff = TextDiff::from_lines(old, new);
     let groups = diff.grouped_ops(3);
     if groups.is_empty() {
         return String::new();
     }
-    let mut out = format!(" 0 {path}\n");
-    for (index, group) in groups.iter().enumerate() {
-        if index > 0 {
-            out.push_str("~\n");
-        }
-        for op in group {
-            for change in diff.iter_changes(op) {
-                let (tag, number) = match change.tag() {
-                    ChangeTag::Delete => ('-', change.old_index()),
-                    ChangeTag::Insert => ('+', change.new_index()),
-                    ChangeTag::Equal => (' ', change.new_index()),
-                };
-                let text = change.value().trim_end_matches(['\n', '\r']);
-                let _ = writeln!(out, "{tag}{} {text}", number.map_or(0, |n| n + 1));
-                if out.len() > budgets::diff_present_bytes() {
-                    let mut end = budgets::diff_present_bytes().saturating_sub(2);
-                    while !out.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    out.truncate(end);
-                    if budgets::diff_present_bytes() >= 2 {
-                        out.push_str("~\n");
-                    } else {
-                        out.push('~');
-                    }
-                    return out;
+    let mut out = Bounded {
+        text: String::new(),
+        limit: budgets::diff_present_bytes(),
+    };
+    let rendered = (|| {
+        writeln!(out, " 0 {path}")?;
+        for (index, group) in groups.iter().enumerate() {
+            if index > 0 {
+                out.write_str("~\n")?;
+            }
+            for op in group {
+                for change in diff.iter_changes(op) {
+                    let (tag, number) = match change.tag() {
+                        ChangeTag::Delete => ('-', change.old_index()),
+                        ChangeTag::Insert => ('+', change.new_index()),
+                        ChangeTag::Equal => (' ', change.new_index()),
+                    };
+                    let text = change.value().trim_end_matches(['\n', '\r']);
+                    writeln!(out, "{tag}{} {text}", number.map_or(0, |n| n + 1))?;
                 }
             }
         }
+        Ok::<_, fmt::Error>(())
+    })();
+    if rendered.is_err() {
+        let end = out.limit.saturating_sub(2).min(out.text.len());
+        out.text.truncate(out.text.floor_char_boundary(end));
+        out.text.push_str(if out.limit >= 2 { "~\n" } else { "~" });
     }
-    out
+    out.text
 }
 
 #[cfg(test)]
@@ -69,5 +88,35 @@ mod tests {
             lines("file", "", "new\nfile\n"),
             " 0 file\n+1 new\n+2 file\n"
         );
+    }
+
+    #[test]
+    fn generated_bounds_match_the_unbounded_render_then_cut() {
+        let uncapped = budgets::Budgets {
+            diff_present_bytes: 4096,
+            ..budgets::Budgets::default()
+        };
+        for seed in 0..9 {
+            let from: String = (0..25).map(|i| format!("{i} début🙂\r\n")).collect();
+            let to = from
+                .replace(&format!("{seed} début🙂\r\n"), "préfixe𐍈 é\n")
+                .replace(&format!("{} début🙂\r\n", seed + 12), "終");
+            let path = "🙂/élève𐍈.rs";
+            let full = budgets::using(&uncapped, || lines(path, &from, &to));
+            for cap in 1..=full.len() + 1 {
+                let limits = budgets::Budgets {
+                    diff_present_bytes: cap,
+                    ..uncapped.clone()
+                };
+                let expect = if cap >= full.len() {
+                    full.clone()
+                } else if cap == 1 {
+                    "~".into()
+                } else {
+                    format!("{}~\n", &full[..full.floor_char_boundary(cap - 2)])
+                };
+                assert_eq!(budgets::using(&limits, || lines(path, &from, &to)), expect);
+            }
+        }
     }
 }

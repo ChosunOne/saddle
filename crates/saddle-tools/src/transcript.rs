@@ -1,6 +1,7 @@
-use saddle_limits as budgets;
+use crate::guest::arguments as parse_arguments;
 #[cfg(target_arch = "wasm32")]
-use saddle_sdk::configure_limits;
+use crate::guest::{output, with_limits};
+use saddle_limits as budgets;
 use serde::Deserialize;
 
 #[cfg(target_arch = "wasm32")]
@@ -22,8 +23,7 @@ pub fn query_with(
     arguments: &str,
     query: impl FnOnce(&str, &str) -> Result<String, String>,
 ) -> Result<String, String> {
-    let args: Arguments =
-        serde_json::from_str(arguments).map_err(|error| format!("invalid arguments: {error}"))?;
+    let args: Arguments = parse_arguments(arguments)?;
     if args.sql.len() > budgets::query_bytes() {
         return Err("transcript SQL exceeds configured byte limit".into());
     }
@@ -55,22 +55,7 @@ impl Tool for SessionQuery {
     }
 
     fn invoke(arguments: String) -> Output {
-        if let Err(text) = configure_limits() {
-            return Output {
-                text,
-                is_error: true,
-            };
-        }
-        match query_with(&arguments, query_transcript) {
-            Ok(text) => Output {
-                text,
-                is_error: false,
-            },
-            Err(text) => Output {
-                text,
-                is_error: true,
-            },
-        }
+        output(with_limits(|| query_with(&arguments, query_transcript)))
     }
 }
 

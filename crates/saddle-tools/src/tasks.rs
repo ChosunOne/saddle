@@ -1,11 +1,15 @@
 #[cfg(target_arch = "wasm32")]
+use crate::guest::{arguments as parse_arguments, output_with_status};
+#[cfg(target_arch = "wasm32")]
 use saddle_sdk::{Definition, Output, Tool, cancel_task, inspect_task, list_tasks, wake_task};
 use serde::Deserialize;
 #[cfg(target_arch = "wasm32")]
 use serde_json::json;
 
 #[cfg(target_arch = "wasm32")]
-use crate::bash::{WAKE_INSTRUCTIONS, format_task, state};
+use crate::bash::{WAKE_INSTRUCTIONS, format_task, state, succeeded};
+#[cfg(target_arch = "wasm32")]
+use std::fmt::Write as _;
 
 pub struct Tasks;
 
@@ -26,7 +30,8 @@ pub struct Arguments {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn invoke_task(args: Arguments) -> Result<(String, bool), String> {
+fn invoke_arguments(arguments: &str) -> Result<(String, bool), String> {
+    let args: Arguments = parse_arguments(arguments)?;
     match args.action {
         Action::List => {
             if args.task_id.is_some() {
@@ -36,11 +41,14 @@ fn invoke_task(args: Arguments) -> Result<(String, bool), String> {
             let text = if tasks.is_empty() {
                 "no background tasks".to_owned()
             } else {
-                tasks
-                    .iter()
-                    .map(|task| format!("{}: {}", task.id, state(task)))
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                let mut text = String::new();
+                for (index, task) in tasks.iter().enumerate() {
+                    if index != 0 {
+                        text.push('\n');
+                    }
+                    let _ = write!(text, "{}: {}", task.id, state(task));
+                }
+                text
             };
             Ok((text, true))
         }
@@ -64,11 +72,7 @@ fn invoke_task(args: Arguments) -> Result<(String, bool), String> {
             } else {
                 inspect_task(&id)?
             };
-            let ok = task.running
-                || (task.output.code == Some(0)
-                    && !task.output.timed_out
-                    && !task.output.cancelled)
-                || cancel;
+            let ok = task.running || succeeded(&task.output) || cancel;
             Ok((format_task(&task), ok))
         }
     }
@@ -109,18 +113,6 @@ impl Tool for Tasks {
     }
 
     fn invoke(arguments: String) -> Output {
-        let result = serde_json::from_str::<Arguments>(&arguments)
-            .map_err(|error| format!("invalid arguments: {error}"))
-            .and_then(invoke_task);
-        match result {
-            Ok((text, ok)) => Output {
-                text,
-                is_error: !ok,
-            },
-            Err(text) => Output {
-                text,
-                is_error: true,
-            },
-        }
+        output_with_status(invoke_arguments(&arguments))
     }
 }

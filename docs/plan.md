@@ -5314,6 +5314,36 @@ engine still decides every connection, so a command capped at 4096 descriptors c
 command capped at 65536 could not. The two numbers join the same protected profile and the same
 `/reload` snapshot, and `saddle check` reports the effective value after clamping.
 
+**D227.** A stdio MCP server may be declared to run under a protected launch profile with
+`[mcp.<name>] launch = "p"`, which replaces `command` as the table's description of what to run.
+It is the only way such a server gets host execution (D213) or socket rights: the profile decides
+the executable, the execution mode, and the sandboxed bounds, so a server that has to bind a port,
+keep its own cache or speak to a device is configured like any other named launch instead of by a
+second escape hatch. `saddle check` prints the profile and its mode, and `/mcp` and
+`saddle mcp list` name the profile beside what the server is doing.
+
+Three protected declarations stand behind it: the table names the profile, the agent's `mcp` grant
+for that server names the same one, and the profile is defined. A disagreement between the first two,
+and an undefined profile on either side, are load errors naming the rule, because neither a
+silently sandboxed server nor a silently elevated one is worth debugging. The exact `run-binary` grant is
+decided per start, through the ordinary `Request::RunBinary` path and the same audit record shape
+with `via: mcp`, so no separate grant exists and revoking `run-binary` stops that server without
+making the policy unloadable. A grant that names a launch profile cannot also name `fs-read`,
+`fs-write` or `net`: the profile supplies the process's reach, and a narrowing written beside it
+would only look as if it applied.
+
+For a launched server D105's narrowing is replaced by the profile's own bounds, which is why the
+grant names the profile by exact name (as D184 does) rather than restating paths and hosts. A
+sandboxed profile keeps landlock, the private network namespace and its `read`, `write`, `net` and
+`unix-listen` lists, and a host profile is D213's mode with normal host access, including binding
+sockets and OS-authorized elevation; there is no TCP listener field for a sandboxed launch, so an
+inbound port is either a host-executed server's own bind or D225's declared endpoint for `exec`.
+The profile's workspace claim selects the working directory, `cwd` is refused beside `launch`, and
+`env` is added on top of the minimal launch environment because it is the server's own
+configuration (D107). `timeout` still bounds each reply, not the server's lifetime. Nothing here
+changes `url` servers, ordinary `exec`, or the scope enumeration: a launched server's own socket
+and file authority comes from the profile under the `run-binary` grant, never from `mcp` alone.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |
@@ -5335,7 +5365,7 @@ command capped at 65536 could not. The two numbers join the same protected profi
 | `model-invoke` | spending tokens on the session provider | `saddle:host/model-invoke` import | policy per call, against a budget |
 | `ui` | rendering widgets in the terminal | `saddle:plugin/ui` export, `saddle:host/ui` import | per call, read-only render phase and closed widget vocabulary (D27, D156) |
 | `persist` | storing state between calls | `saddle:host/persist` import | per-plugin storage namespace |
-| `mcp` | reaching a declared MCP server, and calling the tools of it that a grant names | `mcp` grant (D103) | policy per call |
+| `mcp` | reaching a declared MCP server, and calling the tools of it that a grant names | `mcp` grant (D103); a server a launch profile runs needs the exact `run-binary` grant too (D227) | policy per call, and per start for a launched server |
 
 ## 5. Enforcement architecture
 

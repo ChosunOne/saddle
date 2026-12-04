@@ -309,6 +309,7 @@ pub struct McpGrant {
     pub why: String,
     pub server: String,
     pub tools: Vec<String>,
+    pub launch: Option<String>,
     pub reach: McpReach,
 }
 
@@ -780,6 +781,8 @@ struct RawMcp {
     #[serde(default)]
     why: Option<String>,
     #[serde(default)]
+    launch: Option<String>,
+    #[serde(default)]
     fs_read: Vec<RawFs>,
     #[serde(default)]
     fs_write: Vec<RawFs>,
@@ -909,6 +912,9 @@ impl Policy {
                     m.server,
                     m.tools.join(", ")
                 );
+                if let Some(launch) = &m.launch {
+                    line.push_str(&format!(" launch {launch}"));
+                }
                 if !m.reach.fs_read.is_empty() || !m.reach.fs_write.is_empty() {
                     let roots: Vec<&str> = m
                         .reach
@@ -1179,6 +1185,25 @@ fn lower(who: &Principal, raw: RawGrants, roots: &Roots) -> Result<Grants, Polic
                 tools.push(tool.to_owned());
             }
         }
+        let launch = match m.launch.as_deref().map(str::trim) {
+            None => None,
+            Some("") => {
+                return Err(invalid(
+                    &rule,
+                    format!("`{server}` names an empty launch profile"),
+                ));
+            }
+            Some(name) if !valid_launch_profile_name(name) => {
+                return Err(invalid(
+                    &rule,
+                    format!(
+                        "`{server}` names launch profile {name:?}, which is not a profile name: \
+                         use 1-64 letters, digits, `-` or `_`"
+                    ),
+                ));
+            }
+            Some(name) => Some(name.to_owned()),
+        };
         let mut reach = McpReach::default();
         for (j, f) in m.fs_read.into_iter().enumerate() {
             reach
@@ -1201,11 +1226,22 @@ fn lower(who: &Principal, raw: RawGrants, roots: &Roots) -> Result<Grants, Polic
                 port: n.port,
             });
         }
+        if launch.is_some()
+            && (!reach.fs_read.is_empty() || !reach.fs_write.is_empty() || !reach.net.is_empty())
+        {
+            return Err(invalid(
+                &rule,
+                format!(
+                    "`{server}` runs under a launch profile, which supplies the server's own reach: it cannot also name fs-read, fs-write or net"
+                ),
+            ));
+        }
         grants.mcp.push(McpGrant {
             why: why(m.why),
             rule,
             server: server.to_owned(),
             tools,
+            launch,
             reach,
         });
     }
@@ -1757,6 +1793,38 @@ mcp = [{ server = "job-scout", tools = ["search", "fetch-posting", "search"], wh
             policy.describe(),
             ["agent.mcp[0] = server job-scout tools [search, fetch-posting]  # scrapes boards"]
         );
+    }
+
+    #[test]
+    fn an_mcp_grant_may_name_the_launch_profile_that_runs_its_server() {
+        let (_d, roots) = roots();
+        let policy = Policy::parse(
+            r#"
+version = 1
+
+[agent]
+mcp = [{ server = "dev", tools = ["start"], launch = "dev-server" }]
+"#,
+            &roots,
+        )
+        .unwrap();
+        let agent = policy.grants(&Principal::Agent).unwrap();
+        let grant = agent.mcp_server("dev").unwrap();
+        assert_eq!(grant.launch.as_deref(), Some("dev-server"));
+        assert_eq!(
+            policy.describe(),
+            ["agent.mcp[0] = server dev tools [start] launch dev-server"]
+        );
+        let reach = "version = 1\n\n[agent]\nmcp = [{ server = \"dev\", tools = [\"start\"], launch = \"dev-server\", net = [{ host = \"api.example.com\" }] }]\n";
+        let err = Policy::parse(reach, &roots).unwrap_err().to_string();
+        assert!(err.contains("supplies the server's own reach"), "{err}");
+        for launch in ["", "dev server", "dev/server", "dev*/"] {
+            let text = format!(
+                "version = 1\n\n[agent]\nmcp = [{{ server = \"dev\", tools = [\"start\"], launch = \"{launch}\" }}]\n"
+            );
+            let err = Policy::parse(&text, &roots).unwrap_err().to_string();
+            assert!(err.contains("agent.mcp[0]"), "{launch:?}: {err}");
+        }
     }
 
     #[test]

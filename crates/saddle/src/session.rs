@@ -337,6 +337,19 @@ impl Setup {
         for (name, entry) in &user.mcp {
             let what = match entry.transport() {
                 Ok(Transport::Stdio { command, .. }) => format!("stdio {command}"),
+                Ok(Transport::Launch { profile, .. }) => {
+                    let mode = launch_profiles.get(profile.trim()).map(|profile| {
+                        if profile.host_execution {
+                            "host"
+                        } else {
+                            "sandbox"
+                        }
+                    });
+                    match mode {
+                        Some(mode) => format!("profile {} ({mode})", profile.trim()),
+                        None => format!("profile {} (undefined)", profile.trim()),
+                    }
+                }
                 Ok(Transport::Http { url }) => format!("http {url}"),
                 Err(_) => "no transport".to_owned(),
             };
@@ -366,6 +379,63 @@ impl Setup {
                         "{} · granted, but no [mcp.{}] table in config.toml",
                         grant.server, grant.server
                     ));
+                }
+            }
+        }
+
+        let names_launch = |grant: &saddle_cap::McpGrant, profile: &str| -> Result<()> {
+            if !launch_profiles.contains_key(profile) {
+                bail!(
+                    "{} names launch profile {profile:?}, which is undefined",
+                    grant.rule
+                );
+            }
+            Ok(())
+        };
+        for (name, entry) in &user.mcp {
+            let Ok(Transport::Launch { profile, .. }) = entry.transport() else {
+                continue;
+            };
+            let profile = profile.trim();
+            let granted = agent_grants.and_then(|grants| grants.mcp_server(name));
+            if !launch_profiles.contains_key(profile) {
+                bail!(
+                    "`mcp.{name}` in config.toml names launch profile {profile:?}, which is undefined"
+                );
+            }
+            let Some(grant) = granted else {
+                continue;
+            };
+            if grant.launch.as_deref() != Some(profile) {
+                bail!(
+                    "`mcp.{name}` in config.toml runs under launch profile {profile:?}, but {} names {}",
+                    grant.rule,
+                    match grant.launch.as_deref() {
+                        Some(named) => format!("profile {named:?}"),
+                        None => "no profile".to_owned(),
+                    }
+                );
+            }
+            names_launch(grant, profile)?;
+        }
+        if let Some(grants) = agent_grants {
+            for grant in &grants.mcp {
+                let Some(profile) = grant.launch.as_deref() else {
+                    continue;
+                };
+                names_launch(grant, profile)?;
+                if let Some(entry) = user.mcp.get(&grant.server) {
+                    let named = match entry.transport() {
+                        Ok(Transport::Launch { profile, .. }) => profile.trim() == profile,
+                        _ => false,
+                    };
+                    if !named {
+                        bail!(
+                            "{} names launch profile {profile:?}, but `mcp.{}` in config.toml does not",
+                            grant.rule,
+                            grant.server
+                        );
+                    }
                 }
             }
         }
@@ -669,8 +739,7 @@ impl Session {
                 .grants(&Principal::Agent)
                 .map(|g| g.mcp.clone())
                 .unwrap_or_default();
-            let tmp = setup.roots.get(&RootName::tmp()).map(Path::to_path_buf);
-            Registry::new(grants, user.mcp, host_env.clone(), tmp)
+            Registry::new(grants, user.mcp)
         };
         let mut launch_baselines = LaunchBaselines::default();
         launch_baselines.enroll(&setup.launch_profiles);

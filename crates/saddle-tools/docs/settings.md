@@ -64,7 +64,7 @@ replaces a scope it names. `saddle check` prints the result, and `--grant`/`--re
 | `tool-read` | `{ tools, why }` | `read`, `ls`, `find` and `grep` on a `[sandbox]` tool path — this is built from those declarations and is not widened by hand (D66, D141) |
 | `tool-write` | the same | `write`, `edit` and `patch` on one |
 | `transcript-read` | `{ why, sessions }` | `session_query` over this workspace's conversations; `sessions = "self"` narrows it to the conversation in hand (D92, D163) |
-| `mcp` | list of `{ server, tools, why, fs-read, fs-write, net }` | one server's named tools; every tool is named, never a pattern, and its reach is narrowed to the agent's (D103, D105) |
+| `mcp` | list of `{ server, tools, why, launch, fs-read, fs-write, net }` | one server's named tools; every tool is named, never a pattern, and its reach is narrowed to the agent's (D103, D105). `launch` names the protected launch profile that runs this server, and replaces the narrowed reach with that profile's own bounds (D227) |
 | `model-invoke` | `{ tokens-per-session, cost-per-session, why }` | requests a plugin may make on its own behalf (D156). Both budgets are optional: a grant written without them is the capability alone |
 | `event-publish`, `event-subscribe` | `{ why }` | publishing and subscribing to custom plugin events (D155) |
 | `context-contribute`, `veto`, `tool`, `ui`, `persist` | `{ why }` | the other typed extension interfaces (D156) |
@@ -243,8 +243,9 @@ deny rule and cannot carve a hole in a parent claim.
 
 ## launch-profiles
 
-Launch profiles (D184) run through the single `run_binary` tool. They do not give existing tools
-access to the listed files. Define a default in `config.toml`:
+Launch profiles (D184) run through the single `run_binary` tool, and an `[mcp.<name>]` table may
+name one too (D227). They do not give existing tools access to the listed files. Define a default in
+`config.toml`:
 
 ```toml
 [launch-profiles.gh]
@@ -646,13 +647,15 @@ environment variable named here. A kilobyte of `[mcp]`-style secret in a header 
 ## mcp
 
 `[mcp.<name>]` declares one server, and the `mcp` grant decides whether any of its tools may be
-called (D104, D103). Exactly one of `command` (stdio) and `url` (streamable HTTP) describes it; a
-table naming both or neither is refused when the session opens.
+called (D104, D103). Exactly one of `command` (stdio child), `launch` (a protected launch profile)
+and `url` (streamable HTTP) describes it; a table naming two or none is refused when the session
+opens.
 
 | key | what it does |
 | --- | --- |
 | `description` | the prompt's one line about this server |
 | `command`, `args`, `env`, `cwd` | the child to run, for a stdio server; `cwd` is a directory under a root |
+| `launch`, `args`, `env` | the protected launch profile that runs a stdio server, with the arguments and environment it starts with (D227) |
 | `url` | an `https://` endpoint, or plain `http://` to this machine only |
 | `timeout` | seconds one call may take; default 60 |
 | `exposure` | `deferred` (declared by `tool_search`, the default), `direct` (declared up front) or `hidden` (never reachable) (D117) |
@@ -661,6 +664,44 @@ table naming both or neither is refused when the session opens.
 `codemode` is refused by name: saddle calls tools directly rather than writing code that calls them
 (D119). `saddle mcp list` shows what is declared and granted, `saddle mcp auth <server>`/`logout`
 manage a discovered OAuth sign-in, and `/mcp` reports and restarts one for a session.
+
+### Running a server under a launch profile
+
+By default a stdio server is a delegate of the agent: it runs in the command sandbox, and what it
+reaches is the `mcp` grant's reach narrowed to the agent's own (D105, D107). A server that has to
+run as a server — binding a socket, keeping a cache, speaking to a device — names a launch profile
+instead, and the profile's own definitions decide what it may do:
+
+```toml
+[launch-profiles.dev]
+executable = "/usr/local/bin/mcp-dev-server"
+execution = "host"
+
+[mcp.dev]
+launch = "dev"
+args = ["--port", "8787"]
+env = { DEV_ROOT = "/srv/app" }
+
+[agent]
+run-binary = [{ profile = "dev" }]
+mcp = [{ server = "dev", tools = ["start", "stop"], launch = "dev" }]
+```
+
+Three protected things have to agree, and a disagreement is refused when the session opens:
+`[mcp.dev]` names the profile, the agent's `mcp` grant for that server names the same one, and the
+profile is defined. The exact `run-binary` grant is decided at each start, like any named launch,
+so revoking it stops the server without the policy failing to load. `execution = "host"` is D213's
+mode: the program and its children have the host's normal access, including binding sockets and
+elevating, and only a person should write it. A profile that stays `execution = "sandbox"` keeps
+landlock, its net namespace and its own read, write and `unix-listen` bounds; it does not inherit the
+agent's grants, and it cannot bind TCP — an inbound port belongs to a host-executed server or to
+`exec`'s declared `listen` endpoints (D225).
+
+A launched server takes its working directory from the profile: the workspace when the profile
+claims it, a private directory otherwise. That is why `cwd` is refused beside `launch`; a host
+server can `chdir` itself from its own `args`. `env` is still added on top of the minimal launch
+environment, because it is the server's own configuration (D107). `timeout` bounds each reply, not
+the server's lifetime, and `[launch-profiles].timeout-secs` does not apply to it.
 
 ## tool-limits
 

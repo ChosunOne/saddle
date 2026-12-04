@@ -178,6 +178,8 @@ mcp = [{ server = "exa", tools = ["web_search_exa"], why = "search", net = [...]
 Every tool is named explicitly — never a pattern — and the server's reach is narrowed from the agent's
 own, so a grant cannot lend reach the agent lacks. `exposure` decides whether a tool is declared up
 front (`direct`), only after `tool_search` finds it (`deferred`, the default), or never (`hidden`).
+`launch` names the protected launch profile that runs this server instead, and replaces that narrowed
+reach with the profile's own bounds; the `mcp` grant must name the same profile.
 
 ### Extension scopes
 
@@ -352,10 +354,13 @@ exposure = "deferred"
 mcp = [{ server = "exa", tools = ["web_search_exa"] }]
 ```
 
-- Exactly one of `command` (stdio; `args`, `env`, `cwd`) and `url` (streamable HTTP) describes a
-  server. A table naming both or neither is refused when the session opens.
+- Exactly one of `command` (stdio; `args`, `env`, `cwd`), `launch` (a protected launch profile) and
+  `url` (streamable HTTP) describes a server. A table naming more than one, or none, is refused when
+  the session opens.
 - Every request of an HTTP server is decided against that server's own narrowed `net` reach and
-  recorded with the server named. A stdio server runs as a sandboxed child.
+  recorded with the server named. A stdio server runs as a sandboxed child unless it names a launch
+  profile, which is the only way it gets host execution and can bind sockets (`execution = "host"`,
+  D213) — and then the exact `run-binary` grant is decided at each start.
 - `exposure` decides what reaches the prompt: `deferred` tools arrive only when `tool_search` declares
   them (a declaration is saved on the branch, so resume and forks keep it, and restoring one
   re-checks the grant), `direct` declares up front, `hidden` is never reachable.

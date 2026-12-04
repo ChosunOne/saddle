@@ -1,3 +1,4 @@
+use crate::guest::{arguments as parse_arguments, output};
 use saddle_sdk::workers::{Brief, Done, Job, Message, Operation, manage};
 use saddle_sdk::{Definition, Output, Tool, query_transcript};
 use serde::Deserialize;
@@ -73,18 +74,6 @@ fn handle(s: &str) -> Result<&str, String> {
         Ok(s)
     }
 }
-fn output(result: Result<String, String>) -> Output {
-    match result {
-        Ok(text) => Output {
-            text,
-            is_error: false,
-        },
-        Err(text) => Output {
-            text,
-            is_error: true,
-        },
-    }
-}
 fn definition(name: &str, description: &str, schema: Value) -> Definition {
     Definition {
         name: name.into(),
@@ -93,7 +82,7 @@ fn definition(name: &str, description: &str, schema: Value) -> Definition {
     }
 }
 fn run(arguments: &str) -> Result<String, String> {
-    match serde_json::from_str(arguments).map_err(|e| format!("invalid arguments: {e}"))? {
+    match parse_arguments(arguments)? {
         Request::Start {
             name,
             brief,

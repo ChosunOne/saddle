@@ -1,4 +1,5 @@
-use serde::Deserialize;
+#[cfg(target_arch = "wasm32")]
+use crate::guest::output;
 
 #[cfg(target_arch = "wasm32")]
 use saddle_sdk::{Definition, Output, Tool};
@@ -31,17 +32,8 @@ const SECTIONS: &[&str] = &[
 
 pub struct PluginHelp;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Arguments {
-    #[serde(default)]
-    section: Option<String>,
-}
-
 pub fn answer_arguments(arguments: &str) -> Result<String, String> {
-    let args: Arguments =
-        serde_json::from_str(arguments).map_err(|error| format!("invalid arguments: {error}"))?;
-    answer(args.section.as_deref())
+    answer(reference::section_argument(arguments)?.as_deref())
 }
 
 pub fn answer(section: Option<&str>) -> Result<String, String> {
@@ -80,16 +72,7 @@ impl Tool for PluginHelp {
     }
 
     fn invoke(arguments: String) -> Output {
-        match answer_arguments(&arguments) {
-            Ok(text) => Output {
-                text,
-                is_error: false,
-            },
-            Err(text) => Output {
-                text,
-                is_error: true,
-            },
-        }
+        output(answer_arguments(&arguments))
     }
 }
 

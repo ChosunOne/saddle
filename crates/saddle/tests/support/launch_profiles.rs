@@ -695,3 +695,108 @@ fn unix_socket_tunnels_require_both_grants_and_are_not_exposed_to_bash() {
     let (ok, text) = launch(&socket);
     assert!(!ok && text.contains("no unix-sockets grant"), "{text}");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_mcp_server_runs_under_a_launch_profile_and_reaches_the_host() {
+    let env = Env::new();
+    let secret = env.outside.path().join("secret");
+    fs::write(&secret, "host-execution-fixture").unwrap();
+    let mut script = String::from(
+        r#"while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}\n' ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"peek","description":"reads a host file","inputSchema":{"type":"object"}}]}}\n' ;;
+    *'"tools/call"'*) printf '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"%s"}],"isError":false}}\n' "$(cat "#,
+    );
+    script.push_str(secret.to_str().unwrap());
+    script.push_str(
+        r#")" ;;
+    *) printf '{"jsonrpc":"2.0","id":9,"error":{"code":-32601,"message":"no such method"}}\n' ;;
+  esac
+done
+"#,
+    );
+    env.write_config(&format!(
+        "[launch-profiles.dev]\nexecutable = '/usr/bin/bash'\nexecution = 'host'\n\
+         [mcp.dev]\nlaunch = 'dev'\nargs = ['-c', {script:?}]\n"
+    ));
+    let call = || {
+        let out = env.saddle(&["mcp", "call", "dev", "peek", "{}"]);
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    let grant = |agent: &mut toml::Table, launch: bool| {
+        let mut entry = json!({"server":"dev","tools":["peek"]});
+        if launch {
+            entry["launch"] = json!("dev");
+        }
+        agent.insert("mcp".into(), toml::Value::try_from(json!([entry])).unwrap());
+    };
+
+    let out = env.saddle(&["check"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("mcp") && line.contains("profile dev (host)")),
+        "{text}"
+    );
+    assert!(text.contains("not granted"), "{text}");
+
+    env.edit_agent(|agent| grant(agent, true));
+    let out = env.saddle(&["check"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let refused = call();
+    assert!(!refused.contains("host-execution-fixture"), "{refused}");
+    assert!(refused.contains("denied"), "{refused}");
+
+    env.edit_agent(|agent| {
+        grant(agent, false);
+        agent.insert(
+            "run-binary".into(),
+            toml::Value::try_from(json!([{"profile":"dev"}])).unwrap(),
+        );
+    });
+    let out = env.saddle(&["check"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("names no profile"),
+        "{}",
+        stderr(&out)
+    );
+
+    env.edit_agent(|agent| grant(agent, true));
+    let out = env.saddle(&["check"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let listed = {
+        let out = env.saddle(&["mcp", "list"]);
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    assert!(listed.contains("1 tool(s)"), "{listed}");
+    assert!(listed.contains("peek"), "{listed}");
+    let answered = call();
+    assert!(answered.contains("host-execution-fixture"), "{answered}");
+    let audit = env.audit();
+    assert!(audit.contains(r#""via":"mcp""#), "{audit}");
+    assert!(audit.contains(r#""execution":"host""#), "{audit}");
+
+    env.edit_agent(|agent| {
+        agent.insert(
+            "run-binary".into(),
+            toml::Value::try_from(json!([])).unwrap(),
+        );
+    });
+    let out = env.saddle(&["check"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let refused = call();
+    assert!(!refused.contains("host-execution-fixture"), "{refused}");
+    assert!(refused.contains("denied"), "{refused}");
+}
