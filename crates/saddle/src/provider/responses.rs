@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Error as AnyError, Result, anyhow};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::retry::{self, Transient};
 use super::{
     Api, Conversation, Image, Item, Part, Provider, ProviderConfig, Reply, Sink, Stop, ToolCall,
-    Usage, http, prompt_cache_key, prompt_cache_retention, ws,
+    Usage, block_message, http, prompt_cache_key, prompt_cache_retention, ws,
 };
 use super::{Cancelled, SUMMARY_INTRO, sse};
 
@@ -52,7 +52,7 @@ fn complete_at(
         };
         let reply = read_stream(streamed, sink)?;
         if let Some(pending) = pending {
-            pending.finish(input(&[Item::Assistant(reply.parts.clone())]));
+            pending.finish(reply.parts.iter().filter_map(assistant_part).collect());
         }
         Ok(reply)
     })
@@ -72,13 +72,13 @@ pub fn body(cfg: &ProviderConfig, conv: &Conversation<'_>) -> Value {
             })
         })
         .collect();
-    let mut body = json!({
-        "model": cfg.model,
-        "instructions": conv.system,
-        "input": input(conv.items),
-        "stream": true,
-        "store": false,
-    });
+    let mut body = Value::Object(Map::from_iter([
+        ("model".into(), cfg.model.as_str().into()),
+        ("instructions".into(), conv.system.into()),
+        ("input".into(), Value::Array(input(conv.items))),
+        ("stream".into(), true.into()),
+        ("store".into(), false.into()),
+    ]));
     if let Some(key) = prompt_cache_key(cfg, conv.session) {
         body["prompt_cache_key"] = key.into();
     }
@@ -103,24 +103,26 @@ pub fn input(items: &[Item]) -> Vec<Value> {
     let mut out = Vec::new();
     for item in items {
         match item {
-            Item::Contribution(value) => out.push(message("user", &[text_part(&value.content)])),
-            Item::User(text) => out.push(message("user", &[text_part(text)])),
+            Item::Contribution(value) => {
+                out.push(block_message("user", vec![text_part(&value.content)]))
+            }
+            Item::User(text) => out.push(block_message("user", vec![text_part(text)])),
             Item::Attached { text, images } => {
                 let mut content = vec![text_part(text)];
                 content.extend(images.iter().map(image_part));
-                out.push(message("user", &content));
+                out.push(block_message("user", content));
             }
-            Item::Summary(text) => out.push(message(
+            Item::Summary(text) => out.push(block_message(
                 "user",
-                &[text_part(&format!("{SUMMARY_INTRO}{text}"))],
+                vec![text_part(&format!("{SUMMARY_INTRO}{text}"))],
             )),
             Item::ToolResults(results) => {
                 let mut images = Vec::new();
                 for r in results {
                     let output = if r.content.trim().is_empty() && !r.images.is_empty() {
-                        "(an image follows)".to_owned()
+                        "(an image follows)"
                     } else {
-                        r.content.clone()
+                        r.content.as_str()
                     };
                     out.push(json!({
                         "type": "function_call_output",
@@ -130,31 +132,32 @@ pub fn input(items: &[Item]) -> Vec<Value> {
                     images.extend(r.images.iter().map(image_part));
                 }
                 if !images.is_empty() {
-                    out.push(message("user", &images));
+                    out.push(block_message("user", images));
                 }
             }
-            Item::Assistant(parts) => {
-                for part in parts {
-                    match part {
-                        Part::Text(t) if !t.trim().is_empty() => {
-                            out.push(message("assistant", &[output_text_part(t)]))
-                        }
-                        Part::Call(c) => out.push(json!({
-                            "type": "function_call",
-                            "call_id": c.id,
-                            "name": c.name,
-                            "arguments": c.input.as_ref().map_or_else(|_| "{}".to_owned(), Value::to_string),
-                        })),
-                        Part::Native { api, block } if *api == Api::OpenaiResponses => {
-                            out.push(block.clone());
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            Item::Assistant(parts) => out.extend(parts.iter().filter_map(assistant_part)),
         }
     }
     out
+}
+
+fn assistant_part(part: &Part) -> Option<Value> {
+    match part {
+        Part::Text(t) if !t.trim().is_empty() => {
+            Some(block_message("assistant", vec![output_text_part(t)]))
+        }
+        Part::Call(c) => Some(json!({
+            "type": "function_call",
+            "call_id": c.id,
+            "name": c.name,
+            "arguments": c.input.as_ref().map_or_else(|_| "{}".to_owned(), Value::to_string),
+        })),
+        Part::Native {
+            api: Api::OpenaiResponses,
+            block,
+        } => Some(block.clone()),
+        _ => None,
+    }
 }
 
 fn text_part(text: &str) -> Value {
@@ -166,14 +169,10 @@ fn output_text_part(text: &str) -> Value {
 }
 
 fn image_part(image: &Image) -> Value {
-    json!({
-        "type": "input_image",
-        "image_url": format!("data:{};base64,{}", image.media_type, image.data),
-    })
-}
-
-fn message(role: &str, content: &[Value]) -> Value {
-    json!({ "role": role, "content": content })
+    Value::Object(Map::from_iter([
+        ("type".into(), "input_image".into()),
+        ("image_url".into(), image.data_url().into()),
+    ]))
 }
 
 #[derive(Default)]
@@ -1413,6 +1412,57 @@ mod tests {
         assert_eq!(with_effort["reasoning"]["effort"], "high");
         assert_eq!(with_effort["reasoning"]["summary"], "auto");
         assert!(with_effort["reasoning"].get("context").is_none());
+    }
+
+    #[test]
+    fn continuation_replay_matches_the_story_after_every_assistant_prefix() {
+        let picture = Image {
+            media_type: "image/png".into(),
+            data: "AQ==".into(),
+            name: "shot.png".into(),
+            width: 1,
+            height: 1,
+        };
+        let opaque = json!({"type":"reasoning","id":"r","encrypted_content":"never decoded",
+            "extra":[null,{"v":"\n💡"}],"summary":[]});
+        let parts = [
+            Part::Text(" \n\u{2003}".into()),
+            Part::Native {
+                api: Api::OpenaiResponses,
+                block: opaque.clone(),
+            },
+            Part::Native {
+                api: Api::Anthropic,
+                block: json!({"type":"thinking"}),
+            },
+            Part::Text(" answer \n".into()),
+            Part::Call(ToolCall {
+                id: "c".into(),
+                name: "read".into(),
+                input: Err("{bad".into()),
+            }),
+            Part::Image(picture.clone()),
+        ];
+        let attached = Item::Attached {
+            text: "".into(),
+            images: vec![picture],
+        };
+        let expected = [
+            json!({"role":"user","content":[{"type":"input_text","text":""},
+                {"type":"input_image","image_url":"data:image/png;base64,AQ=="}]}),
+            opaque,
+            json!({"role":"assistant","content":[{"type":"output_text","text":" answer \n"}]}),
+            json!({"type":"function_call","call_id":"c","name":"read","arguments":"{}"}),
+        ];
+        let history = [attached, Item::Assistant(parts.to_vec())];
+        assert_eq!(input(&history), expected);
+        for split in 0..=parts.len() {
+            let mut baseline = input(&history[..1]);
+            baseline.extend(parts[..split].iter().filter_map(assistant_part));
+            assert!(expected.starts_with(&baseline), "split at {split}");
+            baseline.extend(parts[split..].iter().filter_map(assistant_part));
+            assert_eq!(baseline, expected, "split at {split}");
+        }
     }
 
     #[test]

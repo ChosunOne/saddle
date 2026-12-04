@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, bail};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::{
-    Api, Conversation, Item, Part, Provider, ProviderConfig, Reply, Sink, Stop, ToolCall,
-    ToolResult, Usage, http,
+    Api, Conversation, Image, Item, Part, Provider, ProviderConfig, Reply, Sink, Stop, ToolCall,
+    ToolResult, Usage, block_message, http,
 };
 use super::{Cancelled, SUMMARY_INTRO, sse};
 
@@ -44,14 +44,17 @@ pub fn body(cfg: &ProviderConfig, conv: &Conversation<'_>) -> Value {
             tool
         })
         .collect();
-    let mut body = json!({
-        "model": cfg.model,
-        "max_tokens": cfg.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
-        "stream": true,
-        "system": conv.system,
-        "messages": messages(conv.items),
-        "cache_control": { "type": "ephemeral" },
-    });
+    let mut body = Value::Object(Map::from_iter([
+        ("model".into(), cfg.model.as_str().into()),
+        (
+            "max_tokens".into(),
+            cfg.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS).into(),
+        ),
+        ("stream".into(), true.into()),
+        ("system".into(), conv.system.into()),
+        ("messages".into(), Value::Array(messages(conv.items))),
+        ("cache_control".into(), json!({ "type": "ephemeral" })),
+    ]));
     if !tools.is_empty() {
         body["tools"] = tools.into();
     }
@@ -74,11 +77,7 @@ pub fn messages(items: &[Item]) -> Vec<Value> {
             Item::User(text) => ("user", vec![json!({ "type": "text", "text": text })]),
             Item::Attached { text, images } => {
                 let mut blocks = vec![json!({ "type": "text", "text": text })];
-                blocks.extend(
-                    images
-                        .iter()
-                        .filter_map(|i| render(&Part::Image(i.clone()))),
-                );
+                blocks.extend(images.iter().map(image_block));
                 ("user", blocks)
             }
             Item::Summary(text) => (
@@ -90,12 +89,12 @@ pub fn messages(items: &[Item]) -> Vec<Value> {
                 let mut moved: Vec<Value> = Vec::new();
                 for r in results {
                     let (content, carry) = tool_result_content(r);
-                    blocks.push(json!({
-                        "type": "tool_result",
-                        "tool_use_id": r.id,
-                        "content": content,
-                        "is_error": r.is_error,
-                    }));
+                    blocks.push(Value::Object(Map::from_iter([
+                        ("type".into(), "tool_result".into()),
+                        ("tool_use_id".into(), r.id.as_str().into()),
+                        ("content".into(), content),
+                        ("is_error".into(), r.is_error.into()),
+                    ])));
                     moved.extend(carry);
                 }
                 blocks.extend(moved);
@@ -112,7 +111,7 @@ pub fn messages(items: &[Item]) -> Vec<Value> {
                     blocks.extend(content);
                 }
             }
-            _ => out.push(json!({ "role": role, "content": content })),
+            _ => out.push(block_message(role, content)),
         }
     }
     out
@@ -122,41 +121,47 @@ fn render(part: &Part) -> Option<Value> {
     match part {
         Part::Text(t) if t.is_empty() => None,
         Part::Text(t) => Some(json!({ "type": "text", "text": t })),
-        Part::Call(c) => Some(json!({
-            "type": "tool_use",
-            "id": c.id,
-            "name": c.name,
-            "input": c.input.clone().unwrap_or_else(|_| json!({})),
-        })),
+        Part::Call(c) => Some(Value::Object(Map::from_iter([
+            ("type".into(), "tool_use".into()),
+            ("id".into(), c.id.as_str().into()),
+            ("name".into(), c.name.as_str().into()),
+            (
+                "input".into(),
+                c.input
+                    .as_ref()
+                    .cloned()
+                    .unwrap_or_else(|_| Value::Object(Map::new())),
+            ),
+        ]))),
         Part::Native {
             api: Api::Anthropic,
             block,
         } => Some(block.clone()),
-        Part::Image(image) => Some(json!({
-            "type": "image",
-            "source": {
-                "type": "base64",
-                "media_type": image.media_type,
-                "data": image.data,
-            },
-        })),
+        Part::Image(image) => Some(image_block(image)),
         Part::Native { .. } => None,
     }
+}
+
+fn image_block(image: &Image) -> Value {
+    json!({
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": image.media_type,
+            "data": image.data,
+        },
+    })
 }
 
 fn tool_result_content(r: &ToolResult) -> (Value, Vec<Value>) {
     if r.images.is_empty() {
         return (json!(r.content), Vec::new());
     }
-    let images: Vec<Value> = r
-        .images
-        .iter()
-        .filter_map(|i| render(&Part::Image(i.clone())))
-        .collect();
+    let images = r.images.iter().map(image_block);
     if r.is_error {
         let caption = format!(
             "image{} from the failed call {}:",
-            if images.len() == 1 { "" } else { "s" },
+            if r.images.len() == 1 { "" } else { "s" },
             r.id
         );
         let mut carry = vec![json!({ "type": "text", "text": caption })];
@@ -165,7 +170,7 @@ fn tool_result_content(r: &ToolResult) -> (Value, Vec<Value>) {
     }
     let mut blocks = vec![json!({ "type": "text", "text": r.content })];
     blocks.extend(images);
-    (json!(blocks), Vec::new())
+    (Value::Array(blocks), Vec::new())
 }
 
 struct Open {
@@ -456,6 +461,47 @@ mod tests {
         }])];
         let blocks = messages(&items)[0]["content"].as_array().unwrap().clone();
         assert_eq!(blocks[0]["content"], "ok");
+    }
+
+    #[test]
+    fn failed_result_images_follow_every_result_in_the_group() {
+        let picture = |data: &str| Image {
+            data: data.into(),
+            ..image("shot.png")
+        };
+        let result = |id: &str, content: &str, is_error, images| ToolResult {
+            provenance: None,
+            id: id.into(),
+            content: content.into(),
+            is_error,
+            diff: Some("not sent".into()),
+            images,
+        };
+        let items = [
+            Item::ToolResults(vec![
+                result("first", "", true, vec![picture("AQ=="), picture("Ag==")]),
+                result("middle", " ok ", false, vec![picture("Aw==")]),
+                result("last", "denied", true, Vec::new()),
+            ]),
+            Item::User("next".into()),
+        ];
+        let block = |data: &str| {
+            json!({"type":"image","source":{
+                "type":"base64","media_type":"image/png","data":data
+            }})
+        };
+        assert_eq!(
+            messages(&items),
+            [json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"first","content":"","is_error":true},
+                {"type":"tool_result","tool_use_id":"middle","content":[
+                    {"type":"text","text":" ok "}, block("Aw==")
+                ],"is_error":false},
+                {"type":"tool_result","tool_use_id":"last","content":"denied","is_error":true},
+                {"type":"text","text":"images from the failed call first:"},
+                block("AQ=="), block("Ag=="), {"type":"text","text":"next"}
+            ]})]
+        );
     }
 
     #[test]

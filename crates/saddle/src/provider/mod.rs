@@ -42,7 +42,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use saddle_cap::Scope;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -130,6 +130,13 @@ pub enum Item {
     Assistant(Vec<Part>),
     ToolResults(Vec<ToolResult>),
     Summary(String),
+}
+
+fn block_message(role: &str, content: Vec<Value>) -> Value {
+    Value::Object(Map::from_iter([
+        ("role".into(), role.into()),
+        ("content".into(), Value::Array(content)),
+    ]))
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -323,6 +330,10 @@ pub struct Image {
 const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 
 impl Image {
+    fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.media_type, self.data)
+    }
+
     pub fn read(path: &Path, data: Vec<u8>) -> Result<Self, String> {
         if data.len() > budgets::image_bytes() {
             return Err(format!(

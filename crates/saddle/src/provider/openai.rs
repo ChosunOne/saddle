@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::{
-    Api, Conversation, Item, Part, Provider, ProviderConfig, Reply, Sink, Stop, ToolCall, Usage,
-    http, prompt_cache_key, prompt_cache_retention,
+    Api, Conversation, Image, Item, Part, Provider, ProviderConfig, Reply, Sink, Stop, ToolCall,
+    Usage, block_message, http, prompt_cache_key, prompt_cache_retention,
 };
 use super::{Cancelled, SUMMARY_INTRO, sse};
 
@@ -27,12 +27,15 @@ pub fn body(cfg: &ProviderConfig, conv: &Conversation<'_>) -> Value {
             })
         })
         .collect();
-    let mut body = json!({
-        "model": cfg.model,
-        "stream": true,
-        "stream_options": { "include_usage": true },
-        "messages": messages(conv.system, conv.items),
-    });
+    let mut body = Value::Object(Map::from_iter([
+        ("model".into(), cfg.model.as_str().into()),
+        ("stream".into(), true.into()),
+        ("stream_options".into(), json!({ "include_usage": true })),
+        (
+            "messages".into(),
+            Value::Array(messages(conv.system, conv.items)),
+        ),
+    ]));
     if let Some(key) = prompt_cache_key(cfg, conv.session) {
         body["prompt_cache_key"] = key.into();
     }
@@ -59,13 +62,8 @@ pub fn messages(system: &str, items: &[Item]) -> Vec<Value> {
             Item::User(text) => out.push(json!({ "role": "user", "content": text })),
             Item::Attached { text, images } => {
                 let mut content = vec![json!({ "type": "text", "text": text })];
-                content.extend(images.iter().map(|i| {
-                    json!({
-                        "type": "image_url",
-                        "image_url": { "url": format!("data:{};base64,{}", i.media_type, i.data) },
-                    })
-                }));
-                out.push(json!({ "role": "user", "content": content }));
+                content.extend(images.iter().map(image_part));
+                out.push(block_message("user", content));
             }
             Item::Summary(text) => out.push(json!({
                 "role": "user",
@@ -75,27 +73,21 @@ pub fn messages(system: &str, items: &[Item]) -> Vec<Value> {
                 let mut images: Vec<Value> = Vec::new();
                 for r in results {
                     let content = if r.content.trim().is_empty() && !r.images.is_empty() {
-                        "(see the attached image)".to_owned()
+                        "(see the attached image)"
                     } else {
-                        r.content.clone()
+                        r.content.as_str()
                     };
                     out.push(json!({ "role": "tool", "tool_call_id": r.id, "content": content }));
-                    for image in &r.images {
+                    if images.is_empty() && !r.images.is_empty() {
                         images.push(json!({
-                            "type": "image_url",
-                            "image_url": {
-                                "url": format!("data:{};base64,{}", image.media_type, image.data),
-                            },
+                            "type": "text",
+                            "text": "Image(s) from the tool result:",
                         }));
                     }
+                    images.extend(r.images.iter().map(image_part));
                 }
                 if !images.is_empty() {
-                    let mut content = vec![json!({
-                        "type": "text",
-                        "text": "Image(s) from the tool result:",
-                    })];
-                    content.extend(images);
-                    out.push(json!({ "role": "user", "content": content }));
+                    out.push(block_message("user", images));
                 }
             }
             Item::Assistant(parts) => {
@@ -148,6 +140,16 @@ pub fn messages(system: &str, items: &[Item]) -> Vec<Value> {
         }
     }
     out
+}
+
+fn image_part(image: &Image) -> Value {
+    Value::Object(Map::from_iter([
+        ("type".into(), "image_url".into()),
+        (
+            "image_url".into(),
+            Value::Object(Map::from_iter([("url".into(), image.data_url().into())])),
+        ),
+    ]))
 }
 
 #[derive(Default)]
