@@ -1068,7 +1068,7 @@ fn check(dir: &Path, overrides: &config::Overrides) -> Result<ExitCode> {
             println!("  {name} = {value}");
         }
     }
-    for line in &setup.mcp {
+    for line in &setup.mcp_notes {
         println!("mcp        {line}");
     }
     if !setup.tool_paths.is_empty() {
@@ -1549,12 +1549,11 @@ fn mcp_auth(
     let picked = gate_workspace(paths, &workspace, session)?;
     let id = picked.as_deref().unwrap_or(session);
     let mut session = Session::open_with(dir, Some(id), overrides)?;
-    let user = UserConfig::load(&session.setup.paths.user_config())?;
-    let entry = match user.mcp.get(server) {
+    let entry = match session.setup.mcp_servers.get(server) {
         Some(entry) => entry.clone(),
         None => {
             session.close()?;
-            bail!("`{server}` has no [mcp.{server}] table in config.toml");
+            bail!("`{server}` has no [mcp.{server}] table in config.toml or this workspace's file");
         }
     };
     let url = match entry.transport()? {
@@ -1614,7 +1613,6 @@ fn mcp_call(
     let picked = gate_workspace(paths, &workspace, session)?;
     let id = picked.as_deref().unwrap_or(session);
     let mut session = Session::open_with(dir, Some(id), overrides)?;
-    let user = UserConfig::load(&session.setup.paths.user_config())?;
     let agent = session
         .engine
         .policy()
@@ -1627,11 +1625,12 @@ fn mcp_call(
             "`{server}` is not granted: add `mcp = [{{ server = \"{server}\", … }}]` to the policy"
         );
     }
-    if !user.mcp.contains_key(server) {
+    if !session.setup.mcp_servers.contains_key(server) {
         session.close()?;
-        bail!("`{server}` has no [mcp.{server}] table in config.toml");
+        bail!("`{server}` has no [mcp.{server}] table in config.toml or this workspace's file");
     }
-    let mut registry = mcp::registry::Registry::new(agent.mcp.clone(), user.mcp.clone());
+    let mut registry =
+        mcp::registry::Registry::new(agent.mcp.clone(), session.setup.mcp_servers.clone());
     let key = format!("mcp__{server}__{tool}");
     let out = match timeout::parse(&arguments) {
         Err(why) => {
@@ -1683,7 +1682,6 @@ fn mcp_list(
     let picked = gate_workspace(paths, &workspace, session)?;
     let id = picked.as_deref().unwrap_or(session);
     let mut session = Session::open_with(dir, Some(id), overrides)?;
-    let user = UserConfig::load(&session.setup.paths.user_config())?;
     let Some(agent) = session.engine.policy().grants(&Principal::Agent).cloned() else {
         session.close()?;
         bail!("the policy gives the agent no grants");
@@ -1696,9 +1694,9 @@ fn mcp_list(
     let helper = env::current_exe().context("locating the saddle binary")?;
     let mut failed = false;
     for grant in &agent.mcp {
-        let Some(entry) = user.mcp.get(&grant.server) else {
+        let Some(entry) = session.setup.mcp_servers.get(&grant.server).cloned() else {
             println!(
-                "{}  granted, but no [mcp.{}] table in config.toml",
+                "{}  granted, but no [mcp.{}] table in config.toml or this workspace's file",
                 grant.server, grant.server
             );
             failed = true;
@@ -1710,7 +1708,7 @@ fn mcp_list(
             continue;
         }
         let one = OneServer { helper: &helper };
-        match one.list(&mut session, grant, entry) {
+        match one.list(&mut session, grant, &entry) {
             Ok(lines) => {
                 for line in lines {
                     println!("{line}");

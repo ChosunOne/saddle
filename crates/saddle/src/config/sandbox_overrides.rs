@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use serde::Deserialize;
 
 use super::{SandboxConfig, SandboxEntry, UserConfig};
 use crate::fs_access;
+use crate::mcp;
 use crate::paths::Paths;
 
 #[derive(Debug, Default, Deserialize)]
@@ -23,6 +25,11 @@ struct Lists {
 pub struct Source {
     pub path: PathBuf,
     pub sha256: Option<String>,
+}
+
+pub struct Applied {
+    pub source: Source,
+    pub mcp: BTreeSet<String>,
 }
 
 pub fn validate_global(sandbox: &SandboxConfig) -> Result<()> {
@@ -62,7 +69,7 @@ pub fn apply(
     path: &Path,
     text: &str,
     doc: &toml::Table,
-) -> Result<Source> {
+) -> Result<Applied> {
     for key in doc.keys() {
         if ![
             "version",
@@ -71,6 +78,7 @@ pub fn apply(
             "plugin",
             "sandbox",
             "launch-profiles",
+            "mcp",
         ]
         .contains(&key.as_str())
         {
@@ -102,9 +110,19 @@ pub fn apply(
             }
         }
     }
-    Ok(Source {
-        path: path.to_path_buf(),
-        sha256: Some(sha256_hex(text.as_bytes())),
+    let mut mcp = BTreeSet::new();
+    if let Some(value) = doc.get("mcp") {
+        if doc.get("workspace").and_then(|value| value.as_str()) != workspace.to_str() {
+            bail!("mcp overrides require a matching canonical workspace line");
+        }
+        mcp = mcp::overlay(&mut user.mcp, value, path)?;
+    }
+    Ok(Applied {
+        source: Source {
+            path: path.to_path_buf(),
+            sha256: Some(sha256_hex(text.as_bytes())),
+        },
+        mcp,
     })
 }
 

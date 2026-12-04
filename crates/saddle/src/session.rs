@@ -4,6 +4,7 @@ use crate::config::Overrides;
 use crate::config::SkillsConfig;
 use crate::config::ToolPath;
 use crate::mcp::Exposure;
+use crate::mcp::McpTable;
 use crate::mcp::registry::Registry;
 use crate::net::bridge::InFlight;
 use crate::paths;
@@ -69,7 +70,8 @@ pub fn workspace_header(workspace: &Path) -> String {
     )
 }
 
-pub const WORKSPACE_POLICY_HEADER: &str = r#"# This workspace's overrides, laid over config.toml (grants and sandbox paths).
+pub const WORKSPACE_POLICY_HEADER: &str = r#"# This workspace's overrides, laid over config.toml (grants, sandbox paths, launch profiles and
+# mcp servers).
 #
 # The `workspace` line above is the directory this file governs. The name is only a readable
 # encoding of that path and is allowed to be approximate; this line is what counts, and a session
@@ -82,6 +84,9 @@ pub const WORKSPACE_POLICY_HEADER: &str = r#"# This workspace's overrides, laid 
 # result, and --grant/--revoke change grants for one run without touching this file.
 # [sandbox] read/write lists inherit when omitted, replace when plain, and modify the global
 # list with +path/-path entries. These overrides apply to every session in this workspace.
+# [launch-profiles.NAME] and [mcp.NAME] define what this directory alone runs, or tune a name
+# config.toml already declares; an inherited name keeps the executable or URL it was given, so
+# run something else under a new name. [mcp] here needs the `workspace` line above.
 "#;
 
 pub fn profile_report(setup: &Setup) -> String {
@@ -153,7 +158,8 @@ pub struct Setup {
     pub skills: SkillsConfig,
     pub context: ContextConfig,
     pub exposed: Vec<String>,
-    pub mcp: Vec<String>,
+    pub mcp_notes: Vec<String>,
+    pub mcp_servers: McpTable,
 }
 
 impl Setup {
@@ -204,6 +210,7 @@ impl Setup {
         };
         let sandbox_override;
         let launch_profiles;
+        let mcp_workspace;
         let mut own: Option<toml::Value> = {
             let doc: toml::Table = toml::from_str(&own_text)
                 .with_context(|| format!("reading {}", own_path.display()))?;
@@ -218,9 +225,11 @@ impl Setup {
                     workspace.display()
                 );
             }
-            sandbox_override = Some(sandbox_overrides::apply(
+            let applied = sandbox_overrides::apply(
                 &mut user, &protected, &roots, &workspace, &own_path, &own_text, &doc,
-            )?);
+            )?;
+            sandbox_override = Some(applied.source);
+            mcp_workspace = applied.mcp;
             if (doc.contains_key("launch-profiles")
                 || doc
                     .get("agent")
@@ -333,7 +342,7 @@ impl Setup {
                 granted_launch_profiles.insert(grant.profile.clone());
             }
         }
-        let mut mcp = Vec::new();
+        let mut mcp_notes = Vec::new();
         for (name, entry) in &user.mcp {
             let what = match entry.transport() {
                 Ok(Transport::Stdio { command, .. }) => format!("stdio {command}"),
@@ -368,15 +377,20 @@ impl Setup {
                 Exposure::Direct => "in the prompt",
                 Exposure::Hidden => "off",
             };
-            mcp.push(format!(
-                "{name} · {what} · {access} · {exposure}{per_tool} · {deadline}s per call"
+            let from = if mcp_workspace.contains(name) {
+                " · workspace"
+            } else {
+                ""
+            };
+            mcp_notes.push(format!(
+                "{name} · {what} · {access} · {exposure}{per_tool}{from} · {deadline}s per call"
             ));
         }
         if let Some(grants) = agent_grants {
             for grant in &grants.mcp {
                 if !user.mcp.contains_key(&grant.server) {
-                    mcp.push(format!(
-                        "{} · granted, but no [mcp.{}] table in config.toml",
+                    mcp_notes.push(format!(
+                        "{} · granted, but no [mcp.{}] table in config.toml or this workspace's file",
                         grant.server, grant.server
                     ));
                 }
@@ -453,6 +467,7 @@ impl Setup {
             standard_tools: user.standard_tools,
             tool_limits: user.tool_limits,
             plugins: user.plugins,
+            mcp_servers: user.mcp,
             paths,
             start,
             workspace,
@@ -471,7 +486,7 @@ impl Setup {
             exposed,
             overrides: overrides.clone(),
             tool_paths,
-            mcp,
+            mcp_notes,
             skills: user.skills,
             context: user.context,
         };
@@ -739,7 +754,7 @@ impl Session {
                 .grants(&Principal::Agent)
                 .map(|g| g.mcp.clone())
                 .unwrap_or_default();
-            Registry::new(grants, user.mcp)
+            Registry::new(grants, setup.mcp_servers.clone())
         };
         let mut launch_baselines = LaunchBaselines::default();
         launch_baselines.enroll(&setup.launch_profiles);

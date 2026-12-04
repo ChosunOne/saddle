@@ -8,10 +8,11 @@ pub mod registry;
 pub mod server;
 pub mod stdio;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use saddle_cap::policy::valid_launch_profile_name;
 use serde::Deserialize;
 
@@ -87,14 +88,21 @@ where
     D: serde::Deserializer<'de>,
 {
     let raw = BTreeMap::<String, String>::deserialize(deserializer)?;
+    parse_tool_exposures(&raw).map_err(Error::custom)
+}
+
+fn parse_tool_exposures(raw: &BTreeMap<String, String>) -> Result<BTreeMap<String, Exposure>> {
     let mut out = BTreeMap::new();
     for (name, text) in raw {
         if name.contains('*') {
-            return Err(Error::custom(format!(
+            bail!(
                 "`{name}` is a pattern: tool-exposure names tools exactly, the way the grant does"
-            )));
+            );
         }
-        out.insert(name, Exposure::parse(&text).map_err(Error::custom)?);
+        out.insert(
+            name.clone(),
+            Exposure::parse(text).map_err(|why| anyhow!("{why}"))?,
+        );
     }
     Ok(out)
 }
@@ -237,11 +245,110 @@ fn check_host(rest: &str) -> Result<()> {
 
 pub type McpTable = BTreeMap<String, McpEntry>;
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+struct Overlay {
+    description: Option<String>,
+    command: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<BTreeMap<String, String>>,
+    cwd: Option<String>,
+    launch: Option<String>,
+    url: Option<String>,
+    timeout: Option<u64>,
+    exposure: Option<String>,
+    tool_exposure: Option<BTreeMap<String, String>>,
+}
+
+impl Overlay {
+    fn onto(self, name: &str, entry: &mut McpEntry) -> Result<()> {
+        if self.command.is_some() || self.url.is_some() || self.launch.is_some() {
+            bail!(
+                "`mcp.{name}` inherits what it runs from config.toml: define a new name to run                  something else"
+            );
+        }
+        if let Some(description) = self.description {
+            entry.description = Some(description);
+        }
+        if let Some(args) = self.args {
+            entry.args = args;
+        }
+        if let Some(env) = self.env {
+            entry.env = env;
+        }
+        if let Some(cwd) = self.cwd {
+            entry.cwd = Some(cwd);
+        }
+        if let Some(timeout) = self.timeout {
+            entry.timeout = Some(timeout);
+        }
+        if let Some(exposure) = self.exposure {
+            entry.exposure = Exposure::parse(&exposure).map_err(|why| anyhow!("{why}"))?;
+        }
+        if let Some(tool_exposure) = self.tool_exposure {
+            entry.tool_exposure = parse_tool_exposures(&tool_exposure)?;
+        }
+        Ok(())
+    }
+
+    fn into_entry(self, name: &str) -> Result<McpEntry> {
+        let exposure = match self.exposure {
+            Some(text) => Exposure::parse(&text).map_err(|why| anyhow!("{why}"))?,
+            None => Exposure::default(),
+        };
+        let tool_exposure = match self.tool_exposure {
+            Some(raw) => parse_tool_exposures(&raw)?,
+            None => BTreeMap::new(),
+        };
+        if self.command.is_none() && self.url.is_none() && self.launch.is_none() {
+            bail!("`mcp.{name}` needs one of a `command`, a `launch` and a `url`");
+        }
+        Ok(McpEntry {
+            description: self.description,
+            command: self.command,
+            args: self.args.unwrap_or_default(),
+            env: self.env.unwrap_or_default(),
+            cwd: self.cwd,
+            launch: self.launch,
+            url: self.url,
+            timeout: self.timeout,
+            exposure,
+            tool_exposure,
+        })
+    }
+}
+
+pub fn overlay(table: &mut McpTable, value: &toml::Value, path: &Path) -> Result<BTreeSet<String>> {
+    let overlays: BTreeMap<String, Overlay> = value
+        .clone()
+        .try_into()
+        .with_context(|| format!("invalid [mcp] in {}", path.display()))?;
+    let mut touched = BTreeSet::new();
+    for (name, fields) in overlays {
+        let updated = match table.get(&name) {
+            Some(entry) => {
+                let mut entry = entry.clone();
+                fields
+                    .onto(&name, &mut entry)
+                    .with_context(|| format!("`mcp.{name}` in {}", path.display()))?;
+                entry
+            }
+            None => fields
+                .into_entry(&name)
+                .with_context(|| format!("`mcp.{name}` in {}", path.display()))?,
+        };
+        updated
+            .validate()
+            .with_context(|| format!("`mcp.{name}` in {}", path.display()))?;
+        table.insert(name.clone(), updated);
+        touched.insert(name);
+    }
+    Ok(touched)
+}
+
 pub fn validate(table: &McpTable) -> Result<()> {
     for (name, entry) in table {
-        entry
-            .validate()
-            .with_context(|| format!("`mcp.{name}` in config.toml"))?;
+        entry.validate().with_context(|| format!("`mcp.{name}`"))?;
     }
     Ok(())
 }
@@ -279,6 +386,69 @@ cwd = "."
             }
         );
         assert_eq!(entry.env["BOARD"], "jobs");
+    }
+
+    #[test]
+    fn a_workspace_file_defines_servers_and_tunes_the_ones_config_toml_declared() {
+        let path = Path::new("policies/--srv-app--.toml");
+        let mut table: McpTable =
+            toml::from_str("[scout]\ncommand = \"npx\"\ntimeout = 5\n").unwrap();
+        let value: toml::Value = toml::from_str(
+            "[scout]\ntimeout = 30\nexposure = \"direct\"\n[scout.tool-exposure]\nsearch = \"hidden\"\n\
+             [dev]\nlaunch = \"dev-server\"\nargs = [\"--port\", \"8787\"]\n",
+        )
+        .unwrap();
+        let touched = overlay(&mut table, &value, path).unwrap();
+        assert_eq!(touched.into_iter().collect::<Vec<_>>(), ["dev", "scout"]);
+        assert_eq!(table["scout"].command.as_deref(), Some("npx"));
+        assert_eq!(table["scout"].timeout(), Duration::from_secs(30));
+        assert_eq!(table["scout"].exposure(), Exposure::Direct);
+        assert_eq!(
+            table["scout"].exposure_of("search"),
+            Exposure::Hidden,
+            "a workspace may put one tool away"
+        );
+        assert_eq!(table["dev"].launch.as_deref(), Some("dev-server"));
+        assert_eq!(table["dev"].args, ["--port", "8787"]);
+    }
+
+    #[test]
+    fn a_workspace_file_may_not_change_what_a_declared_server_runs() {
+        let path = Path::new("policies/--srv-app--.toml");
+        let table: McpTable = toml::from_str("[scout]\ncommand = \"npx\"\n").unwrap();
+        for body in [
+            "command = \"/bin/other\"",
+            "url = \"https://x.example/mcp\"",
+            "launch = \"dev-server\"",
+        ] {
+            let value: toml::Value = toml::from_str(&format!("[scout]\n{body}\n")).unwrap();
+            let mut table = table.clone();
+            let err = format!("{:#}", overlay(&mut table, &value, path).unwrap_err());
+            assert!(err.contains("inherits what it runs"), "{body}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_workspace_file_defines_a_complete_server_or_nothing() {
+        let path = Path::new("policies/--srv-app--.toml");
+        for body in [
+            "args = [\"a\"]",
+            "launch = \"dev-server\"\ncwd = \".\"",
+            "command = \"\"",
+            "timeout = 0",
+            "exposure = \"codemode\"",
+            "tool-exposure = { \"*\" = \"direct\" }",
+        ] {
+            let value: toml::Value = toml::from_str(&format!("[dev]\n{body}\n")).unwrap();
+            let mut table = McpTable::new();
+            let err = format!("{:#}", overlay(&mut table, &value, path).unwrap_err());
+            assert!(err.contains("mcp.dev"), "{body}: {err}");
+            assert!(table.is_empty(), "{body} was applied anyway");
+        }
+        let value: toml::Value = toml::from_str("[dev]\nnonsense = 1\n").unwrap();
+        let mut table = McpTable::new();
+        let err = format!("{:#}", overlay(&mut table, &value, path).unwrap_err());
+        assert!(err.contains("unknown field `nonsense`"), "{err}");
     }
 
     #[test]

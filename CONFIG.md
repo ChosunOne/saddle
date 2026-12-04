@@ -49,7 +49,7 @@ would be no policy at all).
 | file | holds | who writes it |
 | --- | --- | --- |
 | `$XDG_CONFIG_HOME/saddle/config.toml` | every setting, including `[agent]` base grants | you, `/settings`, `/permissions`, `ctrl+s` |
-| `$XDG_CONFIG_HOME/saddle/policies/--<path>--.toml` | one workspace's grants, `[sandbox]` lists and launch-profile overrides | you, or `/permissions` |
+| `$XDG_CONFIG_HOME/saddle/policies/--<path>--.toml` | one workspace's grants, `[sandbox]` lists, launch profiles and MCP servers | you, or `/permissions` |
 | `$XDG_STATE_HOME/saddle/auth.json` | keys and OAuth tokens | `/login` only |
 | `$XDG_STATE_HOME/saddle/sessions.db` | saved conversations | the session |
 | `$XDG_STATE_HOME/saddle/audit/` | one chain per run | the session |
@@ -366,6 +366,10 @@ mcp = [{ server = "exa", tools = ["web_search_exa"] }]
   re-checks the grant), `direct` declares up front, `hidden` is never reachable.
 - `codemode` is refused by name: Saddle calls tools directly rather than generating code that calls
   them. MCP prompts, resources and images in results are refused rather than silently empty.
+- A `[mcp.<name>]` table may live in the workspace file too: a name `config.toml` does not declare is
+  defined whole there, and a declared one may have its `args`, `env`, `cwd`, `timeout`, `exposure` and
+  `tool-exposure` tuned, while what it runs stays global (D228). `saddle check` says which came from
+  the workspace file.
 - `saddle mcp auth <server>` performs a discovered OAuth sign-in, with tokens in `auth.json`;
   `saddle mcp logout` removes them; `/mcp` reports and restarts for one session.
 

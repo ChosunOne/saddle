@@ -20,7 +20,7 @@ Saddle keeps two directories, both outside every root:
 | --- | --- |
 | `$XDG_CONFIG_HOME/saddle/config.toml` | every setting below, in one file; `~/.config/saddle` when the variable is unset |
 | `$XDG_CONFIG_HOME/saddle/AGENTS.md` | the global instruction file, until `[context] global` names another (D32) |
-| `$XDG_CONFIG_HOME/saddle/policies/--<path>--.toml` | one protected overrides file per workspace (D63, D158, D184) |
+| `$XDG_CONFIG_HOME/saddle/policies/--<path>--.toml` | one protected overrides file per workspace: grants, sandbox lists, launch profiles and MCP servers (D63, D158, D184, D228) |
 | `$XDG_STATE_HOME/saddle/sessions.db` | the saved conversations, as a tree per workspace (D53) |
 | `$XDG_STATE_HOME/saddle/auth.json` | the keys and OAuth tokens `/login` stores (D85) |
 | `$XDG_STATE_HOME/saddle/models.json` | each endpoint's model list, context windows and prices (D34) |
@@ -28,10 +28,13 @@ Saddle keeps two directories, both outside every root:
 
 The workspace file's name is a readable encoding of the directory and is allowed to be approximate:
 the `workspace = "..."` line inside it is what counts, and a session refuses a file naming a
-different directory. It holds `[agent]` grants, `[plugin.<id>]` grants and `[sandbox]` lists; what it
-does not mention is taken from the base, and what it does mention replaces that scope for this
-directory, wider or narrower. It can also override individual [launch-profile fields](#launch-profiles).
-`/permissions` creates it on first use, and `saddle check` names it.
+different directory. It holds `[agent]` grants, `[plugin.<id>]` grants, `[sandbox]` lists,
+`[launch-profiles.<name>]` definitions and `[mcp.<name>]` servers; what it does not mention is taken
+from the base, and what it does mention replaces that scope for this directory, wider or narrower. It
+can also override individual [launch-profile fields](#launch-profiles) and individual
+[mcp fields](#mcp). Nothing in it is reachable by the agent: the file is person-written, and only a
+person's editor or `/permissions` writes it. `/permissions` creates it on first use, and
+`saddle check` names it.
 
 Neither directory is a root, and a path in one cannot become one. That is deliberate: a policy file
 inside the workspace would be writable by anything the agent runs (D42). `saddle check` prints the
@@ -702,6 +705,29 @@ claims it, a private directory otherwise. That is why `cwd` is refused beside `l
 server can `chdir` itself from its own `args`. `env` is still added on top of the minimal launch
 environment, because it is the server's own configuration (D107). `timeout` bounds each reply, not
 the server's lifetime, and `[launch-profiles].timeout-secs` does not apply to it.
+
+### Declaring a server for one workspace
+
+A `[mcp.<name>]` table may live in the workspace's own protected file as well as in `config.toml`
+(D228). A name `config.toml` does not declare is defined whole by the workspace file; a name it does
+declare may be tuned there — `description`, `args`, `env`, `cwd`, `timeout`, `exposure` and
+`tool-exposure` inherit, replace or clear — while what it runs (`command`, `url`, `launch`) stays what
+the global table says, because running something else belongs under a new name. The `workspace` line
+is required, as for `[sandbox]` and `[launch-profiles]`. The `mcp` grant is still what decides whether
+any of it may be called, so a server defined for one directory is inert until that directory's grants
+name it. `saddle check` marks a server the workspace file defined or tuned.
+
+```toml
+# policies/--srv-app--.toml
+workspace = "/srv/app"
+
+[mcp.dev]              # this directory alone has it
+launch = "dev"
+args = ["--port", "8787"]
+
+[mcp.exa]              # tune the one config.toml declares
+exposure = "direct"
+```
 
 ## tool-limits
 

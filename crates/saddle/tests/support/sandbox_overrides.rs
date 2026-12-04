@@ -189,3 +189,94 @@ fn invalid_override_operators_protected_paths_and_symlinked_authority_are_refuse
         );
     }
 }
+
+#[test]
+fn a_workspace_file_defines_or_tunes_an_mcp_server() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = Env::new();
+    let script = env.ws.path().join("fake-mcp.sh");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}\n' ;;
+    *'"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search","description":"finds things","inputSchema":{}}]}}\n' ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    env.write_config(&format!(
+        "\n[mcp.shared]\ncommand = {:?}\ntimeout = 60\n",
+        script.display().to_string()
+    ));
+    env.write_policy(
+        r#"
+version = 1
+
+[agent]
+fs-read = [{ root = "workspace" }]
+exec    = { timeout-secs = 20 }
+mcp     = [{ server = "shared", tools = ["search"] }, { server = "local", tools = ["search"] }]
+"#,
+    );
+    let listing = || {
+        let out = env.saddle(&["mcp", "list"]);
+        format!("{}{}", stdout(&out), stderr(&out))
+    };
+    let before = listing();
+    assert!(before.contains("shared  1 tool(s)"), "{before}");
+    assert!(before.contains("granted, but no [mcp.local]"), "{before}");
+
+    env.write_override(&format!(
+        "[mcp.local]\ncommand = {:?}\n[mcp.shared]\nexposure = \"direct\"\n",
+        script.display().to_string()
+    ));
+    let after = listing();
+    assert!(after.contains("shared  1 tool(s)"), "{after}");
+    assert!(after.contains("local  1 tool(s)"), "{after}");
+    let check = env.saddle(&["check"]);
+    assert!(check.status.success(), "{}", stderr(&check));
+    let text = stdout(&check);
+    for name in ["shared", "local"] {
+        assert!(
+            text.lines().any(|line| line.starts_with("mcp")
+                && line.contains(name)
+                && line.contains("workspace")),
+            "{name} is not marked as the workspace file's: {text}"
+        );
+    }
+
+    env.write_override(&format!(
+        "[mcp.shared]\ncommand = {:?}\n",
+        script.display().to_string()
+    ));
+    let refused = env.saddle(&["check"]);
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("inherits what it runs"),
+        "{}",
+        stderr(&refused)
+    );
+
+    fs::write(
+        env.override_path(),
+        format!(
+            "[mcp.local]\ncommand = {:?}\n",
+            script.display().to_string()
+        ),
+    )
+    .unwrap();
+    let unanchored = env.saddle(&["check"]);
+    assert!(!unanchored.status.success());
+    assert!(
+        stderr(&unanchored).contains("matching canonical workspace line"),
+        "{}",
+        stderr(&unanchored)
+    );
+}

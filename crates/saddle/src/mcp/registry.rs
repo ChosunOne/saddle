@@ -180,11 +180,11 @@ impl Registry {
             .find(|g| g.server == server)
             .cloned()
             .ok_or_else(|| anyhow!("`{server}` is not granted"))?;
-        let entry = self
-            .entries
-            .get(server)
-            .cloned()
-            .ok_or_else(|| anyhow!("`{server}` has no [mcp.{server}] table in config.toml"))?;
+        let entry = self.entries.get(server).cloned().ok_or_else(|| {
+            anyhow!(
+                "`{server}` has no [mcp.{server}] table in config.toml or this workspace's file"
+            )
+        })?;
         match entry.transport()? {
             Transport::Stdio { .. } | Transport::Launch { .. } => {
                 let helper = self.helper.clone().context("locating the saddle binary")?;
@@ -259,7 +259,7 @@ impl Registry {
 
     pub fn suspend(&mut self, server: &str) -> Result<String> {
         if !self.entries.contains_key(server) {
-            bail!("`{server}` has no [mcp.{server}] table in config.toml");
+            bail!("`{server}` has no [mcp.{server}] table in config.toml or this workspace's file");
         }
         self.suspended.insert(server.to_owned());
         self.servers.remove(server);
@@ -314,7 +314,7 @@ impl Registry {
         for grant in &self.grants {
             let Some(entry) = self.entries.get(&grant.server) else {
                 out.push(format!(
-                    "  {} — granted, but no [mcp.{}] table in config.toml, so it cannot start",
+                    "  {} — granted, but no [mcp.{}] table in config.toml or this workspace's file, so it cannot start",
                     grant.server, grant.server
                 ));
                 continue;

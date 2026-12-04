@@ -5344,6 +5344,31 @@ configuration (D107). `timeout` still bounds each reply, not the server's lifeti
 changes `url` servers, ordinary `exec`, or the scope enumeration: a launched server's own socket
 and file authority comes from the profile under the `run-binary` grant, never from `mcp` alone.
 
+**D228.** `[mcp.<name>]` may be declared in the protected workspace override file, not only in
+`config.toml`. The reason D104 gives for keeping server declarations out of the repository — no
+server arrives with a checkout — is about the file's location, not its scope: the workspace file
+lives in the config directory, outside every root, and only a person writes it (D42, D158). Leaving
+MCP global-only was an omission that D227 made visible, since a launch profile can be defined per
+workspace while the table naming it could not.
+
+The merge follows D184's field-level rule. A name `config.toml` does not declare is defined whole by
+the workspace file, which must still name exactly one of `command`, `launch` and `url` and passes the
+same validation as a global table. A name it does declare may be tuned — `description`, `args`,
+`env`, `cwd`, `timeout`, `exposure` and `tool-exposure` inherit when omitted, replace when supplied —
+but `command`, `url` and `launch` may not appear at all, because running something else belongs under
+a new name rather than behind an inherited one. The overlay is applied to a copy and validated before
+it reaches the session, so an invalid entry leaves neither a half-applied server nor a changed one.
+The canonical `workspace` line is required, as for `[sandbox]` and `[launch-profiles]`, and unknown
+top-level keys and unknown server fields remain errors.
+
+Setting a server's definition is not permission to reach it: the `mcp` grant still decides whether
+any of its tools may be called, and the grant's own rules are unchanged, so a server defined for one
+directory is inert until that directory's grants name it. `saddle check` marks a server the workspace
+file defined or tuned, and the merged table is what the session's registry, `saddle mcp call`,
+`saddle mcp list` and `saddle mcp auth` read — one table, not a second lookup of the global file.
+No other section joins the file here: `[roots]`, `[providers]`, `[standard-tools]` and `[tool-limits]`
+stay global, and widening that set needs its own decision.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |
