@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
@@ -154,87 +155,112 @@ pub fn cut_point(items: &[Item], keep: u64) -> usize {
     }
 }
 
-fn clip(s: &str, max: usize) -> String {
+fn clip(s: &str, max: usize) -> Cow<'_, str> {
     if s.len() <= max {
-        return s.to_owned();
+        return Cow::Borrowed(s);
     }
     let mut cut = max;
     while !s.is_char_boundary(cut) {
         cut -= 1;
     }
-    format!("{}[… {} more characters]", &s[..cut], s.len() - cut)
+    Cow::Owned(format!(
+        "{}[… {} more characters]",
+        &s[..cut],
+        s.len() - cut
+    ))
 }
 
-pub fn serialize(items: &[Item], max_chars: usize) -> String {
-    let mut parts = Vec::new();
-    for item in items {
-        let mut s = String::new();
-        match item {
-            Item::Contribution(value) => {
-                let _ = write!(s, "[Plugin fact]: {}", value.content);
+fn serialize_item(item: &Item) -> String {
+    let mut s = String::new();
+    match item {
+        Item::Contribution(value) => {
+            let _ = write!(s, "[Plugin fact]: {}", value.content);
+        }
+        Item::User(t) => {
+            let _ = write!(s, "[User]: {t}");
+        }
+        Item::Attached { text, images } => {
+            let _ = write!(s, "[User]: {text}");
+            for image in images {
+                let _ = write!(
+                    s,
+                    "\n[attached image {} ({}x{})]",
+                    image.name, image.width, image.height
+                );
             }
-            Item::User(t) => {
-                let _ = write!(s, "[User]: {t}");
-            }
-            Item::Attached { text, images } => {
-                let _ = write!(s, "[User]: {text}");
-                for image in images {
-                    let _ = write!(
-                        s,
-                        "\n[attached image {} ({}x{})]",
-                        image.name, image.width, image.height
-                    );
-                }
-            }
-            Item::Summary(t) => {
-                let _ = write!(s, "[Summary of the conversation before this point]: {t}");
-            }
-            Item::Assistant(ps) => {
-                for p in ps {
-                    match p {
-                        Part::Text(t) if !t.trim().is_empty() => {
-                            let _ = writeln!(s, "[Assistant]: {t}");
-                        }
-                        Part::Call(c) => {
-                            let input = c
-                                .input
-                                .as_ref()
-                                .map_or_else(Clone::clone, |v| v.to_string());
-                            let _ = writeln!(
-                                s,
-                                "[Assistant tool call]: {}({})",
-                                c.name,
-                                clip(&input, TOOL_INPUT_CHARS)
-                            );
-                        }
-                        _ => {}
+        }
+        Item::Summary(t) => {
+            let _ = write!(s, "[Summary of the conversation before this point]: {t}");
+        }
+        Item::Assistant(ps) => {
+            for p in ps {
+                match p {
+                    Part::Text(t) if !t.trim().is_empty() => {
+                        let _ = writeln!(s, "[Assistant]: {t}");
                     }
-                }
-            }
-            Item::ToolResults(rs) => {
-                for r in rs {
-                    let label = if r.is_error {
-                        "Tool error"
-                    } else {
-                        "Tool result"
-                    };
-                    let _ = writeln!(s, "[{label}]: {}", clip(&r.content, TOOL_RESULT_CHARS));
+                    Part::Call(c) => {
+                        let input = c.input.as_ref().map_or_else(
+                            |s| Cow::Borrowed(s.as_str()),
+                            |v| Cow::Owned(v.to_string()),
+                        );
+                        let _ = writeln!(
+                            s,
+                            "[Assistant tool call]: {}({})",
+                            c.name,
+                            clip(&input, TOOL_INPUT_CHARS)
+                        );
+                    }
+                    _ => {}
                 }
             }
         }
-        parts.push(s.trim_end().to_owned());
+        Item::ToolResults(rs) => {
+            for r in rs {
+                let label = if r.is_error {
+                    "Tool error"
+                } else {
+                    "Tool result"
+                };
+                let _ = writeln!(s, "[{label}]: {}", clip(&r.content, TOOL_RESULT_CHARS));
+            }
+        }
     }
-    let mut total: usize = parts.iter().map(|p| p.len() + 2).sum();
-    let mut start = 0;
-    while total > max_chars && start + 1 < parts.len() {
-        total -= parts[start].len() + 2;
-        start += 1;
+    s.truncate(s.trim_end().len());
+    s
+}
+
+pub fn serialize(items: &[Item], max_chars: usize) -> String {
+    const OMITTED: &str = "[The oldest messages were left out to fit.]\n\n";
+    let mut parts = Vec::new();
+    let mut remaining = max_chars;
+    for item in items.iter().rev() {
+        let part = serialize_item(item);
+        let cost = part.len() + 2;
+        if !parts.is_empty() && cost > remaining {
+            break;
+        }
+        remaining = remaining.saturating_sub(cost);
+        parts.push(part);
+        if remaining < 2 {
+            break;
+        }
     }
-    let mut out = String::new();
-    if start > 0 {
-        out.push_str("[The oldest messages were left out to fit.]\n\n");
+    let notice = if parts.len() < items.len() {
+        OMITTED
+    } else {
+        ""
+    };
+    let size = parts.iter().map(|part| part.len() + 2).sum::<usize>();
+    let mut out = String::with_capacity(notice.len() + size.saturating_sub(2));
+    out.push_str(notice);
+    let mut parts = parts.into_iter().rev();
+    if let Some(first) = parts.next() {
+        out.push_str(&first);
+        for part in parts {
+            out.push_str("\n\n");
+            out.push_str(&part);
+        }
     }
-    out.push_str(&parts[start..].join("\n\n"));
     out
 }
 
@@ -406,6 +432,48 @@ mod tests {
         let short = serialize(&items, 1000);
         assert!(short.starts_with("[The oldest messages were left out to fit.]"));
         assert!(!short.contains("before"));
+    }
+
+    #[test]
+    fn serialization_keeps_the_longest_suffix_that_fits() {
+        let choices = [
+            (Item::User("α  ".into()), "[User]: α"),
+            (Item::Assistant(vec![Part::Text(" ".into())]), ""),
+            (
+                Item::Assistant(vec![Part::Text("reply\n".into())]),
+                "[Assistant]: reply",
+            ),
+        ];
+        for mut sequence in 0..3_usize.pow(5) {
+            let (items, rendered): (Vec<_>, Vec<_>) = (0..5)
+                .map(|_| {
+                    let (item, text) = &choices[sequence % choices.len()];
+                    sequence /= choices.len();
+                    (item.clone(), *text)
+                })
+                .unzip();
+            for len in 0..=items.len() {
+                let rendered = &rendered[..len];
+                for budget in 0..=100 {
+                    let start = (0..len)
+                        .find(|&i| {
+                            i + 1 == len
+                                || rendered[i..].iter().map(|p| p.len() + 2).sum::<usize>()
+                                    <= budget
+                        })
+                        .unwrap_or(0);
+                    let notice = if start == 0 {
+                        ""
+                    } else {
+                        "[The oldest messages were left out to fit.]\n\n"
+                    };
+                    assert_eq!(
+                        serialize(&items[..len], budget),
+                        format!("{notice}{}", rendered[start..].join("\n\n"))
+                    );
+                }
+            }
+        }
     }
 
     #[test]

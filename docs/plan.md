@@ -1822,7 +1822,7 @@ summary on another thread and keeps generating.
   disturb the turn by construction rather than by discipline. Only text, a model and a usage come
   back, over a channel.
 - **The identity rule, not a length rule.** The summary replaces the prefix only if the items being
-  replaced are still exactly the items that were summarized (`with_summary`). A turn that appends
+  replaced are still exactly the items that were summarized (`matching_prefix`). A turn that appends
   leaves the prefix alone, so the summary still fits and whatever the turn added is kept. A
   conversation that was cleared, rewound, resumed or already compacted does not, and the summary is
   discarded. Length alone would have been a bug: a rewind can leave a conversation the same length

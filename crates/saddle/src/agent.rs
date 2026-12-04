@@ -15,6 +15,7 @@ use std::collections::VecDeque;
 use std::env;
 use std::fmt::Write as _;
 use std::mem;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
@@ -220,14 +221,8 @@ impl Ui for CompactSink<'_> {
     }
 }
 
-fn with_summary(items: &[Item], cut: usize, prefix: &[Item], summary: &str) -> Option<Vec<Item>> {
-    if cut == 0 || items.len() < cut || items[..cut] != *prefix {
-        return None;
-    }
-    let mut out = Vec::with_capacity(items.len() - cut + 1);
-    out.push(Item::Summary(summary.to_owned()));
-    out.extend_from_slice(&items[cut..]);
-    Some(out)
+fn matching_prefix(items: &[Item], prefix: &[Item]) -> Option<NonZeroUsize> {
+    NonZeroUsize::new(prefix.len()).filter(|_| items.starts_with(prefix))
 }
 
 struct Silent;
@@ -243,19 +238,17 @@ struct Summary {
     usage: Usage,
 }
 
-struct Landed<'a> {
+struct Landed {
     reason: Reason,
-    cut: usize,
+    cut: NonZeroUsize,
     before: u64,
-    summary: &'a Summary,
-    new_items: Vec<Item>,
+    summary: Summary,
 }
 
 struct Background {
     done: Receiver<Result<Summary, String>>,
     prefix: Vec<Item>,
     before: u64,
-    cut: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -661,13 +654,11 @@ impl Agent {
                 usage: reply.usage,
             })
         };
-        self.begin_background(Reason::Background, cut, prefix, before, ui, job)
+        self.begin_background(prefix, before, ui, job)
     }
 
     fn begin_background<F>(
         &mut self,
-        reason: Reason,
-        cut: usize,
         prefix: Vec<Item>,
         before: u64,
         ui: &mut dyn Ui,
@@ -680,17 +671,16 @@ impl Agent {
             return false;
         }
         ui.compaction(compact::Event::Started {
-            reason,
+            reason: Reason::Background,
             tokens: before,
             window: self.context_window(),
-            messages: cut,
+            messages: prefix.len(),
         });
         let (tx, done) = mpsc::channel();
         self.background = Some(Background {
             done,
             prefix,
             before,
-            cut,
         });
         let spawned = Builder::new()
             .name("saddle-compaction".into())
@@ -761,7 +751,7 @@ impl Agent {
                 return Ok(());
             }
         };
-        if with_summary(&self.items, background.cut, &background.prefix, "").is_none() {
+        let Some(cut) = matching_prefix(&self.items, &background.prefix) else {
             self.record_spend(&summary.usage, RequestKind::Summary, 0, 0, ui);
             self.log(
                 session,
@@ -770,23 +760,14 @@ impl Agent {
             )?;
             ui.note("a background compaction finished, but the conversation had changed; it was discarded");
             return Ok(());
-        }
-        let Some(new_items) = with_summary(
-            &self.items,
-            background.cut,
-            &background.prefix,
-            &summary.text,
-        ) else {
-            return Ok(());
         };
         self.install_summary(
             session,
             Landed {
                 reason: Reason::Background,
-                cut: background.cut,
+                cut,
                 before: background.before,
-                summary: &summary,
-                new_items,
+                summary,
             },
             ui,
         )
@@ -795,7 +776,7 @@ impl Agent {
     fn install_summary(
         &mut self,
         session: &mut Session,
-        landed: Landed<'_>,
+        landed: Landed,
         ui: &mut dyn Ui,
     ) -> Result<()> {
         let Landed {
@@ -803,8 +784,8 @@ impl Agent {
             cut,
             before,
             summary,
-            new_items,
         } = landed;
+        let cut = cut.get();
         self.log(
             session,
             json!({
@@ -816,16 +797,16 @@ impl Agent {
             "conversation compacted",
         )?;
         self.record_spend(&summary.usage, RequestKind::Summary, 0, 0, ui);
-        let kept_len = new_items.len() - 1;
+        let kept_len = self.items.len() - cut;
         if reason == Reason::Background {
             ui.compaction(compact::Event::Text(summary.text.clone()));
         }
-        self.items = new_items;
         if let (Some(store), Some(id)) = (&self.store, &self.saved)
             && let Err(e) = store.compaction(id, &summary.text, kept_len)
         {
             self.saving_failed(e, ui);
         }
+        drop(self.items.splice(..cut, [Item::Summary(summary.text)]));
         self.context_tokens = 0;
         self.measured = 0;
         let after = self.context_estimate();
@@ -892,23 +873,24 @@ impl Agent {
             ui.note("no provider chosen yet: /login picks one");
             return Ok(Compacted::Failed);
         };
-        let cut = compact::cut_point(&self.items, self.compaction.keep_recent);
-        if cut == 0 {
+        let Some(cut) =
+            NonZeroUsize::new(compact::cut_point(&self.items, self.compaction.keep_recent))
+        else {
             if reason == Reason::Manual {
                 ui.note("nothing to compact yet");
             }
             return Ok(Compacted::Nothing);
-        }
+        };
         let window = self.context_window();
         let before = self.context_estimate();
         ui.compaction(compact::Event::Started {
             reason,
             tokens: before,
             window,
-            messages: cut,
+            messages: cut.get(),
         });
         let room = window.saturating_sub(self.compaction.reserve).max(8_000) as usize * 3;
-        let text = compact::serialize(&self.items[..cut], room);
+        let text = compact::serialize(&self.items[..cut.get()], room);
         let request = [Item::User(compact::request(
             &text,
             &session.setup.workspace,
@@ -965,22 +947,17 @@ impl Agent {
             ui.compaction(compact::Event::Failed(why));
             return Ok(Compacted::Failed);
         }
-        let kept = self.items.split_off(cut);
-        let mut new_items = Vec::with_capacity(kept.len() + 1);
-        new_items.push(Item::Summary(summary.clone()));
-        new_items.extend(kept);
         self.install_summary(
             session,
             Landed {
                 reason,
                 cut,
                 before,
-                summary: &Summary {
+                summary: Summary {
                     text: summary,
                     model: reply.model,
                     usage: reply.usage,
                 },
-                new_items,
             },
             ui,
         )?;
@@ -2387,6 +2364,7 @@ mod tests {
     use crate::compact::Settings;
     use crate::compact::tests_support;
     use crate::config::CompactionConfig;
+    use crate::config::Overrides;
     use crate::provider::Api;
     use crate::provider::Auth;
     use crate::provider::ProviderConfig;
@@ -2397,6 +2375,7 @@ mod tests {
     use crate::provider::ToolCall;
     use std::sync::mpsc;
     use std::time::Duration;
+    use tempfile::tempdir;
 
     #[test]
     fn a_shared_command_splits_back_into_the_command_and_its_output() {
@@ -2565,7 +2544,6 @@ mod tests {
             done: rx,
             prefix: vec![Item::User("earlier".into())],
             before: 40_000,
-            cut: 1,
         });
         agent.clear();
         assert!(agent.items.is_empty());
@@ -2706,21 +2684,40 @@ mod tests {
 
     #[test]
     fn a_summary_is_installed_over_the_text_it_summarized_and_nothing_else() {
-        let prefix = vec![
-            Item::User("one".into()),
-            Item::Assistant(vec![Part::Text("two".into())]),
-        ];
-        let grown = {
-            let mut items = prefix.clone();
-            items.push(Item::User("three".into()));
-            items.push(Item::Assistant(vec![Part::Text("four".into())]));
-            items
+        let mut agent = sized(80_000, 100_000, settings());
+        let prefix = vec![Item::User("one".into())];
+        agent.items = prefix.clone();
+        let tail = "two".repeat(1_000);
+        let tail_ptr = tail.as_ptr();
+        let mut ui = Recording::default();
+        let workspace = tempdir().unwrap();
+        let xdg = tempdir().unwrap();
+        unsafe {
+            env::set_var("XDG_CONFIG_HOME", xdg.path().join("config"));
+            env::set_var("XDG_STATE_HOME", xdg.path().join("state"));
+            env::set_var("HOME", xdg.path().join("home"));
+        }
+        let mut session =
+            Session::open_with(workspace.path(), None, &Overrides::default()).unwrap();
+        let job = || {
+            Ok(Summary {
+                text: "the summary".into(),
+                model: "m".into(),
+                usage: Usage::default(),
+            })
         };
-        let out = with_summary(&grown, 2, &prefix, "the summary").expect("it still fits");
-        assert_eq!(out.len(), 3, "one summary and the two new items");
-        assert_eq!(out[0], Item::Summary("the summary".into()));
-        assert_eq!(out[1], Item::User("three".into()));
-        assert_eq!(out[2], Item::Assistant(vec![Part::Text("four".into())]));
+        assert!(agent.begin_background(prefix, 1, &mut ui, job));
+        agent.items.push(Item::User(tail));
+        assert!(
+            agent
+                .wait_background(&mut session, &mut ui)
+                .expect("summary landed")
+        );
+        assert_eq!(agent.items[0], Item::Summary("the summary".into()));
+        let [_, Item::User(kept)] = agent.items.as_slice() else {
+            panic!("expected just the summary and the appended item");
+        };
+        assert_eq!(kept.as_ptr(), tail_ptr, "the retained text was not copied");
     }
 
     #[test]
@@ -2734,25 +2731,25 @@ mod tests {
             Item::Assistant(vec![Part::Text("different".into())]),
         ];
         assert!(
-            with_summary(&same_length, 2, &prefix, "s").is_none(),
+            matching_prefix(&same_length, &prefix).is_none(),
             "the same length, different text"
         );
         let shortened = vec![Item::User("one".into())];
         assert!(
-            with_summary(&shortened, 2, &prefix, "s").is_none(),
+            matching_prefix(&shortened, &prefix).is_none(),
             "the conversation shrank"
         );
         let emptied: Vec<Item> = Vec::new();
         assert!(
-            with_summary(&emptied, 2, &prefix, "s").is_none(),
+            matching_prefix(&emptied, &prefix).is_none(),
             "it was cleared"
         );
         let rewound = vec![
             Item::User("another question".into()),
             Item::Assistant(vec![Part::Text("two".into())]),
         ];
-        assert!(with_summary(&rewound, 2, &prefix, "s").is_none());
-        assert!(with_summary(&prefix, 0, &[], "s").is_none());
+        assert!(matching_prefix(&rewound, &prefix).is_none());
+        assert!(matching_prefix(&prefix, &[]).is_none());
     }
 
     #[test]
@@ -2767,7 +2764,7 @@ mod tests {
                 usage: Usage::default(),
             })
         };
-        assert!(agent.begin_background(Reason::Background, 1, items.clone(), 80_000, &mut ui, job));
+        assert!(agent.begin_background(items.clone(), 80_000, &mut ui, job));
         assert!(agent.background.is_some(), "it is running");
         assert!(
             !agent.background_due(),
@@ -2804,11 +2801,9 @@ mod tests {
                 usage: Usage::default(),
             })
         };
-        assert!(agent.begin_background(Reason::Background, 1, items.clone(), 1, &mut ui, quiet));
+        assert!(agent.begin_background(items.clone(), 1, &mut ui, quiet));
         assert!(
-            !agent.begin_background(Reason::Background, 1, items, 1, &mut ui, || Err(
-                "second".into()
-            )),
+            !agent.begin_background(items, 1, &mut ui, || Err("second".into())),
             "the second is refused rather than queued"
         );
     }
