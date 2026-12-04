@@ -181,7 +181,13 @@ fn send_new_address(fd: libc::c_int, message: &[u8]) -> Result<(), String> {
     }
 }
 
-pub fn resolvers(text: &str) -> Vec<IpAddr> {
+pub fn system_resolvers() -> Vec<IpAddr> {
+    fs::read_to_string("/etc/resolv.conf")
+        .map(|text| resolvers(&text))
+        .unwrap_or_default()
+}
+
+fn resolvers(text: &str) -> Vec<IpAddr> {
     let mut out: Vec<IpAddr> = Vec::new();
     for line in text.lines() {
         let line = line.trim();

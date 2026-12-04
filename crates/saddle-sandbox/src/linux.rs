@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::env;
 use std::env::consts;
-use std::fs;
 use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -21,7 +20,7 @@ use seccompiler::{
     SeccompRule, TargetArch,
 };
 
-use crate::{SandboxError, SandboxSpec, resolve_program};
+use crate::{FIRST_LISTEN_FD, SandboxError, SandboxSpec, TRANSFER_LISTEN_FD, resolve_program};
 
 const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
 
@@ -62,10 +61,10 @@ fn listener_environment(spec: &SandboxSpec) -> Result<Vec<(String, String)>, San
         return Ok(Vec::new());
     }
     for (index, name) in spec.listen.iter().enumerate() {
-        let from = crate::TRANSFER_LISTEN_FD
-            + i32::try_from(index).map_err(|_| SandboxError::Spec("too many listeners".into()))?;
-        let to = crate::FIRST_LISTEN_FD
-            + i32::try_from(index).map_err(|_| SandboxError::Spec("too many listeners".into()))?;
+        let index =
+            i32::try_from(index).map_err(|_| SandboxError::Spec("too many listeners".into()))?;
+        let from = TRANSFER_LISTEN_FD + index;
+        let to = FIRST_LISTEN_FD + index;
         if unsafe { libc::dup2(from, to) } < 0 {
             return Err(SandboxError::Spec(format!(
                 "listener {name} did not arrive: {}",
@@ -85,9 +84,7 @@ pub(crate) fn start_network(spec: &SandboxSpec) -> bool {
     let Some(net) = &spec.net else {
         return false;
     };
-    let resolvers = fs::read_to_string("/etc/resolv.conf")
-        .map(|text| namespaces::resolvers(&text))
-        .unwrap_or_default();
+    let resolvers = namespaces::system_resolvers();
     if let Err(why) = namespaces::enter(&resolvers) {
         eprintln!("saddle-sandbox: no network for this command: {why}");
         return false;

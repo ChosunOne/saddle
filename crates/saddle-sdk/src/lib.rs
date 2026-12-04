@@ -88,32 +88,27 @@ pub mod question {
 pub mod persist {
     pub use crate::saddle::host::persist::{Change, Expectation, apply, get};
     pub fn put(key: &str, value: &[u8]) -> Result<(), String> {
-        apply(&[Change {
-            key: key.into(),
-            value: Some(value.into()),
-            expected: Expectation::Any,
-        }])
-        .map(|_| ())
+        change(key, Expectation::Any, Some(value)).map(|_| ())
     }
     pub fn remove(key: &str) -> Result<(), String> {
-        apply(&[Change {
-            key: key.into(),
-            value: None,
-            expected: Expectation::Any,
-        }])
-        .map(|_| ())
+        change(key, Expectation::Any, None).map(|_| ())
     }
     pub fn compare_exchange(
         key: &str,
         expected: Option<&[u8]>,
         value: Option<&[u8]>,
     ) -> Result<bool, String> {
+        let expected = expected.map_or(Expectation::Missing, |bytes| {
+            Expectation::Value(bytes.into())
+        });
+        change(key, expected, value)
+    }
+
+    fn change(key: &str, expected: Expectation, value: Option<&[u8]>) -> Result<bool, String> {
         apply(&[Change {
             key: key.into(),
             value: value.map(Into::into),
-            expected: expected.map_or(Expectation::Missing, |bytes| {
-                Expectation::Value(bytes.into())
-            }),
+            expected,
         }])
     }
 }

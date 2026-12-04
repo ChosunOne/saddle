@@ -1,6 +1,6 @@
 use crate::component::runtime_supports_scope;
 use crate::narrow::covers;
-use crate::policy::Sessions;
+use crate::policy::{ExecGrant, Sessions};
 use crate::{Grants, RootName, Scope};
 
 #[derive(Debug, thiserror::Error)]
@@ -33,7 +33,7 @@ pub fn read_tool(agent: &Grants, plugin: &Grants) -> Result<Grants, DelegationEr
                 | Scope::ContextContribute
                 | Scope::Ui
                 | Scope::Persist
-        ) && !agent.scopes().contains(&scope)
+        ) && !agent.plain.contains_key(&scope)
         {
             return Err(DelegationError::Scope(scope));
         }
@@ -44,17 +44,15 @@ pub fn read_tool(agent: &Grants, plugin: &Grants) -> Result<Grants, DelegationEr
         tool_write: plugin.tool_write.clone(),
         ..Grants::default()
     };
-    if let Some(want) = plugin.plain.get(&Scope::TranscriptRead) {
+    if let Some(grant) = out.plain.get_mut(&Scope::TranscriptRead) {
         let parent = agent
             .plain
             .get(&Scope::TranscriptRead)
             .ok_or(DelegationError::Scope(Scope::TranscriptRead))?;
-        let mut grant = want.clone();
-        grant.sessions = match (want.sessions, parent.sessions) {
+        grant.sessions = match (grant.sessions, parent.sessions) {
             (Sessions::Workspace, Sessions::Workspace) => Sessions::Workspace,
             _ => Sessions::SelfOnly,
         };
-        out.plain.insert(Scope::TranscriptRead, grant);
     }
     if let Some(want) = &plugin.model_invoke {
         let parent = agent
@@ -84,9 +82,7 @@ pub fn read_tool(agent: &Grants, plugin: &Grants) -> Result<Grants, DelegationEr
                 "exec environment exceeds parent grant".into(),
             ));
         }
-        let mut grant = want.clone();
-        grant.timeout = want.timeout.min(parent.timeout);
-        grant.listen = want
+        let listen = want
             .listen
             .iter()
             .filter_map(|want| {
@@ -97,7 +93,13 @@ pub fn read_tool(agent: &Grants, plugin: &Grants) -> Result<Grants, DelegationEr
                     .cloned()
             })
             .collect();
-        out.exec = Some(grant);
+        out.exec = Some(ExecGrant {
+            rule: want.rule.clone(),
+            why: want.why.clone(),
+            env: want.env.clone(),
+            timeout: want.timeout.min(parent.timeout),
+            listen,
+        });
     }
     for want in &plugin.run_binary {
         if agent.launch_profile(&want.profile).is_none() {
@@ -142,19 +144,13 @@ pub fn read_tool(agent: &Grants, plugin: &Grants) -> Result<Grants, DelegationEr
         (&plugin.fs_write, &agent.fs_write, &mut out.fs_write),
     ] {
         for want in wants {
-            let held: Vec<_> = parent.iter().filter(|g| g.root == want.root).collect();
-            if held.is_empty() {
+            let mut held = parent.iter().filter(|g| g.root == want.root).peekable();
+            if held.peek().is_none() {
                 return Err(DelegationError::Root(want.root.clone()));
             }
             for grant in held {
-                let mut exclude = want.exclude.clone();
-                for pattern in &grant.exclude {
-                    if !exclude.contains(pattern) {
-                        exclude.push(pattern.clone());
-                    }
-                }
                 output.push(
-                    want.with_exclusions(exclude)
+                    want.with_parent_exclusions(&grant.exclude)
                         .map_err(DelegationError::Exclusions)?,
                 );
             }

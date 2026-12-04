@@ -1,4 +1,4 @@
-use globset::{GlobBuilder, GlobMatcher};
+use globset::{Candidate, GlobBuilder, GlobMatcher};
 
 pub const FILES: &[&str] = &[".gitignore", ".ignore", ".fdignore"];
 
@@ -15,6 +15,7 @@ pub struct Rules {
 
 impl Rules {
     pub fn add(&mut self, text: &str, base: &str) {
+        let mut pattern = String::new();
         for line in text.lines() {
             let line = line.trim();
             let escaped = line.starts_with("\\#") || line.starts_with("\\!");
@@ -38,16 +39,15 @@ impl Rules {
             if line.is_empty() {
                 continue;
             }
-            let prefix = if base.is_empty() {
-                String::new()
-            } else {
-                format!("{base}/")
-            };
-            let pattern = if anchored {
-                format!("{prefix}{line}")
-            } else {
-                format!("{prefix}**/{line}")
-            };
+            pattern.clear();
+            if !base.is_empty() {
+                pattern.push_str(base);
+                pattern.push('/');
+            }
+            if !anchored {
+                pattern.push_str("**/");
+            }
+            pattern.push_str(line);
             if let Ok(glob) = GlobBuilder::new(&pattern).literal_separator(true).build() {
                 self.rules.push(Rule {
                     glob: glob.compile_matcher(),
@@ -59,13 +59,12 @@ impl Rules {
     }
 
     pub fn ignored(&self, rel: &str, is_dir: bool) -> bool {
-        let mut ignored = false;
-        for r in &self.rules {
-            if (!r.dir_only || is_dir) && r.glob.is_match(rel) {
-                ignored = !r.negate;
-            }
-        }
-        ignored
+        let candidate = Candidate::new(rel);
+        self.rules
+            .iter()
+            .rev()
+            .find(|rule| (!rule.dir_only || is_dir) && rule.glob.is_match_candidate(&candidate))
+            .is_some_and(|rule| !rule.negate)
     }
 }
 
@@ -92,9 +91,11 @@ mod tests {
     fn a_rule_from_a_subdirectory_is_prefixed() {
         let mut r = Rules::default();
         r.add("*.tmp\n", "");
-        r.add("*.tmp\n", "crates");
+        r.add("!keep.tmp\n", "crates");
         assert!(r.ignored("crates/x.tmp", false));
         assert!(r.ignored("x.tmp", false));
+        assert!(!r.ignored("crates/deep/keep.tmp", false));
+        assert!(r.ignored("other/keep.tmp", false));
         assert!(!r.ignored("other/x.rs", false));
     }
 

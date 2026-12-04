@@ -101,11 +101,11 @@ fn keyword(qpath: &QPath<'_>) -> Option<Symbol> {
     let QPath::Resolved(_, path) = qpath else {
         return None;
     };
-    if path.segments.len() < 2 {
+    let [first, _, ..] = path.segments else {
         return None;
-    }
-    let first = path.segments.first()?.ident;
-    matches!(first.name, CRATE | SELF_LOWER | SUPER).then_some(first.name)
+    };
+    let name = first.ident.name;
+    matches!(name, CRATE | SELF_LOWER | SUPER).then_some(name)
 }
 
 fn check(cx: &LateContext<'_>, qpath: &QPath<'_>) {

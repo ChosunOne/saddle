@@ -97,11 +97,22 @@ pub struct FsGrant {
 }
 
 impl FsGrant {
-    pub(crate) fn with_exclusions(&self, exclude: Vec<String>) -> Result<Self, String> {
+    pub(crate) fn with_parent_exclusions<'a>(
+        &self,
+        patterns: impl IntoIterator<Item = &'a String>,
+    ) -> Result<Self, String> {
+        let mut exclude = self.exclude.clone();
+        for pattern in patterns {
+            if !exclude.contains(pattern) {
+                exclude.push(pattern.clone());
+            }
+        }
         Ok(Self {
+            rule: self.rule.clone(),
+            why: self.why.clone(),
+            root: self.root.clone(),
             exclude_set: exclude_set(&exclude)?,
             exclude,
-            ..self.clone()
         })
     }
 

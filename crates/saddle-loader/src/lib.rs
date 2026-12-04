@@ -1356,8 +1356,6 @@ impl Loader {
         let ty = component.component_type();
         let imports = interfaces(Direction::Import, ty.imports(engine))?;
         let exports = interfaces(Direction::Export, ty.exports(engine))?;
-        let imports = imports.iter().map(String::as_str);
-        let exports = exports.iter().map(String::as_str);
         let checked = if bundled {
             check_embedded_component(&scopes, imports, exports, &manifest.id)
         } else {
@@ -1603,12 +1601,11 @@ fn check_tool_types(engine: &Engine, ty: &ComponentType) -> Result<(), Error> {
 
 fn interfaces<'a>(
     direction: Direction,
-    items: impl IntoIterator<Item = (impl AsRef<str>, ComponentExtern<'a>)>,
-) -> Result<Vec<String>, Error> {
+    items: impl IntoIterator<Item = (&'a str, ComponentExtern<'a>)>,
+) -> Result<Vec<&'a str>, Error> {
     items
         .into_iter()
         .map(|(name, item)| {
-            let name = name.as_ref();
             if name.starts_with("saddle:") && !name.ends_with("@0.1.0") {
                 return Err(Error::Refused(format!(
                     "{direction} `{name}`: initial runtime supports saddle ABI 0.1.0"
@@ -1619,7 +1616,7 @@ fn interfaces<'a>(
                     "{direction} `{name}` is not an interface instance"
                 )));
             }
-            Ok(name.to_owned())
+            Ok(name)
         })
         .collect()
 }

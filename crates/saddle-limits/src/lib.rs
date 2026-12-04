@@ -9,7 +9,7 @@ macro_rules! budgets {
             pub $name: $ty,)* }
         pub const DEFAULTS: Budgets = Budgets { $($name: $default,)* };
         impl Default for Budgets {
-            fn default() -> Self { DEFAULTS.clone() }
+            fn default() -> Self { DEFAULTS }
         }
         impl Budgets {
             pub fn validate(&self) -> Result<(), String> {
@@ -141,7 +141,7 @@ budgets! {
     query_steps: usize = 1_000_000,
 }
 
-thread_local! { static CURRENT: RefCell<Budgets> = RefCell::new(Budgets::default()); }
+thread_local! { static CURRENT: RefCell<Budgets> = const { RefCell::new(DEFAULTS) }; }
 
 pub fn current() -> Budgets {
     CURRENT.with(|value| value.borrow().clone())

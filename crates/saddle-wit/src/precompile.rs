@@ -1,4 +1,4 @@
-use saddle_limits::Budgets;
+use saddle_limits::{Budgets, DEFAULTS};
 use wasmtime::{Config, Engine};
 
 #[derive(Debug, thiserror::Error)]
@@ -25,7 +25,7 @@ pub fn compiler_config(budgets: &Budgets, target: &str) -> Result<Config, Error>
 }
 
 pub fn precompile_component(bytes: &[u8], target: &str) -> Result<Vec<u8>, Error> {
-    let engine = Engine::new(&compiler_config(&Budgets::default(), target)?)
+    let engine = Engine::new(&compiler_config(&DEFAULTS, target)?)
         .map_err(|error| Error::Engine(format!("{error:#}")))?;
     engine
         .precompile_component(bytes)

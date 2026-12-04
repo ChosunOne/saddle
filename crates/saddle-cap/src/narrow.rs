@@ -25,24 +25,14 @@ fn narrow_fs(
     }
     let mut out = Vec::new();
     for want in asked {
-        let held: Vec<&FsGrant> = agent.iter().filter(|g| g.root == want.root).collect();
-        if held.is_empty() {
+        let mut held = agent.iter().filter(|g| g.root == want.root).peekable();
+        if held.peek().is_none() {
             return Err(format!(
                 "{what} asks to {verb} root `{}`, which the agent does not hold",
                 want.root
             ));
         }
-        let mut exclude: Vec<String> = want.exclude.clone();
-        for grant in held {
-            for pattern in &grant.exclude {
-                if !exclude.iter().any(|e| e == pattern) {
-                    exclude.push(pattern.clone());
-                }
-            }
-        }
-        let mut narrowed = want.with_exclusions(exclude)?;
-        narrowed.rule = want.rule.clone();
-        out.push(narrowed);
+        out.push(want.with_parent_exclusions(held.flat_map(|grant| &grant.exclude))?);
     }
     Ok(out)
 }
@@ -78,13 +68,16 @@ fn covers_host(outer: &HostPattern, inner: &HostPattern) -> bool {
         (HostPattern::Exact(a), HostPattern::Exact(b)) => a.eq_ignore_ascii_case(b),
         (HostPattern::Exact(_), _) => false,
         (HostPattern::Suffix(suffix), HostPattern::Suffix(inner)) => {
-            suffix.eq_ignore_ascii_case(inner) || inner.ends_with(&format!(".{suffix}"))
+            suffix.eq_ignore_ascii_case(inner) || is_subdomain(inner, suffix)
         }
-        (HostPattern::Suffix(suffix), HostPattern::Exact(host)) => {
-            host.ends_with(&format!(".{suffix}"))
-        }
+        (HostPattern::Suffix(suffix), HostPattern::Exact(host)) => is_subdomain(host, suffix),
         (HostPattern::Suffix(_), HostPattern::Any) => false,
     }
+}
+
+fn is_subdomain(host: &str, suffix: &str) -> bool {
+    host.strip_suffix(suffix)
+        .is_some_and(|head| head.ends_with('.'))
 }
 
 fn describe_net(grant: &NetGrant) -> String {

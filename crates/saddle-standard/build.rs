@@ -104,19 +104,20 @@ fn from_source(workspace: &Path, artifacts: &Path, out: &Path) -> Result<(), Box
     }
     let built = guests.join("wasm32-unknown-unknown/release/examples");
     let target = env::var("TARGET")?;
-    let mut tools = Vec::new();
+    let mut tools = Vec::with_capacity(NAMES.len());
     for name in NAMES {
         let wasm = componentize(&built.join(format!("{name}.wasm")))?;
         let manifest = Manifest::parse(&fs::read_to_string(
             workspace.join(format!("crates/saddle-tools/plugins/{name}/plugin.toml")),
         )?)?;
         let id = format!("standard-{}", name.replace('_', "-"));
-        let scopes = manifest
-            .scopes
-            .iter()
-            .map(|scope| format!("\"{scope}\""))
-            .collect::<Vec<_>>()
-            .join(",");
+        let mut scopes = String::new();
+        for (index, scope) in manifest.scopes.iter().enumerate() {
+            if index != 0 {
+                scopes.push(',');
+            }
+            let _ = write!(scopes, "\"{scope}\"");
+        }
         tools.push(Built {
             file: (*name).to_string(),
             id: Some(id.clone()),
@@ -130,7 +131,7 @@ fn from_source(workspace: &Path, artifacts: &Path, out: &Path) -> Result<(), Box
             wasm,
         });
     }
-    let mut examples = Vec::new();
+    let mut examples = Vec::with_capacity(EXAMPLES.len());
     for example in EXAMPLES {
         let wasm = componentize(&built.join(format!("{example}.wasm")))?;
         examples.push(Built {
@@ -268,8 +269,10 @@ fn include(dir: &str, file: &str) -> String {
 }
 
 fn digest(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    let digest = Sha256::digest(bytes);
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
 }

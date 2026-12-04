@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
+use std::iter;
 use std::sync::{Arc, Mutex};
 
 use crate::audit::sha256_hex;
@@ -116,10 +117,10 @@ impl Request<'_> {
                 path,
                 headers,
             } => {
-                let mut args = json!({
-                    "method": method,
-                    "url": format!("{scheme}://{host}:{port}{}", redact_query(path)),
-                });
+                let mut url = format!("{scheme}://{host}:{port}");
+                append_redacted_path(&mut url, path);
+                let mut args = json!({"method": method});
+                args["url"] = Value::String(url);
                 if !headers.is_empty() {
                     args["headers"] = json!(headers);
                 }
@@ -155,18 +156,24 @@ impl Request<'_> {
     }
 }
 
-fn redact_query(path: &str) -> String {
+fn append_redacted_path(url: &mut String, path: &str) {
     let Some((head, query)) = path.split_once('?') else {
-        return path.to_owned();
+        url.push_str(path);
+        return;
     };
-    let redacted: Vec<String> = query
-        .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((k, _)) => format!("{k}=…"),
-            None => pair.to_owned(),
-        })
-        .collect();
-    format!("{head}?{}", redacted.join("&"))
+    url.push_str(head);
+    url.push('?');
+    for (index, pair) in query.split('&').enumerate() {
+        if index != 0 {
+            url.push('&');
+        }
+        if let Some((key, _)) = pair.split_once('=') {
+            url.push_str(key);
+            url.push_str("=…");
+        } else {
+            url.push_str(pair);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,12 +248,11 @@ impl Engine {
         }
     }
 
-    fn model_owners(who: &Principal) -> Vec<Principal> {
-        if matches!(who, Principal::Plugin(_)) {
-            vec![Principal::Agent, who.clone()]
-        } else {
-            vec![who.clone()]
-        }
+    fn model_owners(who: &Principal) -> impl Iterator<Item = &Principal> {
+        matches!(who, Principal::Plugin(_))
+            .then_some(&Principal::Agent)
+            .into_iter()
+            .chain(iter::once(who))
     }
     fn reserve_model(&self, who: &Principal, tokens: u64, cost: Option<f64>) -> Decision {
         if cost.is_some_and(|value| !value.is_finite() || value < 0.0) {
@@ -260,7 +266,7 @@ impl Engine {
         for owner in Self::model_owners(who) {
             let Some(grant) = self
                 .policy
-                .grants(&owner)
+                .grants(owner)
                 .and_then(|grants| grants.model_invoke.as_ref())
             else {
                 return Decision::deny(
@@ -270,7 +276,7 @@ impl Engine {
             };
             if let Some(limit) = grant.tokens_per_session
                 && spent
-                    .get(&owner)
+                    .get(owner)
                     .copied()
                     .unwrap_or(0)
                     .saturating_add(tokens)
@@ -285,7 +291,7 @@ impl Engine {
                 cost.is_none_or(|cost| {
                     !cost.is_finite()
                         || cost < 0.0
-                        || money.get(&owner).copied().unwrap_or(0.0) + cost > limit
+                        || money.get(owner).copied().unwrap_or(0.0) + cost > limit
                 })
             }) {
                 return Decision::deny(
@@ -296,7 +302,7 @@ impl Engine {
         }
         for owner in Self::model_owners(who) {
             *spent.entry(owner.clone()).or_default() += tokens;
-            *money.entry(owner).or_default() += cost.unwrap_or(0.0);
+            *money.entry(owner.clone()).or_default() += cost.unwrap_or(0.0);
         }
         match self
             .policy
@@ -320,7 +326,7 @@ impl Engine {
         for owner in Self::model_owners(who) {
             let used = spent.entry(owner.clone()).or_default();
             *used = used.saturating_sub(reserved).saturating_add(actual);
-            let used = money.entry(owner).or_default();
+            let used = money.entry(owner.clone()).or_default();
             *used = (*used - reserved_cost.unwrap_or(0.0)).max(0.0)
                 + actual_cost.or(reserved_cost).unwrap_or(0.0);
         }
@@ -471,6 +477,13 @@ mod tests {
             path: "/",
             headers: &[],
         }
+    }
+
+    #[test]
+    fn redaction_retains_flags_empty_pairs_and_separators() {
+        let mut url = String::from("https://example.org:443");
+        append_redacted_path(&mut url, "/a?flag&&key=secret=part&=hidden&empty=&");
+        assert_eq!(url, "https://example.org:443/a?flag&&key=…&=…&empty=…&");
     }
 
     #[test]

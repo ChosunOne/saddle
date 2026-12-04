@@ -116,9 +116,7 @@ pub fn network_availability() -> Result<String, String> {
     {
         return Err("unprivileged user namespaces are disabled".into());
     }
-    let resolvers = fs::read_to_string("/etc/resolv.conf")
-        .map(|text| namespaces::resolvers(&text))
-        .unwrap_or_default();
+    let resolvers = namespaces::system_resolvers();
     if resolvers.is_empty() {
         return Ok(
             "its own namespace; no resolver on loopback, so only the proxy variables work".into(),

@@ -50,7 +50,11 @@ impl RootName {
 impl TryFrom<String> for RootName {
     type Error = RootError;
     fn try_from(s: String) -> Result<Self, Self::Error> {
-        Self::new(&s)
+        if is_ident(&s) {
+            Ok(Self(s))
+        } else {
+            Err(RootError::BadName(s))
+        }
     }
 }
 
@@ -118,7 +122,8 @@ impl RelPath {
 
     pub fn join(&self, part: &str) -> Result<RelPath, RootError> {
         let tail = RelPath::new(part)?;
-        let mut parts = self.0.clone();
+        let mut parts = Vec::with_capacity(self.0.len() + tail.0.len());
+        parts.extend(self.0.iter().cloned());
         parts.extend(tail.0);
         Ok(Self(parts))
     }
@@ -126,7 +131,15 @@ impl RelPath {
 
 impl fmt::Display for RelPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.as_slash())
+        let Some((first, rest)) = self.0.split_first() else {
+            return f.write_str(".");
+        };
+        f.write_str(first)?;
+        for part in rest {
+            f.write_str("/")?;
+            f.write_str(part)?;
+        }
+        Ok(())
     }
 }
 
