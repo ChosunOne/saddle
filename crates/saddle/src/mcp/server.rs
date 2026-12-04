@@ -11,6 +11,7 @@ use saddle_cap::{Principal, Scope};
 use saddle_policy::{Kind, audit::sha256_hex};
 use serde_json::{Value, from_slice, json, to_writer};
 
+use crate::mcp::protocol::PROTOCOL;
 use crate::provider::ToolDef;
 use crate::session::Session;
 use crate::tools;
@@ -19,7 +20,6 @@ use crate::tools::ToolOutput;
 pub const SUPPORTED: &[&str] = &[
     "read", "ls", "find", "grep", "write", "edit", "patch", "decide",
 ];
-const PROTOCOL: &str = "2025-06-18";
 
 pub fn serve(
     session: &mut Session,

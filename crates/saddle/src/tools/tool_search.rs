@@ -1,21 +1,19 @@
 use anyhow::Result;
 use serde_json::Value;
-use std::mem;
 
+use super::{ToolOutput, with_mcp};
 use crate::session::Session;
-use crate::tools::ToolOutput;
 
 pub fn search(session: &mut Session, input: &Value) -> Result<ToolOutput> {
     let query = input
         .get("query")
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let mut registry = mem::take(&mut session.mcp);
-    let failing = registry.discover(session);
-    let declared = registry.search(&query);
-    let withheld = registry.ungranted().len();
-    session.mcp = registry;
+        .unwrap_or_default();
+    let (failing, declared, withheld) = with_mcp(session, |registry, session| {
+        let failing = registry.discover(session);
+        let declared = registry.search(query);
+        (failing, declared, registry.ungranted().len())
+    });
 
     let mut lines: Vec<String> = Vec::new();
     for note in failing {

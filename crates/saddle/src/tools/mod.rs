@@ -35,20 +35,18 @@ impl ToolOutput {
     }
 
     pub fn ok(content: impl Into<String>) -> Self {
-        Self {
-            provenance: None,
-            ok: true,
-            content: content.into(),
-            diff: None,
-            images: Vec::new(),
-        }
+        Self::plain(true, content.into())
     }
 
     pub fn err(content: impl Into<String>) -> Self {
+        Self::plain(false, content.into())
+    }
+
+    fn plain(ok: bool, content: String) -> Self {
         Self {
             provenance: None,
-            ok: false,
-            content: content.into(),
+            ok,
+            content,
             diff: None,
             images: Vec::new(),
         }
@@ -166,24 +164,25 @@ fn call_inner(
 ) -> Result<ToolOutput> {
     match name {
         "tool_search" => tool_search::search(session, input),
-        name if NAMES.contains(&name) => {
+        name if NAMES.contains(&name) || name.starts_with(plugins::PREFIX) => {
             let mut registry = mem::take(&mut session.plugins);
             let out = registry.call(session, name, input, live);
             session.plugins = registry;
             out
         }
-        _ if name.starts_with(plugins::PREFIX) => {
-            let mut registry = mem::take(&mut session.plugins);
-            let out = registry.call(session, name, input, live);
-            session.plugins = registry;
-            out
-        }
-        _ if name.starts_with(registry::PREFIX) => {
-            let mut registry = mem::take(&mut session.mcp);
-            let out = registry.call(name, input, session);
-            session.mcp = registry;
-            out
-        }
+        _ if name.starts_with(registry::PREFIX) => with_mcp(session, |registry, session| {
+            registry.call(name, input, session)
+        }),
         _ => bail!("unknown tool `{name}` (known: {})", NAMES.join(", ")),
     }
+}
+
+fn with_mcp<T>(
+    session: &mut Session,
+    use_registry: impl FnOnce(&mut registry::Registry, &mut Session) -> T,
+) -> T {
+    let mut registry = mem::take(&mut session.mcp);
+    let result = use_registry(&mut registry, session);
+    session.mcp = registry;
+    result
 }

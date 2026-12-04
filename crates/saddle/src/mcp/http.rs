@@ -15,8 +15,10 @@ use serde_json::{Value, json};
 
 use saddle_policy::Request;
 
-use crate::mcp::protocol::{Reply, notification, reply, request};
-use crate::mcp::stdio::Tool;
+use crate::mcp::protocol::{
+    PROTOCOL, Reply, Tool, call_result, initialize_params, listed_tools, notification, reply,
+    request,
+};
 use crate::net::client::{Target, authority, resolve_public};
 use crate::session::Session;
 use crate::tools::timeout;
@@ -26,8 +28,6 @@ pub enum Outcome {
     Failed(String),
     Denied(String),
 }
-
-const PROTOCOL: &str = "2025-06-18";
 
 const MAX_BODY: u64 = 4 * 1024 * 1024;
 
@@ -56,25 +56,11 @@ impl Client {
     }
 
     pub fn initialize(&mut self, session: &mut Session) -> Result<()> {
-        let params = json!({
-            "protocolVersion": PROTOCOL,
-            "capabilities": {},
-            "clientInfo": {
-                "name": "saddle",
-                "version": env!("CARGO_PKG_VERSION"),
-            },
-        });
-        let result = self.request(session, "initialize", params)?;
+        self.request(session, "initialize", initialize_params())?;
         self.send(
             session,
             &notification("notifications/initialized", json!({})),
-        )?;
-        if let Some(version) = result.get("protocolVersion").and_then(Value::as_str)
-            && version != PROTOCOL
-        {
-            let _ = version;
-        }
-        Ok(())
+        )
     }
 
     pub fn tools(&mut self, session: &mut Session) -> Result<Vec<Tool>> {
@@ -86,32 +72,11 @@ impl Client {
                 None => json!({}),
             };
             let result = self.request(session, "tools/list", params)?;
-            let listed = result
-                .get("tools")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            for tool in listed {
-                let Some(name) = tool.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                out.push(Tool {
-                    name: name.to_owned(),
-                    description: tool
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    schema: tool
-                        .get("inputSchema")
-                        .cloned()
-                        .unwrap_or_else(|| json!({ "type": "object" })),
-                });
-            }
             cursor = result
                 .get("nextCursor")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            out.extend(listed_tools(result, || json!({ "type": "object" })));
             if cursor.is_none() {
                 break;
             }
@@ -135,11 +100,7 @@ impl Client {
                 return Err(e);
             }
         };
-        let failed = result
-            .get("isError")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let text = content_text(&result);
+        let (failed, text) = call_result(&result);
         Ok(if failed {
             Outcome::Failed(text)
         } else {
@@ -281,46 +242,6 @@ impl Display for Denied {
 }
 
 impl Error for Denied {}
-
-fn content_text(result: &Value) -> String {
-    let blocks = result
-        .get("content")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut out: Vec<String> = Vec::new();
-    for block in blocks {
-        let kind = block
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        match kind {
-            "text" => out.push(
-                block
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-            ),
-            "image" => out.push(format!(
-                "[an image, {}]",
-                block
-                    .get("mimeType")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown type")
-            )),
-            "resource_link" => out.push(format!(
-                "[a link to {}]",
-                block
-                    .get("uri")
-                    .and_then(Value::as_str)
-                    .unwrap_or("an unnamed resource")
-            )),
-            other => out.push(format!("[{other}]")),
-        }
-    }
-    out.join("\n")
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn send(

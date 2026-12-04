@@ -18,20 +18,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
-use crate::mcp::protocol::{self, Message, Reply};
+use crate::mcp::protocol::{self, Message, Reply, Tool};
 
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 const POLL: Duration = Duration::from_millis(20);
 
 const STDERR_TAIL: usize = 4096;
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Tool {
-    pub name: String,
-    pub description: String,
-    pub schema: Value,
-}
 
 pub struct Client {
     name: String,
@@ -135,15 +128,7 @@ impl Client {
     }
 
     pub fn initialize(&mut self, service: &mut dyn FnMut()) -> Result<Value> {
-        let result = self.request(
-            "initialize",
-            json!({
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "saddle", "version": env!("CARGO_PKG_VERSION")},
-            }),
-            service,
-        )?;
+        let result = self.request("initialize", protocol::initialize_params(), service)?;
         self.send(&protocol::notification(
             "notifications/initialized",
             json!({}),
@@ -153,25 +138,7 @@ impl Client {
 
     pub fn tools(&mut self, service: &mut dyn FnMut()) -> Result<Vec<Tool>> {
         let result = self.request("tools/list", json!({}), service)?;
-        let list = result
-            .get("tools")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        Ok(list
-            .into_iter()
-            .filter_map(|tool| {
-                Some(Tool {
-                    name: tool.get("name")?.as_str()?.to_owned(),
-                    description: tool
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    schema: tool.get("inputSchema").cloned().unwrap_or(json!({})),
-                })
-            })
-            .collect())
+        Ok(protocol::listed_tools(result, || json!({})).collect())
     }
 
     pub fn call(
@@ -185,11 +152,8 @@ impl Client {
             json!({"name": tool, "arguments": arguments}),
             service,
         )?;
-        let failed = result
-            .get("isError")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        Ok((!failed, content_text(&result)))
+        let (failed, text) = protocol::call_result(&result);
+        Ok((!failed, text))
     }
 
     fn send(&mut self, line: &str) -> Result<()> {
@@ -317,46 +281,6 @@ impl Drop for Client {
     fn drop(&mut self) {
         self.close();
     }
-}
-
-fn content_text(result: &Value) -> String {
-    let blocks = result
-        .get("content")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut out: Vec<String> = Vec::new();
-    for block in blocks {
-        let kind = block
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        match kind {
-            "text" => out.push(
-                block
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-            ),
-            "image" => out.push(format!(
-                "[an image, {}]",
-                block
-                    .get("mimeType")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown type")
-            )),
-            "resource_link" => out.push(format!(
-                "[a link to {}]",
-                block
-                    .get("uri")
-                    .and_then(Value::as_str)
-                    .unwrap_or("an unnamed resource")
-            )),
-            other => out.push(format!("[{other}]")),
-        }
-    }
-    out.join("\n")
 }
 
 #[cfg(test)]

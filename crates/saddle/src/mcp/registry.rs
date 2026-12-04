@@ -12,7 +12,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
-use crate::mcp::stdio::{Client, Tool};
+use crate::mcp::protocol::Tool;
+use crate::mcp::stdio::Client;
 use crate::mcp::{McpEntry, first_line};
 use crate::net::bridge::Bridge;
 use crate::provider::ToolDef;

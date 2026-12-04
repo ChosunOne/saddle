@@ -212,27 +212,41 @@ pub struct Host {
     version: String,
     component_sha256: String,
 }
+fn network_deadline(call: &Invocation) -> Instant {
+    call.deadline()
+        .min(Instant::now() + Duration::from_secs(budgets::network_seconds() as u64))
+}
+
 impl Host {
+    fn request_event<T, E>(
+        &self,
+        call: &Invocation,
+        timeout_message: &'static str,
+        event: impl FnOnce(SyncSender<HostReply<T, E>>) -> Event,
+    ) -> Result<Result<T, E>> {
+        let (answer, result) = mpsc::sync_channel(1);
+        self.events
+            .send(event(answer))
+            .map_err(|_| anyhow!("plugin session ended"))?;
+        result
+            .recv_timeout(call.deadline().saturating_duration_since(Instant::now()))
+            .map_err(|_| anyhow!(timeout_message))?
+            .map_err(|why| anyhow!(why))
+    }
+
     fn request_search(
         &mut self,
         call: &Invocation,
         query: Option<(String, u32)>,
     ) -> Result<Result<Option<SearchSnapshot>, String>> {
-        let (answer, result) = mpsc::sync_channel(1);
-        self.events
-            .send(Event::Search {
+        self.request_event(call, "plugin search request timed out", |answer| {
+            Event::Search {
                 who: call.principal().clone(),
-                deadline: call
-                    .deadline()
-                    .min(Instant::now() + Duration::from_secs(budgets::network_seconds() as u64)),
+                deadline: network_deadline(call),
                 query,
                 answer,
-            })
-            .map_err(|_| anyhow!("plugin session ended"))?;
-        result
-            .recv_timeout(call.deadline().saturating_duration_since(Instant::now()))
-            .map_err(|_| anyhow!("plugin search request timed out"))?
-            .map_err(|why| anyhow!(why))
+            }
+        })
     }
 }
 impl HostServices for Host {
@@ -241,7 +255,6 @@ impl HostServices for Host {
         call: &Invocation,
         service: Service,
     ) -> Result<Result<ServiceReply, String>> {
-        let (answer, result) = mpsc::sync_channel(1);
         let origin = Provenance {
             principal: call.principal().to_string(),
             scope: services::scope(&service),
@@ -249,19 +262,15 @@ impl HostServices for Host {
             component_sha256: self.component_sha256.clone(),
             version: self.version.clone(),
         };
-        self.events
-            .send(Event::Service {
+        self.request_event(call, "extension service timed out", |answer| {
+            Event::Service {
                 who: call.principal().clone(),
                 origin,
                 deadline: call.deadline(),
                 service,
                 answer,
-            })
-            .map_err(|_| anyhow!("plugin session ended"))?;
-        result
-            .recv_timeout(call.deadline().saturating_duration_since(Instant::now()))
-            .map_err(|_| anyhow!("extension service timed out"))?
-            .map_err(|why| anyhow!(why))
+            }
+        })
     }
 
     fn emit_event(
@@ -270,20 +279,15 @@ impl HostServices for Host {
         name: String,
         data: String,
     ) -> Result<Result<(), String>> {
-        let (answer, result) = mpsc::sync_channel(1);
-        self.events
-            .send(Event::Emit {
+        self.request_event(call, "plugin event emission timed out", |answer| {
+            Event::Emit {
                 who: call.principal().clone(),
                 deadline: call.deadline(),
                 name,
                 data,
                 answer,
-            })
-            .map_err(|_| anyhow!("plugin session ended"))?;
-        result
-            .recv_timeout(call.deadline().saturating_duration_since(Instant::now()))
-            .map_err(|_| anyhow!("plugin event emission timed out"))?
-            .map_err(|why| anyhow!(why))
+            }
+        })
     }
 
     fn read_preimage(
@@ -305,40 +309,28 @@ impl HostServices for Host {
     }
 
     fn label_root(&mut self, call: &Invocation, root: String) -> Result<Result<String, Failure>> {
-        let (answer, result) = mpsc::sync_channel(1);
-        self.events
-            .send(Event::Label {
+        self.request_event(call, "root label request timed out", |answer| {
+            Event::Label {
                 who: call.principal().clone(),
                 deadline: call.deadline(),
                 root,
                 answer,
-            })
-            .map_err(|_| anyhow!("plugin session ended"))?;
-        result
-            .recv_timeout(call.deadline().saturating_duration_since(Instant::now()))
-            .map_err(|_| anyhow!("root label request timed out"))?
-            .map_err(|why| anyhow!(why))
+            }
+        })
     }
     fn http_get(
         &mut self,
         call: &Invocation,
         request: HttpRequest,
     ) -> Result<Result<HttpResponse, String>> {
-        let (answer, result) = mpsc::sync_channel(1);
-        self.events
-            .send(Event::Http {
+        self.request_event(call, "plugin HTTP request timed out", |answer| {
+            Event::Http {
                 who: call.principal().clone(),
-                deadline: call
-                    .deadline()
-                    .min(Instant::now() + Duration::from_secs(budgets::network_seconds() as u64)),
+                deadline: network_deadline(call),
                 request,
                 answer,
-            })
-            .map_err(|_| anyhow!("plugin session ended"))?;
-        result
-            .recv_timeout(call.deadline().saturating_duration_since(Instant::now()))
-            .map_err(|_| anyhow!("plugin HTTP request timed out"))?
-            .map_err(|why| anyhow!(why))
+            }
+        })
     }
     fn search_web(
         &mut self,
@@ -360,18 +352,13 @@ impl HostServices for Host {
         call: &Invocation,
         request: Command,
     ) -> Result<Result<ExecReply, String>> {
-        let (answer, result) = mpsc::sync_channel(1);
-        self.events
-            .send(Event::Execute {
+        self.request_event(call, "plugin execution request timed out", |answer| {
+            Event::Execute {
                 who: call.principal().clone(),
                 request,
                 answer,
-            })
-            .map_err(|_| anyhow!("plugin session ended"))?;
-        result
-            .recv_timeout(call.deadline().saturating_duration_since(Instant::now()))
-            .map_err(|_| anyhow!("plugin execution request timed out"))?
-            .map_err(|why| anyhow!(why))
+            }
+        })
     }
     fn run_binary(
         &mut self,
@@ -380,67 +367,47 @@ impl HostServices for Host {
         allowance: Duration,
         allow_children: bool,
     ) -> Result<Result<LaunchReply, String>> {
-        let (answer, result) = mpsc::sync_channel(1);
         let deadline = call.deadline().min(Instant::now() + allowance);
-        self.events
-            .send(Event::Launch {
+        self.request_event(call, "named launch request timed out", |answer| {
+            Event::Launch {
                 who: call.principal().clone(),
                 request,
                 allow_children,
                 deadline,
                 answer,
-            })
-            .map_err(|_| anyhow!("plugin session ended"))?;
-        result
-            .recv_timeout(call.deadline().saturating_duration_since(Instant::now()))
-            .map_err(|_| anyhow!("named launch request timed out"))?
-            .map_err(|why| anyhow!(why))
+            }
+        })
     }
     fn task(
         &mut self,
         call: &Invocation,
         operation: TaskOperation,
     ) -> Result<Result<Vec<Task>, String>> {
-        let (answer, result) = mpsc::sync_channel(1);
-        self.events
-            .send(Event::Task {
+        self.request_event(call, "plugin task request timed out", |answer| {
+            Event::Task {
                 who: call.principal().clone(),
                 operation,
                 answer,
-            })
-            .map_err(|_| anyhow!("plugin session ended"))?;
-        result
-            .recv_timeout(call.deadline().saturating_duration_since(Instant::now()))
-            .map_err(|_| anyhow!("plugin task request timed out"))?
-            .map_err(|why| anyhow!(why))
+            }
+        })
     }
     fn emit_diff(&mut self, call: &Invocation, text: String) -> Result<Result<(), String>> {
-        let (answer, result) = mpsc::sync_channel(1);
-        self.events
-            .send(Event::Diff {
+        self.request_event(call, "plugin diff request timed out", |answer| {
+            Event::Diff {
                 who: call.principal().clone(),
                 text,
                 answer,
-            })
-            .map_err(|_| anyhow!("plugin session ended"))?;
-        result
-            .recv_timeout(call.deadline().saturating_duration_since(Instant::now()))
-            .map_err(|_| anyhow!("plugin diff request timed out"))?
-            .map_err(|why| anyhow!(why))
+            }
+        })
     }
     fn check(&mut self, call: &Invocation) -> Result<Result<String, String>> {
-        let (answer, result) = mpsc::sync_channel(1);
-        self.events
-            .send(Event::Check {
+        self.request_event(call, "plugin diagnostics request timed out", |answer| {
+            Event::Check {
                 who: call.principal().clone(),
                 deadline: call.deadline(),
                 answer,
-            })
-            .map_err(|_| anyhow!("plugin session ended"))?;
-        result
-            .recv_timeout(call.deadline().saturating_duration_since(Instant::now()))
-            .map_err(|_| anyhow!("plugin diagnostics request timed out"))?
-            .map_err(|why| anyhow!(why))
+            }
+        })
     }
 
     fn ask(
@@ -472,39 +439,21 @@ impl HostServices for Host {
         call: &Invocation,
         changes: Vec<Change>,
     ) -> Result<Result<(), String>> {
-        let (answer, result) = mpsc::sync_channel(1);
-        self.events
-            .send(Event::Mutate {
+        self.request_event(call, "plugin mutation request timed out", |answer| {
+            Event::Mutate {
                 who: call.principal().clone(),
                 deadline: call.deadline(),
                 changes,
                 answer,
-            })
-            .map_err(|_| anyhow!("plugin session ended"))?;
-        result
-            .recv_timeout(call.deadline().saturating_duration_since(Instant::now()))
-            .map_err(|_| anyhow!("plugin mutation request timed out"))?
-            .map_err(|why| anyhow!(why))
+            }
+        })
     }
     fn resolve_tool_path(
         &mut self,
         call: &Invocation,
         value: String,
     ) -> Result<Result<Path, Failure>> {
-        let (answer, result) = mpsc::sync_channel(1);
-        self.events
-            .send(Event::Resolve {
-                managed: true,
-                who: call.principal().clone(),
-                deadline: call.deadline(),
-                value,
-                answer,
-            })
-            .map_err(|_| anyhow!("plugin session ended"))?;
-        result
-            .recv_timeout(call.deadline().saturating_duration_since(Instant::now()))
-            .map_err(|_| anyhow!("plugin path request timed out"))?
-            .map_err(|why| anyhow!(why))
+        self.resolve(call, value, true)
     }
     fn read_tool_range(
         &mut self,
@@ -522,22 +471,7 @@ impl HostServices for Host {
         after: String,
         limit: u32,
     ) -> Result<Result<DirectoryPage, Failure>> {
-        let (answer, result) = mpsc::sync_channel(1);
-        self.events
-            .send(Event::List {
-                managed: true,
-                who: call.principal().clone(),
-                deadline: call.deadline(),
-                path,
-                after,
-                limit,
-                answer,
-            })
-            .map_err(|_| anyhow!("plugin session ended"))?;
-        result
-            .recv_timeout(call.deadline().saturating_duration_since(Instant::now()))
-            .map_err(|_| anyhow!("plugin directory request timed out"))?
-            .map_err(|why| anyhow!(why))
+        self.list(call, path, after, limit, true)
     }
     fn query_transcript(
         &mut self,
@@ -545,20 +479,15 @@ impl HostServices for Host {
         sql: String,
         session: String,
     ) -> Result<Result<String, String>> {
-        let (answer, result) = mpsc::sync_channel(1);
-        self.events
-            .send(Event::Query {
+        self.request_event(call, "plugin transcript request timed out", |answer| {
+            Event::Query {
                 who: call.principal().clone(),
                 deadline: call.deadline(),
                 sql,
                 session,
                 answer,
-            })
-            .map_err(|_| anyhow!("plugin session ended"))?;
-        result
-            .recv_timeout(call.deadline().saturating_duration_since(Instant::now()))
-            .map_err(|_| anyhow!("plugin transcript request timed out"))?
-            .map_err(|why| anyhow!(why))
+            }
+        })
     }
     fn emit_image(
         &mut self,
@@ -566,36 +495,18 @@ impl HostServices for Host {
         name: String,
         bytes: Vec<u8>,
     ) -> Result<Result<ImageInfo, String>> {
-        let (answer, result) = mpsc::sync_channel(1);
-        self.events
-            .send(Event::Image {
+        self.request_event(call, "plugin image request timed out", |answer| {
+            Event::Image {
                 who: call.principal().clone(),
                 deadline: call.deadline(),
                 name,
                 bytes,
                 answer,
-            })
-            .map_err(|_| anyhow!("plugin session ended"))?;
-        result
-            .recv_timeout(call.deadline().saturating_duration_since(Instant::now()))
-            .map_err(|_| anyhow!("plugin image request timed out"))?
-            .map_err(|why| anyhow!(why))
+            }
+        })
     }
     fn resolve_path(&mut self, call: &Invocation, value: String) -> Result<Result<Path, Failure>> {
-        let (answer, result) = mpsc::sync_channel(1);
-        self.events
-            .send(Event::Resolve {
-                managed: false,
-                who: call.principal().clone(),
-                deadline: call.deadline(),
-                value,
-                answer,
-            })
-            .map_err(|_| anyhow!("plugin session ended"))?;
-        result
-            .recv_timeout(call.deadline().saturating_duration_since(Instant::now()))
-            .map_err(|_| anyhow!("plugin path request timed out"))?
-            .map_err(|why| anyhow!(why))
+        self.resolve(call, value, false)
     }
 
     fn read_directory(
@@ -605,22 +516,7 @@ impl HostServices for Host {
         after: String,
         limit: u32,
     ) -> Result<Result<DirectoryPage, Failure>> {
-        let (answer, result) = mpsc::sync_channel(1);
-        self.events
-            .send(Event::List {
-                managed: false,
-                who: call.principal().clone(),
-                deadline: call.deadline(),
-                path,
-                after,
-                limit,
-                answer,
-            })
-            .map_err(|_| anyhow!("plugin session ended"))?;
-        result
-            .recv_timeout(call.deadline().saturating_duration_since(Instant::now()))
-            .map_err(|_| anyhow!("plugin directory request timed out"))?
-            .map_err(|why| anyhow!(why))
+        self.list(call, path, after, limit, false)
     }
 
     fn read_file(&mut self, call: &Invocation, path: Path) -> Result<Result<Vec<u8>, Failure>> {
@@ -640,6 +536,44 @@ impl HostServices for Host {
     }
 }
 impl Host {
+    fn list(
+        &self,
+        call: &Invocation,
+        path: Path,
+        after: String,
+        limit: u32,
+        managed: bool,
+    ) -> Result<Result<DirectoryPage, Failure>> {
+        self.request_event(call, "plugin directory request timed out", |answer| {
+            Event::List {
+                managed,
+                who: call.principal().clone(),
+                deadline: call.deadline(),
+                path,
+                after,
+                limit,
+                answer,
+            }
+        })
+    }
+
+    fn resolve(
+        &mut self,
+        call: &Invocation,
+        value: String,
+        managed: bool,
+    ) -> Result<Result<Path, Failure>> {
+        self.request_event(call, "plugin path request timed out", |answer| {
+            Event::Resolve {
+                managed,
+                who: call.principal().clone(),
+                deadline: call.deadline(),
+                value,
+                answer,
+            }
+        })
+    }
+
     fn request(
         &mut self,
         call: &Invocation,
@@ -647,22 +581,16 @@ impl Host {
         range: Option<(u64, u32)>,
         managed: bool,
     ) -> Result<Result<Chunk, Failure>> {
-        let (answer, result) = mpsc::sync_channel(1);
-        self.events
-            .send(Event::Read {
+        self.request_event(call, "plugin file request timed out", |answer| {
+            Event::Read {
                 managed,
                 who: call.principal().clone(),
                 deadline: call.deadline(),
                 path,
                 range,
                 answer,
-            })
-            .map_err(|_| anyhow!("plugin session ended"))?;
-        let timeout = call.deadline().saturating_duration_since(Instant::now());
-        result
-            .recv_timeout(timeout)
-            .map_err(|_| anyhow!("plugin file request timed out"))?
-            .map_err(|why| anyhow!(why))
+            }
+        })
     }
 }
 
