@@ -1,7 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
+use std::mem::take;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::AtomicU32;
@@ -11,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::provider::{Contribution, Item, Part, ToolCall, ToolResult, Usage, reasoning_text};
 
@@ -524,39 +526,20 @@ impl Store {
     }
 
     pub fn items_to(&self, leaf: Option<i64>) -> Result<Vec<Item>> {
-        let mut items = Vec::new();
+        let mut items = VecDeque::new();
         for node in self.branch_to(leaf)? {
-            match node.kind.as_str() {
-                kind::ITEM => {
-                    if let Ok(item) = serde_json::from_str::<Item>(&node.body) {
-                        items.push(item);
-                    }
-                }
-                kind::COMPACTION => {
-                    let v: serde_json::Value = serde_json::from_str(&node.body).unwrap_or_default();
-                    let kept = v["kept"].as_u64().unwrap_or(0) as usize;
-                    let summary = v["summary"].as_str().unwrap_or_default().to_owned();
-                    let kept = items.split_off(items.len().saturating_sub(kept));
-                    items = vec![Item::Summary(summary)];
-                    items.extend(kept);
-                }
-                _ => {}
-            }
+            replay_item(&mut items, &node);
         }
-        Ok(items)
+        Ok(items.into())
     }
 
     pub fn load(&self, session: &str) -> Result<Loaded> {
-        let mut items = Vec::new();
+        let mut items = VecDeque::new();
         let mut usage = Usage::default();
         let mut cost = 0.0;
         let mut declared = Vec::new();
         for node in self.branch(session)? {
             match node.kind.as_str() {
-                kind::ITEM => match serde_json::from_str::<Item>(&node.body) {
-                    Ok(item) => items.push(item),
-                    Err(_) => continue,
-                },
                 kind::USAGE => {
                     let v: serde_json::Value = serde_json::from_str(&node.body).unwrap_or_default();
                     if let Ok(u) = serde_json::from_value::<Usage>(v["usage"].clone()) {
@@ -566,14 +549,6 @@ impl Store {
                         usage.cache_write += u.cache_write;
                     }
                     cost += v["cost"].as_f64().unwrap_or(0.0);
-                }
-                kind::COMPACTION => {
-                    let v: serde_json::Value = serde_json::from_str(&node.body).unwrap_or_default();
-                    let kept = v["kept"].as_u64().unwrap_or(0) as usize;
-                    let summary = v["summary"].as_str().unwrap_or_default().to_owned();
-                    let kept = items.split_off(items.len().saturating_sub(kept));
-                    items = vec![Item::Summary(summary)];
-                    items.extend(kept);
                 }
                 kind::DECLARED => {
                     let v: serde_json::Value = serde_json::from_str(&node.body).unwrap_or_default();
@@ -585,9 +560,10 @@ impl Store {
                         }
                     }
                 }
-                _ => {}
+                _ => replay_item(&mut items, &node),
             }
         }
+        let mut items = Vec::from(items);
         repair(&mut items);
         Ok(Loaded {
             items,
@@ -949,6 +925,31 @@ fn assistant_preview(parts: &[Part]) -> String {
         return "thought, said nothing".to_owned();
     }
     "(empty reply)".to_owned()
+}
+
+fn replay_item(items: &mut VecDeque<Item>, node: &Node) {
+    match node.kind.as_str() {
+        kind::ITEM => {
+            if let Ok(item) = serde_json::from_str::<Item>(&node.body) {
+                items.push_back(item);
+            }
+        }
+        kind::COMPACTION => {
+            let mut body: Value = serde_json::from_str(&node.body).unwrap_or_default();
+            let kept = body["kept"].as_u64().unwrap_or(0) as usize;
+            let summary = match body.get_mut("summary") {
+                Some(Value::String(text)) => take(text),
+                _ => String::new(),
+            };
+            let discarded = items.len().saturating_sub(kept);
+            drop(items.drain(..discarded));
+            items.push_front(Item::Summary(summary));
+            if items.len() <= items.capacity() / 4 {
+                items.shrink_to(items.len() * 2);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn repair(items: &mut Vec<Item>) {
@@ -1334,7 +1335,16 @@ mod tests {
             })]),
         )
         .unwrap();
+        let raw = s.items_to(s.current(&id).unwrap()).unwrap();
+        assert_eq!(raw.len(), 2);
+        assert!(matches!(&raw[1], Item::Assistant(_)));
         let loaded = s.load(&id).unwrap();
+        assert!(
+            matches!(&loaded.items[2], Item::ToolResults(r) if r[0].id == "c1" && r[0].is_error)
+        );
+        s.compaction(&id, "already covered", 1).unwrap();
+        let loaded = s.load(&id).unwrap();
+        assert_eq!(loaded.items[0], Item::Summary("already covered".into()));
         assert!(
             matches!(&loaded.items[2], Item::ToolResults(r) if r[0].id == "c1" && r[0].is_error)
         );
@@ -1356,6 +1366,78 @@ mod tests {
                 Item::User("three".into()),
             ]
         );
+    }
+
+    #[test]
+    fn repeated_compactions_match_suffix_replacement_on_both_replay_paths() {
+        let s = store();
+        let id = s.begin("p", "m").unwrap();
+        let mut expected = Vec::new();
+        for step in 0..96 {
+            for offset in 0..(step % 5) {
+                let item = Item::User(format!("item {step}/{offset}"));
+                s.append(&id, &item).unwrap();
+                expected.push(item);
+            }
+            let kept = match step % 32 {
+                0 => 0,
+                1..=19 => usize::MAX,
+                20..=29 => expected.len().saturating_sub(2),
+                30 => 1,
+                _ => expected.len(),
+            };
+            let summary = format!("summary {step}");
+            s.compaction(&id, &summary, kept).unwrap();
+            let from = expected.len().saturating_sub(kept);
+            expected = [Item::Summary(summary)]
+                .into_iter()
+                .chain(expected.into_iter().skip(from))
+                .collect();
+
+            let leaf = s.current(&id).unwrap();
+            assert_eq!(s.items_to(leaf).unwrap(), expected, "step {step}");
+            assert_eq!(s.load(&id).unwrap().items, expected, "step {step}");
+        }
+    }
+
+    #[test]
+    fn replay_keeps_bookkeeping_and_legacy_defaults_on_the_chosen_branch() {
+        let s = store();
+        let id = s.begin("p", "m").unwrap();
+        s.append(&id, &Item::User("first".into())).unwrap();
+        let cut = s.current(&id).unwrap();
+        s.declare(&id, &["mcp__fake__search".into()]).unwrap();
+        s.push(
+            &id,
+            kind::USAGE,
+            r#"{"usage":{"input":5,"output":1,"cache_read":0,"cache_write":0},"cost":0.5}"#,
+        )
+        .unwrap();
+        s.push(&id, kind::COMPACTION, "{").unwrap();
+        s.push(&id, kind::ITEM, "{").unwrap();
+        s.append(&id, &Item::User("last".into())).unwrap();
+        let expected = [Item::Summary(String::new()), Item::User("last".into())];
+        assert_eq!(s.items_to(s.current(&id).unwrap()).unwrap(), expected);
+        s.push(&id, kind::COMPACTION, r#"{"kept":1,"summary":false}"#)
+            .unwrap();
+        let old_tip = s.current(&id).unwrap();
+        let loaded = s.load(&id).unwrap();
+        assert_eq!(loaded.items, expected);
+        assert_eq!(loaded.declared, ["mcp__fake__search"]);
+        assert_eq!(loaded.usage.input, 5);
+        assert_eq!(loaded.cost, 0.5);
+
+        s.rewind(&id, cut).unwrap();
+        s.append(&id, &Item::User("new branch".into())).unwrap();
+        let loaded = s.load(&id).unwrap();
+        assert_eq!(
+            loaded.items,
+            [Item::User("first".into()), Item::User("new branch".into())]
+        );
+        assert!(loaded.declared.is_empty());
+        assert_eq!(loaded.usage, Usage::default());
+        assert_eq!(loaded.cost, 0.0);
+        assert_eq!(s.items_to(old_tip).unwrap(), expected);
     }
 
     #[test]
