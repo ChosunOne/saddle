@@ -100,6 +100,10 @@ pub struct CompletedCall {
 
 const VERSION: u32 = 3;
 
+fn saved_usage(body: &Value) -> Usage {
+    Usage::deserialize(&body["usage"]).unwrap_or_default()
+}
+
 fn request_row(node: &Node, after: usize) -> RequestRow {
     let body: serde_json::Value = serde_json::from_str(&node.body).unwrap_or_default();
     RequestRow {
@@ -107,7 +111,7 @@ fn request_row(node: &Node, after: usize) -> RequestRow {
         kind: body["kind"].as_str().unwrap_or("unknown").to_owned(),
         provider: body["provider"].as_str().unwrap_or_default().to_owned(),
         model: body["model"].as_str().unwrap_or_default().to_owned(),
-        usage: serde_json::from_value(body["usage"].clone()).unwrap_or_default(),
+        usage: saved_usage(&body),
         cost: body["cost"].as_f64().unwrap_or(0.0),
         dropped: body["dropped"].as_u64().unwrap_or(0),
         reasoning_tokens: body["reasoning_tokens"].as_u64().unwrap_or(0),
@@ -542,12 +546,11 @@ impl Store {
             match node.kind.as_str() {
                 kind::USAGE => {
                     let v: serde_json::Value = serde_json::from_str(&node.body).unwrap_or_default();
-                    if let Ok(u) = serde_json::from_value::<Usage>(v["usage"].clone()) {
-                        usage.input += u.input;
-                        usage.output += u.output;
-                        usage.cache_read += u.cache_read;
-                        usage.cache_write += u.cache_write;
-                    }
+                    let u = saved_usage(&v);
+                    usage.input += u.input;
+                    usage.output += u.output;
+                    usage.cache_read += u.cache_read;
+                    usage.cache_write += u.cache_write;
                     cost += v["cost"].as_f64().unwrap_or(0.0);
                 }
                 kind::DECLARED => {
@@ -955,27 +958,24 @@ fn replay_item(items: &mut VecDeque<Item>, node: &Node) {
 fn repair(items: &mut Vec<Item>) {
     let mut i = 0;
     while i < items.len() {
-        if let Item::Assistant(parts) = &items[i] {
-            let calls: Vec<String> = parts
+        if let Item::Assistant(parts) = &items[i]
+            && !matches!(items.get(i + 1), Some(Item::ToolResults(_)))
+        {
+            let results: Vec<_> = parts
                 .iter()
                 .filter_map(|p| match p {
-                    Part::Call(c) => Some(c.id.clone()),
-                    _ => None,
-                })
-                .collect();
-            let answered = matches!(items.get(i + 1), Some(Item::ToolResults(_)));
-            if !calls.is_empty() && !answered {
-                let results = calls
-                    .into_iter()
-                    .map(|id| ToolResult {
+                    Part::Call(c) => Some(ToolResult {
                         provenance: None,
-                        id,
+                        id: c.id.clone(),
                         content: "not run: the session ended before this call ran".into(),
                         is_error: true,
                         diff: None,
                         images: Vec::new(),
-                    })
-                    .collect();
+                    }),
+                    _ => None,
+                })
+                .collect();
+            if !results.is_empty() {
                 items.insert(i + 1, Item::ToolResults(results));
             }
         }
@@ -1175,6 +1175,20 @@ mod tests {
         store.append(&id, &Item::User("later".into())).unwrap();
         store.rewind(&id, point).unwrap();
         assert_eq!(store.load(&id).unwrap().items, items);
+    }
+
+    #[test]
+    fn saved_usage_preserves_legacy_defaults_and_invalid_value_fallbacks() {
+        for body in [
+            json!({"usage": {"input": 1, "output": 2, "cache_read": 3, "cache_write": 4}}),
+            json!({"usage": {"input": 1}}),
+            json!({"usage": {"input": 1, "output": "invalid"}}),
+            json!({"usage": [1, 2, 3, 4]}),
+            json!({"cost": 0.001}),
+        ] {
+            let legacy = serde_json::from_value::<Usage>(body["usage"].clone()).unwrap_or_default();
+            assert_eq!(saved_usage(&body), legacy);
+        }
     }
 
     #[test]

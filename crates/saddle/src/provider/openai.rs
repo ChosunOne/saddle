@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Api, Conversation, Image, Item, Part, Provider, ProviderConfig, Reply, Sink, Stop, ToolCall,
-    Usage, block_message, http, prompt_cache_key, prompt_cache_retention,
+    Usage, block_message, http, set_prompt_cache_fields,
 };
 use super::{Cancelled, SUMMARY_INTRO, sse};
 
@@ -36,12 +36,7 @@ pub fn body(cfg: &ProviderConfig, conv: &Conversation<'_>) -> Value {
             Value::Array(messages(conv.system, conv.items)),
         ),
     ]));
-    if let Some(key) = prompt_cache_key(cfg, conv.session) {
-        body["prompt_cache_key"] = key.into();
-    }
-    if let Some(ttl) = prompt_cache_retention(cfg) {
-        body["prompt_cache_retention"] = ttl.into();
-    }
+    set_prompt_cache_fields(&mut body, cfg, conv.session);
     if !tools.is_empty() {
         body["tools"] = tools.into();
     }

@@ -502,27 +502,43 @@ mod unix {
             mut bytes: &[u8],
             mut frame: impl FnMut(&[u8]) -> Result<()>,
         ) -> Result<()> {
-            while let Some(at) = bytes.iter().position(|byte| *byte == b'\n') {
-                self.append(&bytes[..at])?;
-                self.finish(&mut frame)?;
+            while let Some(at) = bytes.iter().position(|&byte| byte == b'\n') {
+                let line = &bytes[..at];
+                if self.0.is_empty() {
+                    Self::check_size(line.len())?;
+                    Self::emit(line, &mut frame)?;
+                } else {
+                    self.append(line)?;
+                    self.finish(&mut frame)?;
+                }
                 bytes = &bytes[at + 1..];
             }
             self.append(bytes)
         }
 
-        fn append(&mut self, bytes: &[u8]) -> Result<()> {
+        fn check_size(len: usize) -> Result<()> {
             ensure!(
-                self.0.len() + bytes.len() <= MAX_FRAME,
+                len <= MAX_FRAME,
                 "claude code stream frame exceeded its size limit"
             );
+            Ok(())
+        }
+
+        fn append(&mut self, bytes: &[u8]) -> Result<()> {
+            Self::check_size(self.0.len().saturating_add(bytes.len()))?;
             self.0.extend_from_slice(bytes);
             Ok(())
         }
 
-        fn finish(&mut self, mut frame: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-            if !self.0.iter().all(u8::is_ascii_whitespace) {
-                frame(&self.0)?;
+        fn emit(line: &[u8], mut frame: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+            if !line.iter().all(u8::is_ascii_whitespace) {
+                frame(line)?;
             }
+            Ok(())
+        }
+
+        fn finish(&mut self, frame: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+            Self::emit(&self.0, frame)?;
             self.0.clear();
             Ok(())
         }
@@ -711,6 +727,57 @@ mod unix {
                     Event::Text("llo".into()),
                     Event::Text(" world".into())
                 ]
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn frame_output_does_not_depend_on_read_boundaries() -> Result<()> {
+            let data = "\r\n \t\nα\r\nhello\n\n\t世界".as_bytes();
+            let expected = data
+                .split(|&b| b == b'\n')
+                .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
+                .collect::<Vec<_>>();
+            for first in 0..=data.len() {
+                for second in first..=data.len() {
+                    let mut frames = Frames::default();
+                    let mut seen = Vec::new();
+                    let mut save = |line: &[u8]| {
+                        seen.push(line.to_vec());
+                        Ok(())
+                    };
+                    frames.bytes(&data[..first], &mut save)?;
+                    frames.bytes(&data[first..second], &mut save)?;
+                    frames.bytes(&data[second..], &mut save)?;
+                    frames.finish(&mut save)?;
+                    assert_eq!(seen, expected, "splits at {first}, {second}");
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn complete_frames_borrow_the_read_buffer_and_keep_the_same_limit() -> Result<()> {
+            let mut frames = Frames::default();
+            let mut data = vec![b'a'; MAX_FRAME];
+            data.push(b'\n');
+            frames.bytes(&data, |line| {
+                assert_eq!(line.len(), MAX_FRAME);
+                assert_eq!(line.as_ptr(), data.as_ptr());
+                Ok(())
+            })?;
+            assert_eq!(frames.0.capacity(), 0);
+            data.insert(0, b'a');
+            assert!(
+                frames
+                    .bytes(&data, |_| panic!("oversize frame emitted"))
+                    .is_err()
+            );
+            frames.bytes(&data[..1], |_| panic!("partial frame emitted"))?;
+            assert!(
+                frames
+                    .bytes(&data[1..], |_| panic!("oversize split frame emitted"))
+                    .is_err()
             );
             Ok(())
         }

@@ -145,8 +145,12 @@ pub struct Omitted {
     pub bytes: usize,
 }
 
+pub(crate) fn exceeds_image_budget(items: &[Item], budget: usize) -> bool {
+    image_bytes(items) > budget
+}
+
 pub fn within_image_budget(items: &[Item], budget: usize) -> Option<(Vec<Item>, Omitted)> {
-    if image_bytes(items) <= budget {
+    if !exceeds_image_budget(items, budget) {
         return None;
     }
     let mut left = budget;
@@ -199,10 +203,14 @@ fn trimmed(item: &Item, budget: usize, left: &mut usize, omitted: &mut Omitted) 
                         return r.clone();
                     }
                     let (kept, notes) = keep(&r.images, budget, left, omitted);
-                    let mut r = r.clone();
-                    r.content = with_notes(&r.content, &notes);
-                    r.images = kept;
-                    r
+                    ToolResult {
+                        provenance: r.provenance.clone(),
+                        id: r.id.clone(),
+                        content: with_notes(&r.content, &notes),
+                        is_error: r.is_error,
+                        images: kept,
+                        diff: r.diff.clone(),
+                    }
                 })
                 .collect(),
         ),
@@ -1113,6 +1121,15 @@ pub fn prompt_cache_retention(config: &ProviderConfig) -> Option<&'static str> {
         .then_some("24h")
 }
 
+fn set_prompt_cache_fields(body: &mut Value, config: &ProviderConfig, session: &str) {
+    if let Some(key) = prompt_cache_key(config, session) {
+        body["prompt_cache_key"] = key.into();
+    }
+    if let Some(ttl) = prompt_cache_retention(config) {
+        body["prompt_cache_retention"] = ttl.into();
+    }
+}
+
 pub fn codex_originator(config: &ProviderConfig) -> Option<&'static str> {
     (config.api == Api::OpenaiResponses && codex_backend(&config.base_url))
         .then_some("codex_cli_rs")
@@ -1443,8 +1460,10 @@ mod tests {
     #[test]
     fn a_conversation_whose_pictures_fit_is_sent_unchanged() {
         let items = [attached("look", &[("a.png", 100)])];
-        assert!(within_image_budget(&items, 100).is_none());
-        assert!(within_image_budget(&items, 99).is_some());
+        for (budget, exceeds) in [(100, false), (99, true)] {
+            assert_eq!(exceeds_image_budget(&items, budget), exceeds);
+            assert_eq!(within_image_budget(&items, budget).is_some(), exceeds);
+        }
     }
 
     #[test]
@@ -1483,17 +1502,21 @@ mod tests {
                 id: "c1".into(),
                 content: "shot saved".into(),
                 is_error: false,
-                images: vec![picture("shot.png", 60)],
-                diff: None,
+                images: vec![picture("small.png", 10), picture("shot.png", 60)],
+                diff: Some("human-only diff".into()),
             }]),
             attached("and this", &[("new.png", 60)]),
         ];
-        let (trimmed, omitted) = within_image_budget(&items, 60).expect("over the budget");
+        let (trimmed, omitted) = within_image_budget(&items, 70).expect("over the budget");
         assert_eq!(omitted.pictures, 1);
+        assert_eq!(omitted.bytes, 60);
         let Item::ToolResults(results) = &trimmed[0] else {
             panic!("{trimmed:?}")
         };
-        assert!(results[0].images.is_empty());
+        assert_eq!(results[0].id, "c1");
+        assert!(!results[0].is_error);
+        assert_eq!(results[0].diff.as_deref(), Some("human-only diff"));
+        assert_eq!(results[0].images, [picture("small.png", 10)]);
         assert!(results[0].content.starts_with("shot saved\n"));
         assert!(results[0].content.contains("shot.png"));
     }

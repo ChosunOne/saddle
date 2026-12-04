@@ -1,7 +1,9 @@
 use std::borrow::Cow;
-use std::fmt::Write as _;
+use std::fmt::{Result as FmtResult, Write};
 use std::path::Path;
 use std::time::Duration;
+
+use serde_json::Value;
 
 use crate::config::CompactionConfig;
 use crate::provider::{Item, Part};
@@ -100,6 +102,22 @@ pub enum Event {
     Failed(String),
 }
 
+pub(crate) fn json_bytes(value: &Value) -> usize {
+    #[derive(Default)]
+    struct Count(usize);
+
+    impl Write for Count {
+        fn write_str(&mut self, text: &str) -> FmtResult {
+            self.0 += text.len();
+            Ok(())
+        }
+    }
+
+    let mut count = Count::default();
+    let _ = write!(count, "{value}");
+    count.0
+}
+
 pub fn chars(item: &Item) -> usize {
     match item {
         Item::Contribution(value) => value.content.len(),
@@ -110,13 +128,10 @@ pub fn chars(item: &Item) -> usize {
             .map(|p| match p {
                 Part::Text(t) => t.len(),
                 Part::Call(c) => {
-                    c.name.len()
-                        + c.input
-                            .as_ref()
-                            .map_or_else(String::len, |v| v.to_string().len())
+                    c.name.len() + c.input.as_ref().map_or_else(String::len, json_bytes)
                 }
                 Part::Image(_) => 64,
-                Part::Native { block, .. } => block.to_string().len(),
+                Part::Native { block, .. } => json_bytes(block),
             })
             .sum(),
         Item::ToolResults(rs) => rs.iter().map(|r| r.content.len() + r.id.len()).sum(),
@@ -388,6 +403,17 @@ mod tests {
             is_error: false,
             diff: None,
         }])
+    }
+
+    #[test]
+    fn byte_count_matches_compact_json_display() {
+        for value in [
+            json!(null),
+            json!("α\n\t\"\\\u{1f}"),
+            json!({"key": [true, -20, 0.25, "🦀"]}),
+        ] {
+            assert_eq!(json_bytes(&value), value.to_string().len());
+        }
     }
 
     #[test]

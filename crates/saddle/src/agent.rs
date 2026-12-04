@@ -540,7 +540,7 @@ impl Agent {
                 + self
                     .tools
                     .iter()
-                    .map(|t| t.description.len() + t.schema.to_string().len())
+                    .map(|t| t.description.len() + compact::json_bytes(&t.schema))
                     .sum::<usize>();
             compact::tokens(fixed + added)
         } else {
@@ -1677,7 +1677,7 @@ impl Agent {
                     let smaller = image_budget / 2;
                     if provider::is_too_large(&msg)
                         && !too_large_retried
-                        && provider::within_image_budget(&self.items, smaller).is_some()
+                        && provider::exceeds_image_budget(&self.items, smaller)
                     {
                         too_large_retried = true;
                         image_budget = smaller;
@@ -1771,20 +1771,19 @@ impl Agent {
                     }
                 };
                 let content = limit(out.content.clone());
-                let seen = ToolOutput {
-                    provenance: None,
-                    diff: None,
-                    ..out.clone()
-                };
                 results.push(ToolResult {
-                    provenance: out.provenance.clone(),
+                    provenance: out.provenance,
                     id: call.id.clone(),
-                    images: out.images.clone(),
+                    images: out.images,
                     content,
                     is_error: !out.ok,
                     diff: out.diff,
                 });
-                outputs.push(seen);
+                outputs.push(if out.ok {
+                    ToolOutput::ok(out.content)
+                } else {
+                    ToolOutput::err(out.content)
+                });
             }
             self.record(Item::ToolResults(results), ui);
             self.flush_extensions(session, ui)?;

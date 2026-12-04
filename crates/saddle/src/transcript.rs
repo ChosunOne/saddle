@@ -35,20 +35,16 @@ pub fn execute(
         Vec::new()
     };
     let target = match (others, mode) {
-        (false, _) => active.clone(),
+        (false, _) => active.as_deref(),
         (true, Some(Sessions::Workspace)) => match resolve(wanted, &listed) {
-            Ok(id) => Some(id.to_owned()),
+            Ok(id) => Some(id),
             Err(why) => return Ok(Err(why)),
         },
         (true, _) => None,
     };
-    let id = match (&target, others) {
-        (Some(id), _) => id.clone(),
-        (None, true) => wanted.to_owned(),
-        (None, false) => "none".to_owned(),
-    };
+    let id = target.unwrap_or(if others { wanted } else { "none" });
     let request = Request::TranscriptQuery {
-        session: &id,
+        session: id,
         others,
         sql,
     };
@@ -63,12 +59,12 @@ pub fn execute(
     if !decision.allow {
         return Ok(Err(format!("denied: {}", decision.explanation)));
     }
-    let snapshot = if target == active {
+    let snapshot = if target == active.as_deref() {
         session.query_snapshot.take()
     } else {
         None
     };
-    let snapshot = match (snapshot, target.as_deref()) {
+    let snapshot = match (snapshot, target) {
         (Some(snapshot), _) => snapshot,
         (None, Some(id)) => session.transcript_store()?.snapshot(id)?,
         (None, None) => return Ok(Err("no saved conversation is active".into())),
@@ -82,21 +78,25 @@ pub fn execute(
 }
 
 fn resolve<'a>(selector: &str, listed: &'a [Summary]) -> Result<&'a str, String> {
-    if let Some(found) = listed.iter().find(|s| s.id == selector) {
-        return Ok(&found.id);
+    let mut first = None;
+    let mut matches = 0;
+    for row in listed {
+        let id = row.id.as_str();
+        if id == selector {
+            return Ok(id);
+        }
+        if id.starts_with(selector) {
+            first.get_or_insert(id);
+            matches += 1;
+        }
     }
-    let matching: Vec<&Summary> = listed
-        .iter()
-        .filter(|s| s.id.starts_with(selector))
-        .collect();
-    match matching.as_slice() {
-        [] => Err(format!(
+    match first {
+        None => Err(format!(
             "no conversation in this workspace has an id starting with {selector:?}"
         )),
-        [one] => Ok(&one.id),
-        many => Err(format!(
-            "{} conversations in this workspace start with {selector:?}: give more of the id",
-            many.len()
+        Some(id) if matches == 1 => Ok(id),
+        Some(_) => Err(format!(
+            "{matches} conversations in this workspace start with {selector:?}: give more of the id"
         )),
     }
 }
@@ -395,8 +395,10 @@ mod tests {
             summary("abcdefghij", "first"),
             summary("abcxyz", "second"),
             summary("zzz", "third"),
+            summary("zz", "exact match, even when another id starts with it"),
         ];
         assert_eq!(resolve("zzz", &listed).unwrap(), "zzz");
+        assert_eq!(resolve("zz", &listed).unwrap(), "zz");
         assert_eq!(resolve("abcx", &listed).unwrap(), "abcxyz");
         let ambiguous = resolve("abc", &listed).unwrap_err();
         assert!(ambiguous.contains("2 conversations"), "{ambiguous}");
