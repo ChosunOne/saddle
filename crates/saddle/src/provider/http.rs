@@ -13,8 +13,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 
 use super::retry::Transient;
 use super::{
-    Api, Cancelled, Price, Provider, ProviderConfig, Quota, Sink, anthropic, openai_account,
-    responses, sse,
+    Api, CLAUDE_CODE_MODELS, Cancelled, Price, Provider, ProviderConfig, Quota, Sink, anthropic,
+    openai_account, responses, sse,
 };
 
 const ATTEMPTS: u32 = 4;
@@ -259,7 +259,7 @@ pub struct ModelInfo {
 
 pub fn list_models(p: &Provider) -> Result<Vec<ModelInfo>, ModelsError> {
     if p.config.api == Api::ClaudeCode {
-        return Ok(super::CLAUDE_CODE_MODELS
+        return Ok(CLAUDE_CODE_MODELS
             .iter()
             .map(|id| ModelInfo {
                 id: (*id).to_owned(),
