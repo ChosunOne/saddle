@@ -40,7 +40,7 @@ use unicode_width::UnicodeWidthChar;
 
 use super::editor::Editor;
 use super::login::{Draft, Listed, Login, LoginRequest, Outcome, Pick};
-use super::render::{Cached, home_relative};
+use super::render::{Cached, WorkerTranscript, home_relative};
 use super::sessions::{PickOutcome, SessionPicker};
 use super::settings::{Change, SettingsDialog, SettingsOutcome};
 use crate::agent::call_detail;
@@ -594,6 +594,7 @@ pub struct App {
     pub settings: Option<SettingsDialog>,
     pub tree: Option<Tree>,
     pub team: Vec<Render>,
+    pub worker_transcript: Option<WorkerTranscript>,
     pub bus: Vec<BusMessage>,
     pub jobs: Vec<QueueItem>,
     pub board_scroll: usize,
@@ -702,6 +703,7 @@ impl App {
             settings: None,
             tree: None,
             team: Vec::new(),
+            worker_transcript: None,
             bus: Vec::new(),
             jobs: Vec::new(),
             board_scroll: 0,
@@ -773,8 +775,11 @@ impl App {
     }
 
     fn covering_surface(&self) -> bool {
+        self.worker.is_some() || self.transcript_covered()
+    }
+
+    pub(super) fn transcript_covered(&self) -> bool {
         self.overview.is_some()
-            || self.worker.is_some()
             || self.login.is_some()
             || self.resume.is_some()
             || self.settings.is_some()
@@ -2169,6 +2174,11 @@ impl App {
             AgentEvent::Bus(bus) => self.bus = bus,
             AgentEvent::Queue(jobs) => self.jobs = jobs,
             AgentEvent::Workers(views) => {
+                if let Some(transcript) = &self.worker_transcript
+                    && !transcript.same_beats(&self.team, &views)
+                {
+                    self.worker_transcript = None;
+                }
                 self.team = views;
                 if let Some(selected) = self.overview {
                     self.overview = Some(selected.min(self.team.len() + 2));
@@ -3484,7 +3494,7 @@ mod tests {
         a.resume = Some(SessionPicker::new(Vec::new()));
         type_text(&mut a, "abc");
         assert!(a.editor.is_empty(), "typing goes to the picker's filter");
-        assert_eq!(a.resume.as_ref().unwrap().filter, "abc");
+        assert_eq!(a.resume.as_ref().unwrap().filter(), "abc");
         a.key(key(KeyCode::Esc));
         assert!(a.resume.is_none());
     }

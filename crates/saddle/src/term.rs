@@ -1,5 +1,6 @@
 use crate::cancel;
 use crate::provider::Image;
+use std::borrow::Cow;
 use std::io;
 use std::io::{IsTerminal, Write};
 
@@ -40,29 +41,41 @@ impl Terminal {
 
     pub fn info(&mut self, s: &str) {
         self.end_line();
-        eprintln!("{}{}{}", self.dim, clean(s), self.reset);
+        eprintln!("{}{}{}", self.dim, clean_text(s), self.reset);
     }
 }
 
 pub fn clean(s: &str) -> String {
-    s.chars()
-        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
-        .collect()
+    clean_text(s).into_owned()
 }
 
-fn one_line(s: &str, max: usize) -> String {
-    let first = s.lines().next().unwrap_or_default();
-    let more = s.lines().nth(1).is_some();
-    let mut out: String = first.chars().take(max).collect();
-    if more || first.chars().count() > max {
+pub(crate) fn clean_text(s: &str) -> Cow<'_, str> {
+    let keep = |c: char| !c.is_control() || c == '\n' || c == '\t';
+    let Some((first, _)) = s.char_indices().find(|(_, c)| !keep(*c)) else {
+        return Cow::Borrowed(s);
+    };
+    let mut out = String::with_capacity(s.len());
+    out.push_str(&s[..first]);
+    out.extend(s[first..].chars().filter(|&c| keep(c)));
+    Cow::Owned(out)
+}
+
+fn one_line(s: &str, max: usize) -> Cow<'_, str> {
+    let mut lines = s.lines();
+    let first = lines.next().unwrap_or_default();
+    let cut = first.char_indices().nth(max).map(|(i, _)| i);
+    if cut.is_some() || lines.next().is_some() {
+        let mut out = first[..cut.unwrap_or(first.len())].to_owned();
         out.push('…');
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(first)
     }
-    out
 }
 
 impl Sink for Terminal {
     fn text(&mut self, s: &str) {
-        let s = clean(s);
+        let s = clean_text(s);
         if s.is_empty() {
             return;
         }
@@ -80,7 +93,7 @@ impl Sink for Terminal {
     }
 
     fn reasoning(&mut self, s: &str) {
-        let s = clean(s);
+        let s = clean_text(s);
         if s.is_empty() {
             return;
         }
@@ -110,8 +123,8 @@ impl Ui for Terminal {
         eprintln!(
             "{}● {} {}{limit}{}",
             self.dim,
-            clean(&call.name),
-            one_line(&clean(&call_detail(call)), 120),
+            clean_text(&call.name),
+            one_line(&clean_text(&call_detail(call)), 120),
             self.reset
         );
     }
@@ -130,7 +143,7 @@ impl Ui for Terminal {
         eprintln!(
             "{}  {mark} {}{}",
             self.dim,
-            one_line(&clean(out.visible_content()), 160),
+            one_line(&clean_text(out.visible_content()), 160),
             self.reset
         );
     }
@@ -178,5 +191,14 @@ mod tests {
         );
         assert_eq!(one_line("first\nsecond", 10), "first…");
         assert_eq!(one_line("abcdef", 3), "abc…");
+    }
+
+    #[test]
+    fn clean_chunks_and_therefore_short_previews_can_borrow() {
+        assert!(matches!(clean_text("a\tb\n界"), Cow::Borrowed(_)));
+        assert!(matches!(clean_text("界\u{9b}é"), Cow::Owned(s) if s == "界é"));
+        assert!(matches!(one_line("é\n", 1), Cow::Borrowed("é")));
+        assert_eq!(one_line("界é", 1), "界…");
+        assert_eq!(one_line("\n\n", 0), "…");
     }
 }

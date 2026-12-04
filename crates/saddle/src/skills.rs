@@ -1,6 +1,6 @@
 use crate::ignore;
 use std::collections::BTreeMap;
-use std::fmt::Write;
+use std::fmt::{self, Display, Formatter, Write};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -36,8 +36,9 @@ pub fn discover(session: &mut Session, cfg: &SkillsConfig) -> Result<(Vec<Skill>
         return Ok((Vec::new(), notes));
     }
     let mut skills: Vec<Skill> = Vec::new();
-    if let Some(home) = home() {
-        let base = home.join(".agents/skills");
+    let project = project_base(&session.setup.workspace);
+    let personal = home().as_deref().map(project_base);
+    for base in personal.into_iter().chain([project]) {
         if base.is_dir() {
             load_dir(
                 session,
@@ -50,20 +51,6 @@ pub fn discover(session: &mut Session, cfg: &SkillsConfig) -> Result<(Vec<Skill>
             )?;
         }
     }
-    let workspace = session.setup.workspace.clone();
-    let base = project_base(&workspace);
-    if base.is_dir() {
-        load_dir(
-            session,
-            &base,
-            "",
-            &mut Rules::default(),
-            &mut skills,
-            &mut notes,
-            cfg.max,
-        )?;
-    }
-    skills.truncate(cfg.max.max(1));
     let record: Vec<_> = skills
         .iter()
         .map(|s| json!({ "name": s.name, "file": s.label, "bytes": s.text.len(), "sha256": sha256_hex(s.text.as_bytes()) }))
@@ -228,8 +215,21 @@ fn add(
              the grants in the policy decide"
         ));
     }
+    if let Some(existing) = skills.iter().find(|s| s.name == name) {
+        notes.push(format!(
+            "skill {name} from {label} is ignored: {} already has that name",
+            existing.label
+        ));
+        return;
+    }
+    if skills.len() >= max.max(1) {
+        notes.push(format!(
+            "skill {name} from {label} is not advertised: {max} skills is the limit"
+        ));
+        return;
+    }
     let skill = Skill {
-        name: name.clone(),
+        name,
         description: cap_description(description),
         dir,
         label,
@@ -238,20 +238,6 @@ fn add(
             .get("disable-model-invocation")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("true")),
     };
-    if let Some(existing) = skills.iter().find(|s| s.name == name) {
-        notes.push(format!(
-            "skill {name} from {} is ignored: {} already has that name",
-            skill.label, existing.label
-        ));
-        return;
-    }
-    if skills.len() >= max.max(1) {
-        notes.push(format!(
-            "skill {name} from {} is not advertised: {max} skills is the limit",
-            skill.label
-        ));
-        return;
-    }
     skills.push(skill);
 }
 
@@ -284,25 +270,19 @@ fn frontmatter(text: &str) -> Option<BTreeMap<String, String>> {
         return None;
     }
     let mut fields = BTreeMap::new();
-    let mut block: Option<(String, bool, Vec<String>)> = None;
-    for line in lines {
-        if line.trim_end() == "---" {
-            break;
-        }
-        let indented = line.starts_with(' ') || line.starts_with('\t');
-        if let Some((key, folded, parts)) = &mut block {
-            if indented || line.trim().is_empty() {
-                parts.push(line.trim().to_owned());
+    let mut block: Option<(String, &str, String)> = None;
+    for line in lines.take_while(|line| line.trim_end() != "---") {
+        if let Some((_, separator, body)) = &mut block {
+            let trimmed = line.trim();
+            if line.starts_with([' ', '\t']) || trimmed.is_empty() {
+                if !body.is_empty() {
+                    body.push_str(separator);
+                }
+                body.push_str(trimmed);
                 continue;
             }
-            let joined = if *folded {
-                parts.join(" ")
-            } else {
-                parts.join("\n")
-            };
-            fields.insert(key.clone(), joined.trim().to_owned());
-            block = None;
         }
+        finish_block(&mut fields, block.take());
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
@@ -312,22 +292,22 @@ fn frontmatter(text: &str) -> Option<BTreeMap<String, String>> {
             continue;
         }
         match value {
-            ">" | ">-" => block = Some((key, true, Vec::new())),
-            "|" | "|-" => block = Some((key, false, Vec::new())),
+            ">" | ">-" => block = Some((key, " ", String::new())),
+            "|" | "|-" => block = Some((key, "\n", String::new())),
             other => {
                 fields.insert(key, unquote(other));
             }
         }
     }
-    if let Some((key, folded, parts)) = block {
-        let joined = if folded {
-            parts.join(" ")
-        } else {
-            parts.join("\n")
-        };
-        fields.insert(key, joined.trim().to_owned());
-    }
+    finish_block(&mut fields, block);
     (!fields.is_empty()).then_some(fields)
+}
+
+fn finish_block(fields: &mut BTreeMap<String, String>, block: Option<(String, &str, String)>) {
+    if let Some((key, _, mut body)) = block {
+        body.truncate(body.trim_end().len());
+        fields.insert(key, body);
+    }
 }
 
 fn unquote(value: &str) -> String {
@@ -346,8 +326,8 @@ fn unquote(value: &str) -> String {
 }
 
 pub fn listing(skills: &[Skill]) -> String {
-    let shown: Vec<&Skill> = skills.iter().filter(|s| !s.hidden).collect();
-    if shown.is_empty() {
+    let mut shown = skills.iter().filter(|s| !s.hidden).peekable();
+    if shown.peek().is_none() {
         return String::new();
     }
     let mut s = String::from(
@@ -363,9 +343,9 @@ pub fn listing(skills: &[Skill]) -> String {
             &mut s,
             format_args!(
                 "<skill name=\"{}\" file=\"{}\">\n{}\n</skill>\n",
-                escape(&skill.name),
-                escape(&file.display().to_string()),
-                escape(&skill.description)
+                Escaped(&skill.name),
+                Escaped(&file.to_string_lossy()),
+                Escaped(&skill.description)
             ),
         );
     }
@@ -377,8 +357,8 @@ pub fn invocation(skill: &Skill, args: &str) -> String {
     let file = skill.dir.join(FILE);
     let mut out = format!(
         "<skill name=\"{}\" file=\"{}\">\n{}\n</skill>",
-        escape(&skill.name),
-        escape(&file.display().to_string()),
+        Escaped(&skill.name),
+        Escaped(&file.to_string_lossy()),
         skill.text.trim_end()
     );
     let args = args.trim();
@@ -393,26 +373,36 @@ pub fn names(skills: &[Skill]) -> String {
     if skills.is_empty() {
         return "there are no skills in this session".to_owned();
     }
-    skills
-        .iter()
-        .map(|s| s.name.as_str())
-        .collect::<Vec<_>>()
-        .join(", ")
+    let mut names = String::new();
+    for (index, skill) in skills.iter().enumerate() {
+        if index > 0 {
+            names.push_str(", ");
+        }
+        names.push_str(&skill.name);
+    }
+    names
 }
 
-fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            other => out.push(other),
+struct Escaped<'a>(&'a str);
+
+impl Display for Escaped<'_> {
+    fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
+        let mut from = 0;
+        for (at, byte) in self.0.bytes().enumerate() {
+            let entity = match byte {
+                b'&' => "&amp;",
+                b'<' => "&lt;",
+                b'>' => "&gt;",
+                b'"' => "&quot;",
+                b'\'' => "&apos;",
+                _ => continue,
+            };
+            out.write_str(&self.0[from..at])?;
+            out.write_str(entity)?;
+            from = at + 1;
         }
+        out.write_str(&self.0[from..])
     }
-    out
 }
 
 #[cfg(test)]
@@ -437,6 +427,24 @@ mod tests {
         assert_eq!(f["description"], "one\ntwo");
         assert_eq!(frontmatter("# just markdown\n"), None);
         assert_eq!(frontmatter("---\n---\n"), None);
+    }
+
+    #[test]
+    fn blocks_trim_outer_blanks_and_keep_interior_separators() {
+        for (marker, separator) in [("|", "\n"), (">-", " ")] {
+            for blanks in 0..8 {
+                let padding = " \t\r\n".repeat(blanks);
+                let data = format!(
+                    "---\r\ndescription: {marker}\r\n{padding}  α \r\n{padding}\t世界\r\n{padding}name: example\r\n---\r\n"
+                );
+                let f = fields(&data);
+                assert_eq!(
+                    f["description"],
+                    format!("α{}世界", separator.repeat(blanks + 1))
+                );
+                assert_eq!(f["name"], "example");
+            }
+        }
     }
 
     #[test]

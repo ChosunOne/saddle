@@ -111,7 +111,10 @@ impl Sink for Output {
     }
 
     fn note(&mut self, s: &str) {
-        self.info(&term::clean(s));
+        match self {
+            Output::Human(t) => t.info(s),
+            Output::Json(_) => self.info(&term::clean_text(s)),
+        }
     }
 
     fn reasoning(&mut self, s: &str) {
@@ -177,7 +180,7 @@ impl Ui for Output {
         match self {
             Output::Human(t) => t.call(call),
             Output::Json(j) => {
-                let name = term::clean(&call.name);
+                let name = term::clean_text(&call.name);
                 j.emit(json!({
                     "type": "call",
                     "name": name,
@@ -292,12 +295,12 @@ fn at_terminal(question: &Question, until: Option<Instant>) -> Outcome {
         return Outcome::Unavailable("stdin is not a terminal".into());
     }
     let mut err = io::stderr();
-    let _ = writeln!(err, "\n{}", term::clean(&question.question));
+    let _ = writeln!(err, "\n{}", term::clean_text(&question.question));
     for (index, choice) in question.choices.iter().enumerate() {
         let description = if choice.description.is_empty() {
             String::new()
         } else {
-            format!("  ({})", term::clean(&choice.description))
+            format!("  ({})", term::clean_text(&choice.description))
         };
         let recommended = if choice.recommended {
             "  (recommended)"
@@ -308,10 +311,10 @@ fn at_terminal(question: &Question, until: Option<Instant>) -> Outcome {
             err,
             "  {}. {}{description}{recommended}",
             index + 1,
-            term::clean(&choice.label)
+            term::clean_text(&choice.label)
         );
         for line in choice.preview.lines().take(20) {
-            let _ = writeln!(err, "     {}", term::clean(line));
+            let _ = writeln!(err, "     {}", term::clean_text(line));
         }
     }
     if question.allow_other {
@@ -445,6 +448,20 @@ mod tests {
         assert_eq!(events[3]["type"], "usage");
         assert_eq!(events[3]["cache_read"], 5);
         assert_eq!(events[4]["end"], "answered");
+    }
+
+    #[test]
+    fn json_notes_are_cleaned_but_info_and_stream_text_are_not() {
+        let (json, buf) = captured();
+        let mut out = Output::Json(json);
+        let text = "界\x1b\né\tb";
+        out.info(text);
+        Sink::note(&mut out, text);
+        Sink::text(&mut out, text);
+        let events = events(&buf);
+        assert_eq!(events[0]["text"], text);
+        assert_eq!(events[1]["text"], "界\né\tb");
+        assert_eq!(events[2]["text"], text);
     }
 
     #[test]

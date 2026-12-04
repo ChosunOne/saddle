@@ -22,7 +22,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::{
     Activity, App, COPY_NOTE, CompactState, CompactionView, Confirm, CopyLines, Entry, NoteKind,
-    Placed, Seen, Source,
+    Placed, Seen, Selection, Source,
 };
 use super::ask::{AskDialog, Stage as AskStage, Surface as AskSurface};
 use super::login::{Login, MODEL_ROWS, Purpose, Stage, matching};
@@ -1605,29 +1605,39 @@ pub struct Cached {
     attachment: Option<image::Fit>,
 }
 
-fn refresh_transcript(app: &mut App, width: u16, activity: bool) {
-    if app.cache_theme.as_ref() != Some(&app.theme) {
-        app.cache.iter_mut().for_each(|entry| *entry = None);
-        app.cache_theme = Some(app.theme.clone());
-    }
-    let view = View {
+fn transcript_view(app: &App, width: u16, activity: bool) -> View {
+    View {
         expand: app.expand_tools,
         thinking: app.show_thinking,
         spinner: app.spinner,
         activity,
-        room: (width, image::MAX_ROWS),
+        room: (width.max(1), image::MAX_ROWS),
         images: app.protocol != image::Protocol::Text,
         scale: app.header.math_scale,
-    };
+    }
+}
+
+fn refresh_transcript(
+    entries: &[Entry],
+    cache: &mut [Option<Cached>],
+    cache_theme: &mut Option<Theme>,
+    view: View,
+    theme: &Theme,
+    now: Instant,
+) {
+    if cache_theme.as_ref() != Some(theme) {
+        cache.fill_with(|| None);
+        *cache_theme = Some(theme.clone());
+    }
     let key = LayoutKey {
-        width,
+        width: view.room.0,
         expand: view.expand,
         thinking: view.thinking,
         images: view.images,
         scale: view.scale.to_bits(),
         cell: image::cell_px(),
     };
-    for (index, (entry, cached)) in app.entries.iter().zip(&mut app.cache).enumerate() {
+    for (index, (entry, cached)) in entries.iter().zip(cache).enumerate() {
         let running = match entry {
             Entry::Tool { result, tasks, .. } => {
                 result.is_none() || tasks.iter().any(|task| task.state == TaskState::Running)
@@ -1638,7 +1648,7 @@ fn refresh_transcript(app: &mut App, width: u16, activity: bool) {
         if !running && cached.as_ref().is_some_and(|cached| cached.key == key) {
             continue;
         }
-        let (mut lines, formulas) = entry_render(entry, view, &app.theme, app.now);
+        let (mut lines, formulas) = entry_render(entry, view, theme, now);
         let pictures = resolve_formulas(index, &mut lines, formulas);
         let attachment = match entry {
             Entry::Image(image) => Some(image::fit((image.width, image.height), view.room)),
@@ -1721,7 +1731,8 @@ struct TranscriptRows {
 }
 
 fn transcript_rows(
-    app: &App,
+    entries: &[Entry],
+    cache: &[Option<Cached>],
     question: Vec<Line<'static>>,
     viewport: Range<usize>,
 ) -> TranscriptRows {
@@ -1731,11 +1742,11 @@ fn transcript_rows(
         sources: Vec::new(),
         placed: Vec::new(),
     };
-    for (index, start, entry) in transcript_entries(&app.cache) {
+    for (index, start, entry) in transcript_entries(cache) {
         rows.add_gap(start, &viewport);
         rows.add_visible(start, &entry.lines, &viewport);
         rows.text.append(Arc::clone(&entry.text));
-        if let (Some(cells), Entry::Image(image)) = (entry.attachment, &app.entries[index]) {
+        if let (Some(cells), Entry::Image(image)) = (entry.attachment, &entries[index]) {
             rows.place(start + 1, 0, picture_id(index, 0), cells, image, &viewport);
         }
         for at in &entry.pictures {
@@ -1817,8 +1828,13 @@ fn transcript_with_images(
     width: u16,
     activity: bool,
 ) -> (Vec<Line<'static>>, Vec<At>) {
-    refresh_transcript(app, width, activity);
-    let rows = transcript_rows(app, Vec::new(), 0..transcript_len(&app.cache));
+    refresh_lead(app, width, activity);
+    let rows = transcript_rows(
+        &app.entries,
+        &app.cache,
+        Vec::new(),
+        0..transcript_len(&app.cache),
+    );
     let mut pictures = Vec::new();
     for (index, start, entry) in transcript_entries(&app.cache) {
         if let (Some(cells), Entry::Image(image)) = (entry.attachment, &app.entries[index]) {
@@ -2048,10 +2064,31 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     ])
     .areas(area);
 
+    let (cursor_row, cursor_col) = layout.cursor;
+    let top = (cursor_row + 1).saturating_sub(editor_rows);
+    let shown: Vec<Line> = layout.rows[top..(top + editor_rows).min(layout.rows.len())]
+        .iter()
+        .copied()
+        .map(Line::raw)
+        .collect();
+    let border = if app.editor.text().trim_start().starts_with('!') {
+        app.theme.bash_mode
+    } else if app.busy.is_some() {
+        app.theme.border_muted
+    } else {
+        app.theme.border_accent
+    };
+    let editor = Paragraph::new(shown).block(
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(border)),
+    );
+    frame.render_widget(editor, editor_area);
+
     if let Some(name) = &app.worker
-        && let Some(worker) = app.team.iter().find(|worker| &worker.name == name).cloned()
+        && let Some(index) = app.team.iter().position(|worker| &worker.name == name)
     {
-        draw_worker(frame, &worker, app, transcript_area);
+        draw_worker(frame, index, app, transcript_area);
     } else {
         draw_transcript(frame, app, transcript_area, true);
     }
@@ -2118,25 +2155,6 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     };
     frame.render_widget(Paragraph::new(activity), activity_area);
 
-    let (cursor_row, cursor_col) = layout.cursor;
-    let top = (cursor_row + 1).saturating_sub(editor_rows);
-    let shown: Vec<Line> = layout.rows[top..(top + editor_rows).min(layout.rows.len())]
-        .iter()
-        .map(|r| Line::raw(r.clone()))
-        .collect();
-    let border = if app.editor.text().trim_start().starts_with('!') {
-        app.theme.bash_mode
-    } else if app.busy.is_some() {
-        app.theme.border_muted
-    } else {
-        app.theme.border_accent
-    };
-    let editor = Paragraph::new(shown).block(
-        Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(border)),
-    );
-    frame.render_widget(editor, editor_area);
     if app.ask.is_none() {
         frame.set_cursor_position(Position::new(
             editor_area.x + 1 + cursor_col as u16,
@@ -2144,6 +2162,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         ));
     }
 
+    let workspace = home_relative(&app.header.workspace);
     let right = app.header.status.render(&StatusData {
         provider: &app.header.provider,
         model: &app.header.model,
@@ -2162,12 +2181,12 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         },
         context: app.context,
         window: app.header.context_window,
-        workspace: &home_relative(&app.header.workspace),
+        workspace: &workspace,
         now: SystemTime::now(),
     });
     if !app.header.status.contains(Field::Workspace) {
         let room = (status_area.width as usize).saturating_sub(right.width() + 2);
-        let left = keep_tail(&home_relative(&app.header.workspace), room);
+        let left = keep_tail(&workspace, room);
         frame.render_widget(
             Paragraph::new(left).style(Style::new().fg(app.theme.muted)),
             status_area,
@@ -3075,15 +3094,15 @@ fn draw_resume(frame: &mut Frame<'_>, picker: &SessionPicker, area: Rect, theme:
     let accent = Style::new().fg(theme.accent);
     let now = SystemTime::now();
     let mut lines: Vec<Line> = Vec::new();
-    let visible_filter = keep_tail(&picker.filter, inner.saturating_sub(10));
+    let visible_filter = keep_tail(picker.filter(), inner.saturating_sub(10));
     let cursor = Some((0, 10 + visible_filter.width()));
     lines.push(Line::from(vec![
         Span::styled("filter  › ", accent),
         Span::raw(visible_filter),
     ]));
-    let shown = picker.visible();
+    let shown = picker.visible().len();
     let top = (picker.selected + 1).saturating_sub(SESSION_ROWS);
-    for (i, s) in shown.iter().enumerate().skip(top).take(SESSION_ROWS) {
+    for (i, s) in picker.visible().enumerate().skip(top).take(SESSION_ROWS) {
         let chosen = i == picker.selected;
         let plural = if s.prompts == 1 { "" } else { "s" };
         let meta = format!("  {} · {} prompt{plural}", age(s.updated, now), s.prompts);
@@ -3109,21 +3128,21 @@ fn draw_resume(frame: &mut Frame<'_>, picker: &SessionPicker, area: Rect, theme:
             Span::styled(meta, dim(theme)),
         ]));
     }
-    if shown.is_empty() {
+    if shown == 0 {
         lines.push(Line::from(Span::styled("no session matches", dim(theme))));
     }
     lines.push(Line::default());
     let confirming = picker
         .confirming
         .as_ref()
-        .and_then(|id| picker.sessions.iter().find(|s| &s.id == id))
-        .map(|s| s.title.clone());
+        .and_then(|id| picker.sessions().iter().find(|s| &s.id == id))
+        .map(|s| s.title.as_str());
     let help = match &confirming {
         Some(title) => format!("ctrl+d again deletes `{title}` · any other key keeps it"),
         None => format!(
             "{} of {} · type to filter · enter resume · ctrl+r rename · ctrl+d delete · esc close",
-            shown.len(),
-            picker.sessions.len()
+            shown,
+            picker.sessions().len()
         ),
     };
     lines.push(Line::from(Span::styled(
@@ -3553,11 +3572,7 @@ fn draw_overview(frame: &mut Frame<'_>, app: &mut App, selected: usize, area: Re
         ),
         index if index < sessions => {
             let worker = &app.team[index - 1];
-            let state = if worker.state.is_empty() {
-                "starting"
-            } else {
-                &worker.state
-            };
+            let state = worker_state(worker);
             let (glyph, colour) = overview_mark(state, &app.theme);
             (
                 Line::from(vec![
@@ -3598,10 +3613,7 @@ fn draw_overview(frame: &mut Frame<'_>, app: &mut App, selected: usize, area: Re
     frame.render_widget(detail, detail_area);
     match selected {
         0 => draw_transcript(frame, app, detail_inner, false),
-        index if index < sessions => {
-            let worker = app.team[index - 1].clone();
-            draw_worker_transcript(frame, &worker, app, detail_inner);
-        }
+        index if index < sessions => draw_worker_transcript(frame, index - 1, app, detail_inner),
         index => {
             let bus = index == sessions;
             let lines = if bus {
@@ -3700,18 +3712,14 @@ fn draw_session_list(frame: &mut Frame<'_>, app: &App, selected: usize, area: Re
     for index in 0..=app.team.len() {
         let chosen = index == selected;
         let (name, state, glyph, colour) = if index == 0 {
-            ("lead".to_owned(), "you".to_owned(), '●', app.theme.muted)
+            ("lead", "you", '●', app.theme.muted)
         } else {
             let worker = &app.team[index - 1];
-            let state = if worker.state.is_empty() {
-                "starting"
-            } else {
-                worker.state.as_str()
-            };
+            let state = worker_state(worker);
             let (glyph, colour) = overview_mark(state, &app.theme);
-            (worker.name.clone(), state.to_owned(), glyph, colour)
+            (worker.name.as_str(), state, glyph, colour)
         };
-        let short = state.split_whitespace().next().unwrap_or(state.as_str());
+        let short = state.split_whitespace().next().unwrap_or(state);
         let mut spans = vec![
             Span::styled(
                 if chosen { "▸ " } else { "  " },
@@ -3730,7 +3738,7 @@ fn draw_session_list(frame: &mut Frame<'_>, app: &App, selected: usize, area: Re
             Span::styled(format!(" {glyph} "), Style::new().fg(colour)),
         ];
         if chosen {
-            spans.push(Span::styled(short.to_owned(), Style::new().fg(colour)));
+            spans.push(Span::styled(short, Style::new().fg(colour)));
         }
         rows.push(Line::from(spans));
     }
@@ -3841,6 +3849,14 @@ fn queue_lines(app: &App) -> Vec<Line<'static>> {
     lines
 }
 
+fn worker_state(worker: &Render) -> &str {
+    if worker.state.is_empty() {
+        "starting"
+    } else {
+        &worker.state
+    }
+}
+
 fn overview_mark(state: &str, theme: &Theme) -> (char, Color) {
     if state.starts_with("running") {
         ('●', theme.success)
@@ -3855,12 +3871,9 @@ fn overview_mark(state: &str, theme: &Theme) -> (char, Color) {
     }
 }
 
-fn draw_worker(frame: &mut Frame<'_>, worker: &Render, app: &mut App, area: Rect) {
-    let state = if worker.state.is_empty() {
-        "starting"
-    } else {
-        worker.state.as_str()
-    };
+fn draw_worker(frame: &mut Frame<'_>, index: usize, app: &mut App, area: Rect) {
+    let worker = &app.team[index];
+    let state = worker_state(worker);
     let [head, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
@@ -3881,26 +3894,73 @@ fn draw_worker(frame: &mut Frame<'_>, worker: &Render, app: &mut App, area: Rect
         ])),
         head,
     );
-    draw_worker_transcript(frame, worker, app, body);
+    draw_worker_transcript(frame, index, app, body);
 }
 
-fn draw_worker_transcript(frame: &mut Frame<'_>, worker: &Render, app: &mut App, body: Rect) {
-    let entries = worker_entries(worker);
-    let fresh = iter::repeat_with(|| None).take(entries.len()).collect();
-    let lead_cache = mem::replace(&mut app.cache, fresh);
-    let lead_cache_theme = app.cache_theme.take();
-    let lead_entries = mem::replace(&mut app.entries, entries);
-    let (lead_scroll, lead_total) = (app.scroll, app.total_lines);
-    app.scroll = app.worker_scroll;
-    draw_transcript(frame, app, body, false);
-    app.worker_scroll = app.scroll;
-    app.worker_total = app.total_lines;
-    app.worker_height = app.view_height;
-    app.scroll = lead_scroll;
-    app.total_lines = lead_total;
-    app.entries = lead_entries;
-    app.cache = lead_cache;
-    app.cache_theme = lead_cache_theme;
+pub struct WorkerTranscript {
+    name: String,
+    entries: Vec<Entry>,
+    cache: Vec<Option<Cached>>,
+    theme: Option<Theme>,
+}
+
+impl WorkerTranscript {
+    fn new(worker: &Render) -> Self {
+        let entries = worker_entries(worker);
+        let cache = iter::repeat_with(|| None).take(entries.len()).collect();
+        Self {
+            name: worker.name.clone(),
+            entries,
+            cache,
+            theme: None,
+        }
+    }
+
+    pub(super) fn same_beats(&self, previous: &[Render], next: &[Render]) -> bool {
+        let previous = previous.iter().find(|worker| worker.name == self.name);
+        let next = next.iter().find(|worker| worker.name == self.name);
+        matches!((previous, next), (Some(previous), Some(next)) if previous.beats == next.beats)
+    }
+}
+
+fn draw_worker_transcript(frame: &mut Frame<'_>, index: usize, app: &mut App, body: Rect) {
+    let worker = &app.team[index];
+    let view = transcript_view(app, body.width, false);
+    let selection = transcript_selection(app);
+    if app
+        .worker_transcript
+        .as_ref()
+        .is_some_and(|layout| layout.name != worker.name)
+    {
+        app.worker_transcript = None;
+    }
+    let layout = app
+        .worker_transcript
+        .get_or_insert_with(|| WorkerTranscript::new(worker));
+    refresh_transcript(
+        &layout.entries,
+        &mut layout.cache,
+        &mut layout.theme,
+        view,
+        &app.theme,
+        app.now,
+    );
+    let total = transcript_len(&layout.cache);
+    let height = usize::from(body.height);
+    let viewport =
+        transcript_viewport(&mut app.worker_scroll, &mut app.worker_total, total, height);
+    let rows = transcript_rows(&layout.entries, &layout.cache, Vec::new(), viewport.clone());
+    let drawn = draw_transcript_rows(
+        frame,
+        body,
+        rows,
+        viewport.start,
+        app.worker_scroll,
+        selection,
+        &app.theme,
+    );
+    app.worker_height = height;
+    drawn.apply(app);
 }
 
 fn worker_entries(worker: &Render) -> Vec<Entry> {
@@ -3964,8 +4024,20 @@ fn worker_entries(worker: &Render) -> Vec<Entry> {
     out
 }
 
+fn refresh_lead(app: &mut App, width: u16, activity: bool) {
+    let view = transcript_view(app, width, activity);
+    refresh_transcript(
+        &app.entries,
+        &mut app.cache,
+        &mut app.cache_theme,
+        view,
+        &app.theme,
+        app.now,
+    );
+}
+
 fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, area: Rect, activity: bool) {
-    refresh_transcript(app, area.width.max(1), activity);
+    refresh_lead(app, area.width, activity);
     let height = usize::from(area.height);
     let draw_question = app.ask_surface().is_some_and(AskSurface::draws);
     let (question, cursor) = if draw_question {
@@ -3984,26 +4056,74 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, area: Rect, activity: b
     }
     let question_start = transcript_len(&app.cache);
     let total = question_start + question.len();
-    if app.scroll > 0 && total > app.total_lines {
-        app.scroll += total - app.total_lines;
+    let viewport = transcript_viewport(&mut app.scroll, &mut app.total_lines, total, height);
+    let rows = transcript_rows(&app.entries, &app.cache, question, viewport.clone());
+    let drawn = draw_transcript_rows(
+        frame,
+        area,
+        rows,
+        viewport.start,
+        app.scroll,
+        transcript_selection(app),
+        &app.theme,
+    );
+    if let Some((row, col)) = cursor {
+        let line = question_start + row;
+        if viewport.contains(&line) {
+            frame.set_cursor_position(Position::new(
+                area.x + (col as u16).min(area.width.saturating_sub(1)),
+                area.y + (line - viewport.start) as u16,
+            ));
+        }
     }
-    app.scroll = app.scroll.min(total.saturating_sub(height));
-    app.total_lines = total;
-    app.view_height = height;
-    let top = total.saturating_sub(height + app.scroll);
-    let mut rows = transcript_rows(app, question, top..top + height);
-    let dialog_open = app.resume.is_some()
-        || app.tree.is_some()
-        || app.confirm.is_some()
-        || app.settings.is_some()
-        || app.permissions.is_some()
-        || app.themes.is_some()
-        || app.login.is_some()
-        || app.overview.is_some();
-    if let Some(sel) = app.selection
-        && !sel.is_empty()
-        && !dialog_open
-    {
+    drawn.apply(app);
+}
+
+fn transcript_viewport(
+    scroll: &mut usize,
+    previous: &mut usize,
+    total: usize,
+    height: usize,
+) -> Range<usize> {
+    if *scroll > 0 && total > *previous {
+        *scroll += total - *previous;
+    }
+    *scroll = (*scroll).min(total.saturating_sub(height));
+    *previous = total;
+    let top = total.saturating_sub(height + *scroll);
+    top..top + height
+}
+
+fn transcript_selection(app: &App) -> Option<Selection> {
+    app.selection
+        .filter(|selection| !selection.is_empty() && !app.transcript_covered())
+}
+
+struct DrawnTranscript {
+    seen: Seen,
+    placed: Vec<Placed>,
+    badge: Option<Rect>,
+}
+
+impl DrawnTranscript {
+    fn apply(self, app: &mut App) {
+        app.view_height = usize::from(self.seen.area.height);
+        app.seen = Some(self.seen);
+        app.images = self.placed;
+        app.jump_badge = self.badge;
+    }
+}
+
+fn draw_transcript_rows(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    mut rows: TranscriptRows,
+    top: usize,
+    scroll: usize,
+    selection: Option<Selection>,
+    theme: &Theme,
+) -> DrawnTranscript {
+    if let Some(sel) = selection {
         let (first, last) = sel.ends();
         for (offset, line) in rows.visible.iter_mut().enumerate() {
             let index = top + offset;
@@ -4016,56 +4136,51 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, area: Rect, activity: b
             } else {
                 usize::MAX
             };
-            shade(line, from, to, &app.theme);
+            shade(line, from, to, theme);
         }
     }
     frame.render_widget(Paragraph::new(rows.visible), area);
-    if let Some((row, col)) = cursor {
-        let line = question_start + row;
-        if line >= top && line < top + height {
-            frame.set_cursor_position(Position::new(
-                area.x + (col as u16).min(area.width.saturating_sub(1)),
-                area.y + (line - top) as u16,
-            ));
-        }
+    DrawnTranscript {
+        seen: Seen {
+            area,
+            top,
+            lines: rows.text,
+            pictures: rows.sources,
+        },
+        placed: rows.placed,
+        badge: draw_jump_badge(frame, area, scroll, theme),
     }
-    app.images = rows.placed;
-    app.seen = Some(Seen {
-        area,
-        top,
-        lines: rows.text,
-        pictures: rows.sources,
-    });
-    app.jump_badge = None;
-    if app.scroll > 0 {
-        let plural = if app.scroll == 1 { "" } else { "s" };
-        let full = format!(
-            " ↓ {} more line{plural} · end or click jumps to the end ",
-            app.scroll
-        );
-        let short = format!(" ↓ {} more · end ", app.scroll);
-        let note = if full.width() <= area.width as usize {
-            full
-        } else {
-            short
-        };
-        let w = (note.width() as u16).min(area.width);
-        let r = Rect::new(
-            area.right().saturating_sub(w),
-            area.bottom().saturating_sub(1),
-            w,
-            1,
-        );
-        frame.render_widget(
-            Paragraph::new(note).style(
-                Style::new()
-                    .fg(app.theme.selection_fg)
-                    .bg(app.theme.warning),
-            ),
-            r,
-        );
-        app.jump_badge = Some(r);
+}
+
+fn draw_jump_badge(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    scroll: usize,
+    theme: &Theme,
+) -> Option<Rect> {
+    if scroll == 0 {
+        return None;
     }
+    let plural = if scroll == 1 { "" } else { "s" };
+    let full = format!(" ↓ {scroll} more line{plural} · end or click jumps to the end ");
+    let short = format!(" ↓ {scroll} more · end ");
+    let note = if full.width() <= area.width as usize {
+        full
+    } else {
+        short
+    };
+    let w = (note.width() as u16).min(area.width);
+    let r = Rect::new(
+        area.right().saturating_sub(w),
+        area.bottom().saturating_sub(1),
+        w,
+        1,
+    );
+    frame.render_widget(
+        Paragraph::new(note).style(Style::new().fg(theme.selection_fg).bg(theme.warning)),
+        r,
+    );
+    Some(r)
 }
 
 #[cfg(test)]
@@ -4079,7 +4194,7 @@ mod tests {
     use crate::questions::{Asked, Outcome as QuestionOutcome, Selection as QuestionSelection};
     use crate::store::{Point, PointKind, Summary};
     use crate::team::{Beat, BusMessage, QueueItem, QueueState, Render};
-    use crate::tui::app::{Action, Cell, Selection};
+    use crate::tui::app::{Action, Cell};
     use crate::tui::app::{AgentEvent, Header, Spent};
     use crate::tui::keys::Keys;
     use crate::tui::notify::Notify;
@@ -4263,6 +4378,43 @@ mod tests {
     }
 
     #[test]
+    fn worker_transcript_reuses_layout_until_beats_or_width_change() {
+        let mut app = bare_app();
+        let mut worker = Render {
+            name: "scout".into(),
+            beats: vec![Beat::Text("first answer".into())],
+            ..Render::default()
+        };
+        app.worker = Some(worker.name.clone());
+        app.agent(AgentEvent::Workers(vec![worker.clone()]));
+        let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+        let text = |app: &App| {
+            Arc::clone(
+                &app.worker_transcript.as_ref().unwrap().cache[0]
+                    .as_ref()
+                    .unwrap()
+                    .text,
+            )
+        };
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let initial = text(&app);
+        worker.state = "idle".into();
+        app.agent(AgentEvent::Workers(vec![worker.clone()]));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(Arc::ptr_eq(&initial, &text(&app)));
+        worker.beats[0] = Beat::Text("second answer".into());
+        app.agent(AgentEvent::Workers(vec![worker]));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let updated = text(&app);
+        assert!(!Arc::ptr_eq(&initial, &updated));
+        assert!(screen(&terminal).contains("second answer"));
+        terminal
+            .draw(|frame| draw_worker_transcript(frame, 0, &mut app, Rect::new(0, 0, 8, 10)))
+            .unwrap();
+        assert!(!Arc::ptr_eq(&updated, &text(&app)));
+    }
+
+    #[test]
     fn drawing_a_worker_does_not_validate_the_lead_cache_for_a_new_theme() {
         let mut app = bare_app();
         app.entries.push(Entry::Assistant("lead text".into()));
@@ -4276,8 +4428,9 @@ mod tests {
         };
         app.theme.text = Color::Rgb(19, 40, 71);
         let area = app.seen.as_ref().unwrap().area;
+        app.agent(AgentEvent::Workers(vec![worker]));
         terminal
-            .draw(|frame| draw_worker_transcript(frame, &worker, &mut app, area))
+            .draw(|frame| draw_worker_transcript(frame, 0, &mut app, area))
             .unwrap();
         assert!(Arc::ptr_eq(&previous, &app.cache[0].as_ref().unwrap().text));
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();

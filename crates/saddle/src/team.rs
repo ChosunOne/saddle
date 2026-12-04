@@ -15,7 +15,9 @@ use saddle_policy::audit::sha256_hex;
 use saddle_policy::{Kind, Request};
 use saddle_wit::saddle::host::workers::Operation;
 use serde_json::json;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
 use std::fs;
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -171,10 +173,7 @@ impl Steering {
     }
 
     pub fn views(&self) -> Vec<Render> {
-        match self.shared.lock() {
-            Ok(map) => map.values().map(Peer::render).collect(),
-            Err(_) => Vec::new(),
-        }
+        views(&self.shared)
     }
 
     pub fn bus(&self) -> Vec<BusMessage> {
@@ -230,43 +229,65 @@ pub struct Render {
 
 impl Render {
     fn push(&mut self, beat: Beat) {
-        match (&mut self.beats.last_mut(), &beat) {
-            (Some(Beat::Text(held)), Beat::Text(more)) => held.push_str(more),
-            (Some(Beat::Thinking(held)), Beat::Thinking(more)) => held.push_str(more),
-            _ => self.beats.push(beat),
-        }
+        self.beats.push(beat);
         let over = self.beats.len().saturating_sub(RENDER_BEATS);
         if over > 0 {
             self.beats.drain(..over);
         }
     }
 
-    fn plain(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for beat in &self.beats {
-            match beat {
+    fn stream(&mut self, text: &str, thinking: bool) {
+        match (self.beats.last_mut(), thinking) {
+            (Some(Beat::Thinking(held)), true) | (Some(Beat::Text(held)), false) => {
+                held.push_str(text);
+            }
+            (_, true) => self.push(Beat::Thinking(text.to_owned())),
+            (_, false) => self.push(Beat::Text(text.to_owned())),
+        }
+    }
+
+    fn recent_lines(&self, limit: usize) -> Vec<Cow<'_, str>> {
+        let mut out = Vec::with_capacity(limit);
+        for beat in self.beats.iter().rev() {
+            let room = limit - out.len();
+            if room == 0 {
+                break;
+            }
+            let line = match beat {
                 Beat::Prompt(text) => {
-                    out.push(String::new());
-                    out.push(format!("▸ {text}"));
+                    out.push(Cow::Owned(format!("▸ {text}")));
+                    if room > 1 {
+                        out.push(Cow::Borrowed(""));
+                    }
+                    continue;
                 }
-                Beat::Text(text) => out.extend(text.lines().map(str::to_owned)),
-                Beat::Thinking(text) => {
-                    out.push("thinking:".into());
-                    out.extend(text.lines().map(str::to_owned));
+                Beat::Text(text) | Beat::Thinking(text) => {
+                    out.extend(text.lines().rev().take(room).map(Cow::Borrowed));
+                    if matches!(beat, Beat::Thinking(_)) && out.len() < limit {
+                        out.push(Cow::Borrowed("thinking:"));
+                    }
+                    continue;
                 }
-                Beat::Call { name, detail, .. } => out.push(format!("⚙ {name} {detail}")),
+                Beat::Call { name, detail, .. } => format!("⚙ {name} {detail}"),
                 Beat::Result { ok, content, .. } => {
                     let mark = if *ok { "✓" } else { "✗" };
-                    out.push(format!("{mark} {}", first_line(content)));
+                    format!("{mark} {}", first_line(content))
                 }
-                Beat::Note(text) => out.push(format!("· {text}")),
-                Beat::Spend { input, output, .. } => {
-                    out.push(format!("· {input} in · {output} out"))
-                }
-            }
+                Beat::Note(text) => format!("· {text}"),
+                Beat::Spend { input, output, .. } => format!("· {input} in · {output} out"),
+            };
+            out.push(Cow::Owned(line));
         }
+        out.reverse();
         out
     }
+}
+
+fn views(shared: &Mutex<BTreeMap<String, Peer>>) -> Vec<Render> {
+    shared
+        .lock()
+        .map(|map| map.values().map(Peer::render).collect())
+        .unwrap_or_default()
 }
 
 fn live_count(map: &BTreeMap<String, Peer>) -> usize {
@@ -377,14 +398,15 @@ impl Manager {
     }
 
     pub fn views(&self) -> Vec<Render> {
-        match self.shared.lock() {
-            Ok(map) => map.values().map(Peer::render).collect(),
-            Err(_) => Vec::new(),
-        }
+        views(&self.shared)
     }
 
     pub fn conversation(&self, name: &str) -> Option<String> {
-        self.lookup(name).map(|peer| peer.conversation)
+        self.shared
+            .lock()
+            .ok()?
+            .get(name)
+            .map(|peer| peer.conversation.clone())
     }
 
     fn lookup(&self, name: &str) -> Option<Peer> {
@@ -601,7 +623,9 @@ impl Manager {
         let peer = self
             .lookup(name)
             .ok_or_else(|| format!("no worker {name:?} in this team"))?;
-        let render = peer.render();
+        let empty = Render::default();
+        let render = peer.render.lock();
+        let render = render.as_deref().unwrap_or(&empty);
         let mut out = format!(
             "{} · {}\nmodel: {}\nbrief: {}\nturns: {}\n",
             render.name, render.state, render.model, render.brief, render.turns
@@ -618,11 +642,8 @@ impl Manager {
                 "a failed worker cannot be sent to; start another if the work continues\n",
             );
         }
-        let lines = render.plain();
-        let recent: Vec<&String> = lines.iter().rev().take(12).collect();
-        for line in recent.into_iter().rev() {
-            out.push_str(line);
-            out.push('\n');
+        for line in render.recent_lines(12) {
+            let _ = writeln!(out, "{line}");
         }
         Ok(out)
     }
@@ -636,11 +657,12 @@ impl Manager {
         }
         let mut out = String::new();
         for (name, peer) in map.iter() {
-            let render = peer.render();
-            out.push_str(&format!(
-                "{name} · {} · {} · {} turns\n",
-                render.state, render.model, render.turns
-            ));
+            let render = peer.render.lock();
+            let (state, model, turns) = render
+                .as_deref()
+                .map(|r| (r.state.as_str(), r.model.as_str(), r.turns))
+                .unwrap_or_default();
+            let _ = writeln!(out, "{name} · {state} · {model} · {turns} turns");
         }
         out
     }
@@ -979,7 +1001,7 @@ impl Manager {
         };
         let render = Arc::new(Mutex::new(Render {
             name: name.to_owned(),
-            brief: first_line(&text),
+            brief: first_line(&text).into_owned(),
             model: model_label.clone(),
             state: "starting".into(),
             ..Render::default()
@@ -1175,17 +1197,16 @@ fn valid_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn first_line(text: &str) -> String {
+fn first_line(text: &str) -> Cow<'_, str> {
     let line = text
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or_default();
-    let mut out: String = line.chars().take(160).collect();
-    if line.chars().count() > 160 {
-        out.push('…');
+    match line.char_indices().nth(160) {
+        Some((end, _)) => Cow::Owned(format!("{}…", &line[..end])),
+        None => Cow::Borrowed(line),
     }
-    out
 }
 
 pub struct Choice<'a> {
@@ -1287,9 +1308,7 @@ struct WorkerUi {
 
 impl Sink for WorkerUi {
     fn text(&mut self, text: &str) {
-        set(&self.view, |render| {
-            render.push(Beat::Text(text.to_owned()))
-        });
+        set(&self.view, |render| render.stream(text, false));
     }
 
     fn note(&mut self, text: &str) {
@@ -1299,9 +1318,7 @@ impl Sink for WorkerUi {
     }
 
     fn reasoning(&mut self, text: &str) {
-        set(&self.view, |render| {
-            render.push(Beat::Thinking(text.to_owned()))
-        });
+        set(&self.view, |render| render.stream(text, true));
     }
 
     fn quota(&mut self, _: &Quota) {}
@@ -1328,7 +1345,7 @@ impl Ui for WorkerUi {
         set(&self.view, |render| {
             render.push(Beat::Result {
                 ok: out.ok,
-                content: visible.clone(),
+                content: visible,
                 diff: out.diff.clone(),
                 images: out.images.clone(),
             })
@@ -1363,6 +1380,32 @@ mod tests {
     use super::*;
     use saddle_wit::saddle::host::workers::{Job as QueueJob, Message};
     use std::sync::Mutex;
+
+    #[test]
+    fn worker_status_takes_only_the_last_lines_without_moving_their_boundaries() {
+        let mut render = Render::default();
+        render.push(Beat::Prompt("prompt".into()));
+        render.stream("α\r\n", false);
+        render.stream("β\n", false);
+        render.stream("first\nsecond\n", true);
+        render.push(Beat::Note("done".into()));
+        let expected = [
+            "",
+            "▸ prompt",
+            "α",
+            "β",
+            "thinking:",
+            "first",
+            "second",
+            "· done",
+        ];
+        for limit in 0..=expected.len() + 2 {
+            assert_eq!(
+                render.recent_lines(limit),
+                expected[expected.len().saturating_sub(limit)..]
+            );
+        }
+    }
 
     #[test]
     fn names_are_narrow_and_briefs_keep_their_first_line() {

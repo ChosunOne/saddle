@@ -109,12 +109,12 @@ pub fn ask(
             "this session has no interface a person can answer on",
         );
     };
-    let (asked, answers) = Asked::pair(question.clone());
+    let (asked, answers) = Asked::pair(question);
     let until = allowance.map(|allowance| Instant::now() + allowance);
-    questioner.ask(asked.clone(), until);
+    questioner.ask(Arc::clone(&asked), until);
     let outcome = wait(answers, until);
     asked.close();
-    record(session, who, call, &question, &outcome)?;
+    record(session, who, call, &asked.question, &outcome)?;
     Ok(Ok(outcome))
 }
 

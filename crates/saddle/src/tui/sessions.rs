@@ -7,9 +7,10 @@ use crate::store::Summary;
 pub const ROWS: usize = 12;
 
 pub struct SessionPicker {
-    pub sessions: Vec<Summary>,
+    sessions: Vec<Summary>,
+    matches: Vec<usize>,
     pub selected: usize,
-    pub filter: String,
+    filter: String,
     pub confirming: Option<String>,
 }
 
@@ -25,6 +26,7 @@ pub enum PickOutcome {
 impl SessionPicker {
     pub fn new(sessions: Vec<Summary>) -> Self {
         Self {
+            matches: (0..sessions.len()).collect(),
             sessions,
             selected: 0,
             filter: String::new(),
@@ -32,12 +34,30 @@ impl SessionPicker {
         }
     }
 
-    pub fn visible(&self) -> Vec<&Summary> {
+    pub fn sessions(&self) -> &[Summary] {
+        &self.sessions
+    }
+
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+
+    pub fn visible(&self) -> impl ExactSizeIterator<Item = &Summary> + '_ {
+        self.matches.iter().map(|&index| &self.sessions[index])
+    }
+
+    fn current(&self) -> Option<&Summary> {
+        self.matches.get(self.selected).map(|&i| &self.sessions[i])
+    }
+
+    fn refilter(&mut self) {
         let needle = self.filter.trim().to_lowercase();
-        self.sessions
-            .iter()
-            .filter(|s| s.title.to_lowercase().contains(&needle))
-            .collect()
+        self.matches.clear();
+        self.matches
+            .extend(self.sessions.iter().enumerate().filter_map(|(i, s)| {
+                (needle.is_empty() || s.title.to_lowercase().contains(&needle)).then_some(i)
+            }));
+        self.selected = 0;
     }
 
     pub fn key(&mut self, key: KeyEvent) -> PickOutcome {
@@ -45,7 +65,7 @@ impl SessionPicker {
             return PickOutcome::Stay;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let shown = self.visible().len();
+        let shown = self.matches.len();
         if !(ctrl && key.code == KeyCode::Char('d')) {
             self.confirming = None;
         }
@@ -59,12 +79,12 @@ impl SessionPicker {
                 self.selected = (self.selected + ROWS).min(shown.saturating_sub(1));
             }
             KeyCode::Enter => {
-                if let Some(s) = self.visible().get(self.selected) {
+                if let Some(s) = self.current() {
                     return PickOutcome::Resume(s.id.clone());
                 }
             }
             KeyCode::Char('d') if ctrl => {
-                if let Some(s) = self.visible().get(self.selected) {
+                if let Some(s) = self.current() {
                     let id = s.id.clone();
                     if self.confirming.as_deref() == Some(id.as_str()) {
                         return PickOutcome::Delete(id);
@@ -73,23 +93,22 @@ impl SessionPicker {
                 }
             }
             KeyCode::Char('r') if ctrl => {
-                if let Some(s) = self.visible().get(self.selected) {
-                    let mut name = String::new();
-                    name.push_str(s.name.as_deref().unwrap_or_default());
+                if let Some(s) = self.current() {
+                    let name = s.name.clone().unwrap_or_default();
                     return PickOutcome::Rename(s.id.clone(), name);
                 }
             }
             KeyCode::Backspace => {
                 self.filter.pop();
-                self.selected = 0;
+                self.refilter();
             }
             KeyCode::Char('u') if ctrl => {
                 self.filter.clear();
-                self.selected = 0;
+                self.refilter();
             }
             KeyCode::Char(c) if !ctrl => {
                 self.filter.push(c);
-                self.selected = 0;
+                self.refilter();
             }
             _ => {}
         }
@@ -98,7 +117,7 @@ impl SessionPicker {
 
     pub fn paste(&mut self, text: &str) {
         self.filter.extend(text.chars().filter(|c| !c.is_control()));
-        self.selected = 0;
+        self.refilter();
     }
 }
 
@@ -151,6 +170,32 @@ mod tests {
         assert_eq!(
             p.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
             PickOutcome::Close
+        );
+    }
+
+    #[test]
+    fn filter_edits_keep_navigation_and_action_on_the_same_match() {
+        let mut p = SessionPicker::new(vec![summary("build"), summary("CAFÉ"), summary("tea")]);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        p.key(key(KeyCode::Down));
+        p.paste("  café\u{07}");
+        assert_eq!(p.filter(), "  café");
+        assert_eq!(p.selected, 0);
+        assert_eq!(
+            p.visible().map(|s| s.title.as_str()).collect::<Vec<_>>(),
+            ["CAFÉ"]
+        );
+        let delete = || KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(p.key(delete()), PickOutcome::Stay);
+        p.key(key(KeyCode::Backspace));
+        assert_eq!(p.confirming, None);
+        assert_eq!(p.key(delete()), PickOutcome::Stay);
+        assert_eq!(p.key(delete()), PickOutcome::Delete("id-CAFÉ".into()));
+        p.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(p.visible().len(), 3);
+        assert_eq!(
+            p.key(key(KeyCode::Enter)),
+            PickOutcome::Resume("id-build".into())
         );
     }
 

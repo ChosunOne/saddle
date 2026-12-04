@@ -7,8 +7,8 @@ pub struct Editor {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct Layout {
-    pub rows: Vec<String>,
+pub struct Layout<'a> {
+    pub rows: Vec<&'a str>,
     pub cursor: (usize, usize),
 }
 
@@ -194,39 +194,42 @@ impl Editor {
         }
     }
 
-    pub fn layout(&self, width: usize) -> Layout {
+    pub fn layout(&self, width: usize) -> Layout<'_> {
         let width = width.max(1);
-        let mut rows = vec![String::new()];
+        let mut rows = Vec::new();
+        let mut start = 0;
         let mut col = 0;
         let mut cursor = None;
         for (i, c) in self.text.char_indices() {
             if c == '\n' {
+                rows.push(&self.text[start..i]);
                 if i == self.cursor {
                     cursor = Some(end_cursor(&mut rows, col, width));
                 }
-                rows.push(String::new());
+                start = i + 1;
                 col = 0;
                 continue;
             }
             let w = c.width().unwrap_or(0);
             if col + w > width && col > 0 {
-                rows.push(String::new());
+                rows.push(&self.text[start..i]);
+                start = i;
                 col = 0;
             }
             if i == self.cursor {
-                cursor = Some((rows.len() - 1, col));
+                cursor = Some((rows.len(), col));
             }
-            rows.last_mut().expect("rows is never empty").push(c);
             col += w;
         }
+        rows.push(&self.text[start..]);
         let cursor = cursor.unwrap_or_else(|| end_cursor(&mut rows, col, width));
         Layout { rows, cursor }
     }
 }
 
-fn end_cursor(rows: &mut Vec<String>, col: usize, width: usize) -> (usize, usize) {
+fn end_cursor(rows: &mut Vec<&str>, col: usize, width: usize) -> (usize, usize) {
     if col >= width {
-        rows.push(String::new());
+        rows.push("");
         (rows.len() - 1, 0)
     } else {
         (rows.len() - 1, col)
@@ -281,7 +284,7 @@ mod tests {
         assert_eq!(
             e.layout(4),
             Layout {
-                rows: vec!["abcd".into(), "ef".into(), "gh".into()],
+                rows: vec!["abcd", "ef", "gh"],
                 cursor: (2, 2)
             }
         );
@@ -289,7 +292,7 @@ mod tests {
         assert_eq!(
             e.layout(4),
             Layout {
-                rows: vec!["abcd".into(), "".into()],
+                rows: vec!["abcd", ""],
                 cursor: (1, 0)
             }
         );
@@ -298,5 +301,68 @@ mod tests {
         assert_eq!(e.layout(10).cursor, (0, 2));
         assert_eq!(ed("").layout(10).cursor, (0, 0));
         assert_eq!(ed("日本語").layout(4).rows, vec!["日本", "語"]);
+    }
+
+    fn reference_layout(text: &str, at: usize, width: usize) -> (Vec<String>, (usize, usize)) {
+        let width = width.max(1);
+        let mut rows = vec![String::new()];
+        let mut col = 0;
+        let mut cursor = None;
+        let end = |rows: &mut Vec<String>, col| {
+            if col >= width {
+                rows.push(String::new());
+                (rows.len() - 1, 0)
+            } else {
+                (rows.len() - 1, col)
+            }
+        };
+        for (i, c) in text.char_indices() {
+            if c == '\n' {
+                if i == at {
+                    cursor = Some(end(&mut rows, col));
+                }
+                rows.push(String::new());
+                col = 0;
+                continue;
+            }
+            let w = c.width().unwrap_or(0);
+            if col + w > width && col > 0 {
+                rows.push(String::new());
+                col = 0;
+            }
+            if i == at {
+                cursor = Some((rows.len() - 1, col));
+            }
+            rows.last_mut().unwrap().push(c);
+            col += w;
+        }
+        let cursor = cursor.unwrap_or_else(|| end(&mut rows, col));
+        (rows, cursor)
+    }
+
+    #[test]
+    fn generated_layouts_match_reference_at_every_cursor_boundary() {
+        let alphabet = ['a', '界', '\n', '\u{301}', ' '];
+        for len in 0..=4 {
+            for mut n in 0..alphabet.len().pow(len) {
+                let text: String = (0..len)
+                    .map(|_| {
+                        let c = alphabet[n % alphabet.len()];
+                        n /= alphabet.len();
+                        c
+                    })
+                    .collect();
+                let mut editor = ed(&text);
+                for at in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
+                    editor.cursor = at;
+                    for width in 0..=6 {
+                        let actual = editor.layout(width);
+                        let (rows, cursor) = reference_layout(&text, at, width);
+                        assert_eq!(actual.rows, rows, "{text:?} at {at}, width {width}");
+                        assert_eq!(actual.cursor, cursor, "{text:?} at {at}, width {width}");
+                    }
+                }
+            }
+        }
     }
 }
