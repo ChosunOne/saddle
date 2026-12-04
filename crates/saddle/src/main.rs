@@ -211,14 +211,18 @@ enum AuditCmd {
 }
 
 fn main() -> ExitCode {
-    if env::args_os().nth(1).is_some_and(|a| a == "__sandbox") {
-        saddle_sandbox::helper_main();
-    }
-    if env::args_os().nth(1).is_some_and(|a| a == "__claude_mcp") {
-        return match env::args_os().nth(2).map(PathBuf::from) {
-            Some(socket) if mcp::server::relay(&socket).is_ok() => ExitCode::SUCCESS,
-            _ => ExitCode::FAILURE,
-        };
+    {
+        let mut args = env::args_os().skip(1);
+        match args.next().as_deref() {
+            Some(arg) if arg == "__sandbox" => saddle_sandbox::helper_main(),
+            Some(arg) if arg == "__claude_mcp" => {
+                return match args.next().map(PathBuf::from) {
+                    Some(socket) if mcp::server::relay(&socket).is_ok() => ExitCode::SUCCESS,
+                    _ => ExitCode::FAILURE,
+                };
+            }
+            _ => {}
+        }
     }
     let cli = Cli::parse();
     match run(cli) {
@@ -279,31 +283,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         None => session_id(),
     };
+    let one = OneRun {
+        session: &session,
+        overrides: &overrides,
+        theme: cli.use_theme,
+    };
     match cli.cmd {
-        None => run_agent(
-            &cli.dir,
-            None,
-            cli.agent,
-            paths,
-            created,
-            OneRun {
-                session: &session,
-                overrides: &overrides,
-                theme: cli.use_theme,
-            },
-        ),
-        Some(Cmd::Run { prompt, agent }) => run_agent(
-            &cli.dir,
-            prompt,
-            agent,
-            paths,
-            created,
-            OneRun {
-                session: &session,
-                overrides: &overrides,
-                theme: cli.use_theme,
-            },
-        ),
+        None => run_agent(&cli.dir, None, cli.agent, paths, created, one),
+        Some(Cmd::Run { prompt, agent }) => run_agent(&cli.dir, prompt, agent, paths, created, one),
         Some(Cmd::Tools { config }) => {
             if config {
                 print!("{}", standard::DEFAULT_PROFILES);
@@ -353,8 +340,7 @@ fn run_agent(
             .unwrap_or_else(|_| dir.to_path_buf());
         gate_workspace(&paths, &workspace, one.session)?
     };
-    let session = picked.unwrap_or_else(|| one.session.to_owned());
-    let session = session.as_str();
+    let session = picked.as_deref().unwrap_or(one.session);
     let auth = auth::AuthStore::load(&paths.auth_store())?;
     let mut reported = provider::Reported::stored(&paths.reported_windows());
     let interactive =
@@ -1055,15 +1041,7 @@ fn check(dir: &Path, overrides: &config::Overrides) -> Result<ExitCode> {
     }
     println!("standard tools explicit protected delegation; absent entries are disabled");
     for (name, scopes) in &setup.standard_tools {
-        let said = scopes
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        println!(
-            "  {name}: {}",
-            if said.is_empty() { "no scopes" } else { &said }
-        );
+        println!("  {name}: {}", diagnostics::names(scopes, "no scopes"));
     }
     if setup.standard_tools.is_empty() {
         println!("  none; see docs/plugins.md [standard-tools] migration (no native fallback)");
@@ -1194,11 +1172,12 @@ fn check(dir: &Path, overrides: &config::Overrides) -> Result<ExitCode> {
         Ok(what) => println!("net        a command gets {what}"),
         Err(reason) => println!("net        a command has no network: {reason}"),
     }
+    let user = UserConfig::load(&setup.paths.user_config())?;
     {
         let get = |k: &str| env::var(k).ok();
-        let setting = UserConfig::load(&setup.paths.user_config())?.ui.images;
+        let setting = &user.ui.images;
         let protocol = tui::image::detect(setting.as_deref(), &get);
-        let why = match &setting {
+        let why = match setting {
             Some(s) => format!("[ui] images = {s}"),
             None => tui::image::reason(protocol, &get),
         };
@@ -1213,7 +1192,6 @@ fn check(dir: &Path, overrides: &config::Overrides) -> Result<ExitCode> {
         };
         println!("cell       {}x{} px, {source}", cell.0, cell.1);
     }
-    let user = UserConfig::load(&setup.paths.user_config())?;
     println!(
         "math       {}x the size its fonts and the terminal's cell give",
         user.ui.math_scale.unwrap_or(1.0)
@@ -1547,7 +1525,7 @@ fn mcp_logout(paths: &paths::Paths, server: &str) -> Result<ExitCode> {
     let store_path = paths.auth_store();
     let mut store = auth::AuthStore::load(&store_path)?;
     let key = format!("mcp:{server}");
-    if !store.forget(&key) {
+    if !store.remove(&key) {
         println!("{server}: no stored token, so there is nothing to forget");
         return Ok(ExitCode::SUCCESS);
     }

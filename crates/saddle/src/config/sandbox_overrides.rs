@@ -56,7 +56,7 @@ pub fn read(paths: &Paths, path: &Path) -> Result<Option<String>> {
 
 pub fn apply(
     user: &mut UserConfig,
-    paths: &Paths,
+    protected: &[PathBuf],
     roots: &Roots,
     workspace: &Path,
     path: &Path,
@@ -93,7 +93,7 @@ pub fn apply(
             ("write", &mut user.sandbox.write, lists.write),
         ] {
             if let Some(entries) = override_list {
-                *base = merge(base, entries, roots, &paths.protected()).with_context(|| {
+                *base = merge(base, entries, roots, protected).with_context(|| {
                     format!(
                         "invalid workspace override {}: sandbox.{name}",
                         path.display()

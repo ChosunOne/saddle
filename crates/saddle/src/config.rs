@@ -346,9 +346,7 @@ pub fn edit(
     let out = doc.to_string();
     let config = toml::from_str::<UserConfig>(&out)
         .with_context(|| format!("the change would leave {} invalid", path.display()))?;
-    sandbox_overrides::validate_global(&config.sandbox)?;
-    launch_profiles::validate_global(&config.launch_profiles)?;
-    provider::validate_entries(&config.providers)?;
+    config.validate_protected_entries()?;
     let dir = path.parent().context("config path has no parent")?;
     fs::create_dir_all(dir)?;
     let tmp = dir.join(".config.toml.tmp");
@@ -441,17 +439,21 @@ impl UserConfig {
         Ok(())
     }
 
+    fn validate_protected_entries(&self) -> Result<()> {
+        sandbox_overrides::validate_global(&self.sandbox)?;
+        launch_profiles::validate_global(&self.launch_profiles)?;
+        provider::validate_entries(&self.providers)?;
+        Ok(())
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let mut config: Self = match fs::read_to_string(path) {
             Ok(text) => toml::from_str(&text).with_context(|| format!("{}", path.display()))?,
             Err(e) if e.kind() == ErrorKind::NotFound => Self::default(),
             Err(e) => return Err(e).with_context(|| format!("{}", path.display())),
         };
-        sandbox_overrides::validate_global(&config.sandbox)
-            .with_context(|| format!("{}", path.display()))?;
-        launch_profiles::validate_global(&config.launch_profiles)
-            .with_context(|| format!("{}", path.display()))?;
-        provider::validate_entries(&config.providers)
+        config
+            .validate_protected_entries()
             .with_context(|| format!("{}", path.display()))?;
         config
             .validate_profiles()
@@ -503,9 +505,9 @@ impl UserConfig {
 
     pub fn global_policy(&self, profile: Option<&str>) -> Result<toml::Value> {
         let agent = self.agent.clone().or_else(|| {
-            toml::from_str::<toml::Value>(defaults::DEFAULT_AGENT)
+            toml::from_str::<toml::Table>(defaults::DEFAULT_AGENT)
                 .ok()
-                .map(|v| toml::Value::Table(v.as_table().cloned().unwrap_or_default()))
+                .map(toml::Value::Table)
         });
         let mut document = policy_document(agent);
         policy::check_base(&document).context("config.toml")?;

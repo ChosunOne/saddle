@@ -131,12 +131,14 @@ pub fn report(session: &Session) -> String {
     )
 }
 
-fn names(values: impl IntoIterator<Item = impl Display>, empty: &str) -> String {
-    let names = values
-        .into_iter()
-        .map(|item| item.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
+pub(crate) fn names(values: impl IntoIterator<Item = impl Display>, empty: &str) -> String {
+    let mut names = String::new();
+    for (index, item) in values.into_iter().enumerate() {
+        if index != 0 {
+            names.push_str(", ");
+        }
+        let _ = write!(names, "{item}");
+    }
     if names.is_empty() {
         empty.to_owned()
     } else {
@@ -151,4 +153,24 @@ fn bound(mut text: String, max: usize) -> String {
         text.push_str(&MARKER[..max.min(MARKER.len())]);
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bound, names};
+
+    #[test]
+    fn names_keep_the_fallback_and_display_order() {
+        assert_eq!(names([] as [&str; 0], "none"), "none");
+        assert_eq!(names(["fs-read", "net"], "none"), "fs-read, net");
+    }
+
+    #[test]
+    fn truncation_respects_the_byte_budget_and_utf8_boundaries() {
+        let marker = "\n[diagnostic report truncated]\n";
+        let text = "aé".repeat(20);
+        assert_eq!(bound(text.clone(), 3), &marker[..3]);
+        assert_eq!(bound(text.clone(), marker.len() + 2), format!("a{marker}"));
+        assert_eq!(bound(text.clone(), text.len()), text);
+    }
 }

@@ -12,22 +12,14 @@ pub fn gate_read(session: &mut Session, path: &str) -> Result<Result<Location, T
 }
 
 pub fn read_text(session: &mut Session, path: &str) -> Result<Result<String, ToolOutput>> {
-    let loc = match gate(session, "read", Scope::FsRead, path)? {
+    let loc = match gate_read(session, path)? {
         Ok(loc) => loc,
         Err(out) => return Ok(Err(out)),
     };
-    Ok(
-        match open_root(session, &loc).and_then(|dir| dir.read(loc.rel.to_path())) {
-            Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(text) => Ok(text),
-                Err(e) => Err(ToolOutput::err(format!(
-                    "{path} is not UTF-8 ({} bytes)",
-                    e.as_bytes().len()
-                ))),
-            },
-            Err(e) => Err(ToolOutput::err(format!("{path}: {e}"))),
-        },
-    )
+    Ok(open_root(session, &loc)
+        .and_then(|dir| dir.read(loc.rel.to_path()))
+        .map_err(|e| ToolOutput::err(format!("{path}: {e}")))
+        .and_then(|bytes| text_of(path, bytes)))
 }
 
 pub fn read_at(session: &Session, loc: &Location) -> Result<Vec<u8>, ToolOutput> {
@@ -73,19 +65,15 @@ pub(crate) fn gate(
         Ok(loc) => loc,
         Err(why) => return Ok(Err(ToolOutput::denied(&why))),
     };
-    let real = match session.is_tool_root(&loc.root) {
-        true => match session.resolve_tool(&loc) {
-            Ok(real) => real,
-            Err(e) => return Ok(Err(ToolOutput::err(format!("{raw}: {e}")))),
-        },
-        false => match open_root(session, &loc).and_then(|dir| resolve_beneath(&dir, &loc.rel)) {
-            Ok(rel) => Location::new(loc.root.clone(), rel),
-            Err(e) => return Ok(Err(ToolOutput::err(format!("{raw}: {e}")))),
-        },
-    };
     if session.is_tool_root(&loc.root) {
-        return Ok(Ok(real));
+        return Ok(session
+            .resolve_tool(&loc)
+            .map_err(|e| ToolOutput::err(format!("{raw}: {e}"))));
     }
+    let real = match open_root(session, &loc).and_then(|dir| resolve_beneath(&dir, &loc.rel)) {
+        Ok(rel) => Location::new(loc.root.clone(), rel),
+        Err(e) => return Ok(Err(ToolOutput::err(format!("{raw}: {e}")))),
+    };
     for target in [&loc, &real] {
         let req = match scope {
             Scope::FsRead => Request::FsRead { loc: target },
@@ -116,13 +104,13 @@ pub(crate) fn resolve_beneath(dir: &Dir, rel: &RelPath) -> io::Result<RelPath> {
     const MAX_HOPS: usize = 40;
     let mut pending: Vec<String> = Vec::new();
     push_components(&mut pending, &rel.to_path())?;
-    let mut resolved: Vec<String> = Vec::new();
+    let mut resolved = PathBuf::new();
     let mut hops = 0;
     while let Some(part) = pending.pop() {
         match part.as_str() {
             "." => continue,
             ".." => {
-                if resolved.pop().is_none() {
+                if !resolved.pop() {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "symlink leads out of the root",
@@ -132,14 +120,15 @@ pub(crate) fn resolve_beneath(dir: &Dir, rel: &RelPath) -> io::Result<RelPath> {
             }
             _ => {}
         }
-        let candidate: PathBuf = resolved.iter().chain([&part]).collect();
-        match dir.symlink_metadata(&candidate) {
+        resolved.push(&part);
+        match dir.symlink_metadata(&resolved) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 hops += 1;
                 if hops > MAX_HOPS {
                     return Err(io::Error::other("too many levels of symlinks"));
                 }
-                let target = dir.read_link_contents(&candidate)?;
+                let target = dir.read_link_contents(&resolved)?;
+                resolved.pop();
                 if target.is_absolute() {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -148,31 +137,64 @@ pub(crate) fn resolve_beneath(dir: &Dir, rel: &RelPath) -> io::Result<RelPath> {
                 }
                 push_components(&mut pending, &target)?;
             }
-            Ok(_) => resolved.push(part),
+            Ok(_) => {}
             Err(e)
                 if matches!(
                     e.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                resolved.push(part)
-            }
+                ) => {}
             Err(e) => return Err(e),
         }
     }
-    RelPath::new(resolved.iter().collect::<PathBuf>()).map_err(io::Error::other)
+    RelPath::new(resolved).map_err(io::Error::other)
 }
 
 fn push_components(stack: &mut Vec<String>, path: &Path) -> io::Result<()> {
-    let parts: Vec<String> = path
-        .components()
-        .map(|c| {
-            c.as_os_str()
-                .to_str()
-                .map(str::to_owned)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "path is not UTF-8"))
-        })
-        .collect::<io::Result<_>>()?;
-    stack.extend(parts.into_iter().rev());
+    for component in path.components().rev() {
+        let part = component
+            .as_os_str()
+            .to_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "path is not UTF-8"))?;
+        stack.push(part.to_owned());
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_beneath;
+    use cap_std::ambient_authority;
+    use cap_std::fs::Dir;
+    use saddle_cap::RelPath;
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_relative_link_can_resolve_to_a_missing_leaf_within_the_root() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("nested")).unwrap();
+        symlink("../target", temp.path().join("nested/link")).unwrap();
+        let root = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
+        let path = RelPath::new("nested/link/missing").unwrap();
+        assert_eq!(
+            resolve_beneath(&root, &path).unwrap(),
+            RelPath::new("target/missing").unwrap()
+        );
+    }
+
+    #[test]
+    fn resolution_still_refuses_paths_outside_the_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Dir::open_ambient_dir(temp.path(), ambient_authority()).unwrap();
+        for target in ["../outside", "/outside"] {
+            symlink(target, temp.path().join("link")).unwrap();
+            let path = RelPath::new("link").unwrap();
+            assert_eq!(
+                resolve_beneath(&root, &path).unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+            fs::remove_file(temp.path().join("link")).unwrap();
+        }
+    }
 }

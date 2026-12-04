@@ -211,19 +211,19 @@ pub fn ensure(paths: &Paths) -> Result<Vec<PathBuf>> {
         .map(PathBuf::from);
     let mut created = Vec::new();
     let path = paths.user_config();
-    if create_new(&path, &config_text(home.as_deref()))? {
+    if create_new(&path, || config_text(home.as_deref()))? {
         created.push(path);
     }
     Ok(created)
 }
 
-fn create_new(path: &Path, text: &str) -> Result<bool> {
+fn create_new(path: &Path, text: impl FnOnce() -> String) -> Result<bool> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(mut f) => {
-            f.write_all(text.as_bytes())
+            f.write_all(text().as_bytes())
                 .with_context(|| format!("writing {}", path.display()))?;
             Ok(true)
         }
@@ -244,6 +244,15 @@ mod tests {
     use saddle_cap::{RootName, Roots};
     use std::fs;
     use std::path::Path;
+
+    #[test]
+    fn defaults_are_rendered_only_when_the_config_is_created() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("new/config.toml");
+        assert!(create_new(&path, || "[agent]\n".into()).unwrap());
+        assert!(!create_new(&path, || panic!("existing config was rendered")).unwrap());
+        assert_eq!(fs::read_to_string(path).unwrap(), "[agent]\n");
+    }
 
     #[test]
     fn config_lists_only_toolchains_that_exist() {

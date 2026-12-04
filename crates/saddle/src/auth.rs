@@ -44,10 +44,6 @@ impl AuthStore {
         self.providers.get(provider).and_then(|c| c.oauth.as_ref())
     }
 
-    pub fn forget(&mut self, provider: &str) -> bool {
-        self.providers.remove(provider).is_some()
-    }
-
     pub fn set(&mut self, provider: &str, api_key: String) {
         self.providers.insert(
             provider.to_owned(),

@@ -158,12 +158,17 @@ pub struct Setup {
 
 impl Setup {
     pub fn load(start: &Path, tmp: &Path, overrides: &Overrides) -> Result<Self> {
+        Self::load_layered(start, tmp, overrides).map(|(setup, _)| setup)
+    }
+
+    fn load_layered(start: &Path, tmp: &Path, overrides: &Overrides) -> Result<(Self, Policy)> {
         let paths = Paths::from_env()?;
         let start = start
             .canonicalize()
             .with_context(|| format!("{}", start.display()))?;
         let workspace = find_workspace(&start);
-        let mut user = UserConfig::load(&paths.user_config())?;
+        let config_path = paths.user_config();
+        let mut user = UserConfig::load(&config_path)?;
         let profile = user.profile_in_force(overrides.profile.as_deref())?;
         let profiles: Vec<String> = user.profiles.keys().cloned().collect();
         let exposed = paths::exposed(&workspace, &paths::sensitive_dirs());
@@ -173,11 +178,9 @@ impl Setup {
             (RootName::tmp(), tmp.to_path_buf()),
         ];
         entries.extend(user.root_entries()?);
-        let roots = Roots::resolve(entries, &paths.protected())?;
-        let config_path = paths.user_config();
+        let protected = paths.protected();
+        let roots = Roots::resolve(entries, &protected)?;
         let mut notes = Vec::new();
-        let skills_cfg = user.skills.clone();
-        let context_cfg = user.context.clone();
         let own_path = paths.workspace_policy(&workspace);
         let own_text = match sandbox_overrides::read(&paths, &own_path)
             .with_context(|| format!("reading {}", own_path.display()))?
@@ -188,14 +191,15 @@ impl Setup {
                     fs::create_dir_all(dir)
                         .with_context(|| format!("creating {}", dir.display()))?;
                 }
-                fs::write(&own_path, workspace_header(&workspace))
+                let header = workspace_header(&workspace);
+                fs::write(&own_path, &header)
                     .with_context(|| format!("creating {}", own_path.display()))?;
                 notes.push(format!(
                     "created {} for this workspace's own grants; it adds to {}",
                     own_path.display(),
                     config_path.display()
                 ));
-                workspace_header(&workspace)
+                header
             }
         };
         let sandbox_override;
@@ -215,7 +219,7 @@ impl Setup {
                 );
             }
             sandbox_override = Some(sandbox_overrides::apply(
-                &mut user, &paths, &roots, &workspace, &own_path, &own_text, &doc,
+                &mut user, &protected, &roots, &workspace, &own_path, &own_text, &doc,
             )?);
             if (doc.contains_key("launch-profiles")
                 || doc
@@ -251,7 +255,7 @@ impl Setup {
             launch_profiles = launch_profiles::resolve(
                 mem::take(&mut user.launch_profiles),
                 launch_overlay,
-                &paths.protected(),
+                &protected,
             )
             .with_context(|| format!("resolving launch profiles for {}", workspace.display()))?;
             (doc.contains_key("agent") || doc.contains_key("plugin")).then(|| {
@@ -265,7 +269,7 @@ impl Setup {
                 toml::Value::Table(out)
             })
         };
-        let (extras, tool_paths) = user.sandbox_extras(&roots, &paths.protected())?;
+        let (extras, tool_paths) = user.sandbox_extras(&roots, &protected)?;
         let global = user.global_policy(profile.as_deref())?;
         if !overrides.is_empty() {
             let merged_doc = policy::merge(
@@ -288,7 +292,11 @@ impl Setup {
                 overrides.describe()
             ));
         }
-        let global_text = toml::to_string(&global).context("reading the grants")?;
+        let global_text = if overrides.is_empty() {
+            toml::to_string(&global).context("reading the grants")?
+        } else {
+            String::new()
+        };
         let policy_text = match &own {
             Some(doc) => toml::to_string(doc).context("reading this workspace's grants")?,
             None => String::new(),
@@ -308,11 +316,6 @@ impl Setup {
         }
         let policy_path = config_path;
         let workspace_policy_path = own_path;
-        let global_text = if overrides.is_empty() {
-            global_text
-        } else {
-            String::new()
-        };
         let merged = Policy::layer(&global_text, &policy_text, &roots)
             .with_context(|| format!("reading the grants in {}", policy_path.display()))?;
         let merged_lines = merged.describe();
@@ -373,7 +376,7 @@ impl Setup {
             )
             .as_bytes(),
         );
-        Ok(Self {
+        let setup = Self {
             sandbox_override,
             launch_profiles,
             granted_launch_profiles,
@@ -381,7 +384,7 @@ impl Setup {
             tool_limits: user.tool_limits,
             plugins: user.plugins,
             paths,
-            start: start.clone(),
+            start,
             workspace,
             roots,
             extras,
@@ -399,9 +402,10 @@ impl Setup {
             overrides: overrides.clone(),
             tool_paths,
             mcp,
-            skills: skills_cfg,
-            context: context_cfg,
-        })
+            skills: user.skills,
+            context: user.context,
+        };
+        Ok((setup, merged))
     }
 
     pub fn sandbox_audit(&self) -> Value {
@@ -409,8 +413,12 @@ impl Setup {
     }
 
     pub fn parse_policy(&self) -> Result<Policy> {
-        let mut policy = Policy::layer(&self.global_text, &self.policy_text, &self.roots)
+        let policy = Policy::layer(&self.global_text, &self.policy_text, &self.roots)
             .with_context(|| format!("{}", self.policy_path.display()))?;
+        Ok(self.with_tool_roles(policy))
+    }
+
+    fn with_tool_roles(&self, mut policy: Policy) -> Policy {
         let agent = policy.principals.entry(Principal::Agent).or_default();
         for (scope, allowed, output) in [
             (Scope::ToolRead, TOOL_READ_ROLES, &mut agent.tool_read),
@@ -439,7 +447,14 @@ impl Setup {
                 }
             });
         }
-        Ok(policy)
+        policy
+    }
+
+    fn open_file_roots(&self) -> Result<BTreeMap<RootName, Dir>> {
+        self.roots
+            .iter()
+            .map(|(name, path)| Ok((name.clone(), fs_access::root(path)?)))
+            .collect()
     }
 }
 
@@ -521,7 +536,7 @@ pub struct ToolRoot {
 }
 
 fn configured_tool_roots(setup: &Setup) -> Vec<ToolRoot> {
-    let mut used: Vec<RootName> = setup.roots.iter().map(|(name, _)| name.clone()).collect();
+    let used: BTreeSet<&RootName> = setup.roots.iter().map(|(name, _)| name).collect();
     let protected: Vec<PathBuf> = setup
         .paths
         .protected()
@@ -532,22 +547,21 @@ fn configured_tool_roots(setup: &Setup) -> Vec<ToolRoot> {
         })
         .collect();
     let mut roots = Vec::new();
+    let mut n = 1;
     for path in &setup.tool_paths {
-        let mut n = 1;
         let name = loop {
             let candidate = match RootName::new(&format!("sandbox-{n}")) {
                 Ok(name) => name,
                 Err(_) => break None,
             };
+            n += 1;
             if !used.contains(&candidate) {
                 break Some(candidate);
             }
-            n += 1;
         };
         let Some(name) = name else {
             continue;
         };
-        used.push(name.clone());
         let base = roots::normalize(&path.dir);
         let actual = base.canonicalize().unwrap_or_else(|_| base.clone());
         roots.push(ToolRoot {
@@ -612,8 +626,8 @@ impl Session {
         let id = id.map(str::to_owned).unwrap_or_else(session_id);
         let run = format!("{id}-{}", session_id());
         let tmp = PrivateTmp::create(&run)?;
-        let setup = Setup::load(start, tmp.path(), overrides)?;
-        let policy = setup.parse_policy()?;
+        let (setup, policy) = Setup::load_layered(start, tmp.path(), overrides)?;
+        let policy = setup.with_tool_roles(policy);
         let sandbox = saddle_sandbox::availability();
 
         let mut audit = AuditLog::create(&setup.paths.audit_dir(), &run)?;
@@ -643,11 +657,7 @@ impl Session {
         )?;
 
         let search = configured_search(&setup);
-        let file_roots = setup
-            .roots
-            .iter()
-            .map(|(name, path)| Ok((name.clone(), fs_access::root(path)?)))
-            .collect::<Result<_>>()?;
+        let file_roots = setup.open_file_roots()?;
         let plugins = PluginRegistry::new(setup.plugins.clone());
         let user = UserConfig::load(&setup.paths.user_config()).unwrap_or_default();
         let secrets = provider::secret_env_names(&user.providers);
@@ -693,14 +703,8 @@ impl Session {
             questions: None,
         };
         session.tool_roots = configured_tool_roots(&session.setup);
-        let cfg = session.setup.skills.clone();
-        let (found, notes) = skills::discover(&mut session, &cfg)?;
-        session.skills = found;
-        session.skill_notes = notes;
-        let mut plugins = mem::take(&mut session.plugins);
-        let loaded = plugins.load(&mut session);
-        session.plugins = plugins;
-        loaded?;
+        session.reload_skills()?;
+        session.load_plugins()?;
         Ok(session)
     }
 
@@ -711,8 +715,9 @@ impl Session {
     pub(crate) fn derive(&self, id: &str) -> Result<Self> {
         let run = format!("{id}-{}", session_id());
         let tmp = PrivateTmp::create(&run)?;
-        let setup = Setup::load(&self.setup.start, tmp.path(), &self.setup.overrides)?;
-        let policy = setup.parse_policy()?;
+        let (setup, policy) =
+            Setup::load_layered(&self.setup.start, tmp.path(), &self.setup.overrides)?;
+        let policy = setup.with_tool_roles(policy);
         let mut audit = AuditLog::create(&setup.paths.audit_dir(), &run)?;
         audit.event(
             Kind::SessionStart,
@@ -722,11 +727,7 @@ impl Session {
             json!({"workspace": setup.workspace, "worker": id, "parent": self.audit.session()}),
             "worker session opened",
         )?;
-        let file_roots = setup
-            .roots
-            .iter()
-            .map(|(name, path)| Ok((name.clone(), fs_access::root(path)?)))
-            .collect::<Result<_>>()?;
+        let file_roots = setup.open_file_roots()?;
         let mut session = Self {
             extensions: Default::default(),
             plugin_events: Default::default(),
@@ -756,10 +757,7 @@ impl Session {
             questions: None,
         };
         session.tool_roots = configured_tool_roots(&session.setup);
-        let mut plugins = mem::take(&mut session.plugins);
-        let loaded = plugins.load(&mut session);
-        session.plugins = plugins;
-        loaded?;
+        session.load_plugins()?;
         Ok(session)
     }
 
@@ -783,9 +781,11 @@ impl Session {
     }
 
     pub fn reload_plugins(&mut self) -> Result<()> {
-        let entries = self.setup.plugins.clone();
-        let fresh = self.plugins.reconfigured(entries);
-        self.plugins = fresh;
+        self.plugins = self.plugins.reconfigured(self.setup.plugins.clone());
+        self.load_plugins()
+    }
+
+    fn load_plugins(&mut self) -> Result<()> {
         let mut registry = mem::take(&mut self.plugins);
         let loaded = registry.load(self);
         self.plugins = registry;
@@ -803,13 +803,10 @@ impl Session {
     }
 
     pub fn reload_policy(&mut self) -> Result<()> {
-        let fresh = Setup::load(&self.setup.start, self._tmp.path(), &self.setup.overrides)?;
-        let policy = fresh.parse_policy()?;
-        let file_roots = fresh
-            .roots
-            .iter()
-            .map(|(name, path)| Ok((name.clone(), fs_access::root(path)?)))
-            .collect::<Result<_>>()?;
+        let (fresh, policy) =
+            Setup::load_layered(&self.setup.start, self._tmp.path(), &self.setup.overrides)?;
+        let policy = fresh.with_tool_roles(policy);
+        let file_roots = fresh.open_file_roots()?;
         let workers = self.team.stop_all();
         tasks::stop_all(self)?;
         self.tasks = Tasks::default();

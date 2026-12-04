@@ -71,33 +71,15 @@ impl Allowance {
     }
 
     pub fn allowed(&self) -> Vec<(String, Entry)> {
-        let Ok(entries) = fs::read_dir(&self.dir) else {
-            return Vec::new();
-        };
-        let mut out: Vec<(String, Entry)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let path = e.path();
-                if path.extension().is_some_and(|x| x == "allow") {
-                    let id = path.file_stem()?.to_str()?.to_owned();
-                    Some((id, read(&path)?))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        out.sort_by_key(|(_, entry)| Reverse(entry.when));
-        out
+        let mut entries = self.entries("allow");
+        entries.sort_by_key(|(_, entry)| Reverse(entry.when));
+        entries
     }
 
     pub fn for_workspace(&self, workspace: &Path) -> Vec<(String, Entry)> {
-        let mut out: Vec<(String, Entry)> = self
-            .allowed()
-            .into_iter()
-            .filter(|(_, entry)| entry.covers(workspace))
-            .collect();
-        out.sort_by_key(|(_, entry)| Reverse(entry.when));
-        out
+        let mut entries = self.allowed();
+        entries.retain(|(_, entry)| entry.covers(workspace));
+        entries
     }
 
     pub fn resolve(typed: &str, candidates: &[(String, Entry)]) -> Result<Option<String>> {
@@ -139,23 +121,26 @@ impl Allowance {
     }
 
     pub fn waiting(&self) -> Vec<(String, Entry)> {
+        let mut entries = self.entries("pending");
+        entries.sort_by_key(|(_, entry)| entry.when);
+        entries
+    }
+
+    fn entries(&self, extension: &str) -> Vec<(String, Entry)> {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return Vec::new();
         };
-        let mut out: Vec<(String, Entry)> = entries
+        entries
             .flatten()
             .filter_map(|e| {
                 let path = e.path();
-                if path.extension().is_some_and(|x| x == "pending") {
-                    let id = path.file_stem()?.to_str()?.to_owned();
-                    Some((id, read(&path)?))
-                } else {
-                    None
+                if path.extension()? != extension {
+                    return None;
                 }
+                let id = path.file_stem()?.to_str()?;
+                Some((id.to_owned(), read(&path)?))
             })
-            .collect();
-        out.sort_by_key(|(_, entry)| entry.when);
-        out
+            .collect()
     }
 }
 

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::env;
 use std::fs::canonicalize;
 use std::num::NonZeroU32;
@@ -23,7 +24,7 @@ enum Execution {
 
 pub type Definitions = BTreeMap<String, Definition>;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Definition {
     executable: Option<String>,
@@ -40,6 +41,71 @@ pub struct Definition {
     unix_listen: Option<Vec<String>>,
     preserve_primary_gid: Option<bool>,
     timeout_secs: Option<NonZeroU32>,
+}
+
+impl Definition {
+    fn overlay(&mut self, fields: Self, source: &mut Vec<&'static str>) {
+        fn replace<T>(
+            target: &mut Option<T>,
+            value: Option<T>,
+            name: &'static str,
+            source: &mut Vec<&'static str>,
+        ) {
+            if value.is_some() {
+                *target = value;
+                source.push(name);
+            }
+        }
+
+        replace(&mut self.execution, fields.execution, "execution", source);
+        replace(&mut self.read, fields.read, "read", source);
+        replace(&mut self.write, fields.write, "write", source);
+        replace(
+            &mut self.read_workspace,
+            fields.read_workspace,
+            "read-workspace",
+            source,
+        );
+        replace(
+            &mut self.write_workspace,
+            fields.write_workspace,
+            "write-workspace",
+            source,
+        );
+        replace(&mut self.helpers, fields.helpers, "helpers", source);
+        replace(
+            &mut self.verify_sha256,
+            fields.verify_sha256,
+            "verify-sha256",
+            source,
+        );
+        replace(&mut self.net, fields.net, "net", source);
+        replace(&mut self.ssh_hosts, fields.ssh_hosts, "ssh-hosts", source);
+        replace(
+            &mut self.unix_sockets,
+            fields.unix_sockets,
+            "unix-sockets",
+            source,
+        );
+        replace(
+            &mut self.unix_listen,
+            fields.unix_listen,
+            "unix-listen",
+            source,
+        );
+        replace(
+            &mut self.preserve_primary_gid,
+            fields.preserve_primary_gid,
+            "preserve-primary-gid",
+            source,
+        );
+        replace(
+            &mut self.timeout_secs,
+            fields.timeout_secs,
+            "timeout-secs",
+            source,
+        );
+    }
 }
 
 #[derive(Debug)]
@@ -83,119 +149,30 @@ pub fn resolve(
     protected: &[PathBuf],
 ) -> Result<BTreeMap<String, Resolved>> {
     let mut workspace_fields = BTreeMap::new();
-    for (name, fields) in overlay {
+    for (name, mut fields) in overlay {
         if name == CLAUDE_CODE {
             bail!("launch-profiles.{name} is reserved for protected user configuration");
         }
         validate(&name, &fields)?;
         let mut source = Vec::new();
-        if let Some(inherited) = base.get_mut(&name) {
-            if fields.executable.is_some() {
-                bail!(
-                    "launch-profiles.{name} inherits its executable; use a new profile name to select an executable"
-                );
-            }
-            if let Some(execution) = fields.execution {
-                inherited.execution = Some(execution);
-                source.push("execution");
-            }
-            if let Some(read) = fields.read {
-                inherited.read = Some(read);
-                source.push("read");
-            }
-            if let Some(write) = fields.write {
-                inherited.write = Some(write);
-                source.push("write");
-            }
-            for (value, name) in [
-                (fields.read_workspace, "read-workspace"),
-                (fields.write_workspace, "write-workspace"),
-            ] {
-                if let Some(value) = value {
-                    let target = if name == "read-workspace" {
-                        &mut inherited.read_workspace
-                    } else {
-                        &mut inherited.write_workspace
-                    };
-                    *target = Some(value);
-                    source.push(name);
+        let inherited = match base.entry(name.clone()) {
+            Entry::Occupied(entry) => {
+                if fields.executable.is_some() {
+                    bail!(
+                        "launch-profiles.{name} inherits its executable; use a new profile name to select an executable"
+                    );
                 }
+                entry.into_mut()
             }
-            if let Some(helpers) = fields.helpers {
-                inherited.helpers = Some(helpers);
-                source.push("helpers");
+            Entry::Vacant(entry) => {
+                source.push("executable");
+                entry.insert(Definition {
+                    executable: fields.executable.take(),
+                    ..Definition::default()
+                })
             }
-            if let Some(verify) = fields.verify_sha256 {
-                inherited.verify_sha256 = Some(verify);
-                source.push("verify-sha256");
-            }
-            if let Some(net) = fields.net {
-                inherited.net = Some(net);
-                source.push("net");
-            }
-            if let Some(hosts) = fields.ssh_hosts {
-                inherited.ssh_hosts = Some(hosts);
-                source.push("ssh-hosts");
-            }
-            if let Some(sockets) = fields.unix_sockets {
-                inherited.unix_sockets = Some(sockets);
-                source.push("unix-sockets");
-            }
-            if let Some(dirs) = fields.unix_listen {
-                inherited.unix_listen = Some(dirs);
-                source.push("unix-listen");
-            }
-            if let Some(preserve) = fields.preserve_primary_gid {
-                inherited.preserve_primary_gid = Some(preserve);
-                source.push("preserve-primary-gid");
-            }
-            if let Some(timeout) = fields.timeout_secs {
-                inherited.timeout_secs = Some(timeout);
-                source.push("timeout-secs");
-            }
-        } else {
-            source.push("executable");
-            if fields.execution.is_some() {
-                source.push("execution");
-            }
-            if fields.read.is_some() {
-                source.push("read");
-            }
-            if fields.write.is_some() {
-                source.push("write");
-            }
-            if fields.read_workspace.is_some() {
-                source.push("read-workspace");
-            }
-            if fields.write_workspace.is_some() {
-                source.push("write-workspace");
-            }
-            if fields.helpers.is_some() {
-                source.push("helpers");
-            }
-            if fields.verify_sha256.is_some() {
-                source.push("verify-sha256");
-            }
-            if fields.net.is_some() {
-                source.push("net");
-            }
-            if fields.ssh_hosts.is_some() {
-                source.push("ssh-hosts");
-            }
-            if fields.unix_sockets.is_some() {
-                source.push("unix-sockets");
-            }
-            if fields.unix_listen.is_some() {
-                source.push("unix-listen");
-            }
-            if fields.preserve_primary_gid.is_some() {
-                source.push("preserve-primary-gid");
-            }
-            if fields.timeout_secs.is_some() {
-                source.push("timeout-secs");
-            }
-            base.insert(name.clone(), fields);
-        }
+        };
+        inherited.overlay(fields, &mut source);
         workspace_fields.insert(name, source);
     }
     base.into_iter()
@@ -447,6 +424,37 @@ mod tests {
     use std::path::PathBuf;
     use std::slice::from_ref;
     use tempfile::tempdir;
+
+    #[test]
+    fn workspace_fields_include_explicit_false_and_empty_replacements() {
+        let temp = tempdir().unwrap();
+        let executable = temp.path().join("program");
+        let base = format!(
+            "[inherited]\nexecutable = {executable:?}\nread-workspace = true\nnet = ['example.com']"
+        );
+        let overlay = format!(
+            "[inherited]\nnet = []\nread-workspace = false\n[local]\nnet = []\nexecutable = {executable:?}\nread-workspace = false"
+        );
+        let profiles = resolve(
+            toml::from_str(&base).unwrap(),
+            toml::from_str(&overlay).unwrap(),
+            &[],
+        )
+        .unwrap();
+        let inherited = &profiles["inherited"];
+        assert_eq!(inherited.workspace_fields, ["read-workspace", "net"]);
+        assert_eq!(inherited.executable, executable);
+        assert!(!inherited.read_workspace);
+        assert!(inherited.net.is_empty());
+        let local = &profiles["local"];
+        assert_eq!(
+            local.workspace_fields,
+            ["executable", "read-workspace", "net"]
+        );
+        assert_eq!(local.executable, executable);
+        assert!(!local.read_workspace);
+        assert!(local.net.is_empty());
+    }
 
     #[test]
     fn claude_code_rejects_workspace_launch_profiles_and_overrides() {
