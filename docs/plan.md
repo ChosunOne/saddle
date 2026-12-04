@@ -5299,6 +5299,15 @@ listener instead of exiting, which is what it did before and what made one exhau
 command's network down for the rest of its life. A connection handler that cannot be spawned is
 dropped and retried rather than panicking the accept thread.
 
+A carried connection releases what it holds as soon as either side finishes. Each copy thread
+half-closes the socket it drained, so a guest that closes is relayed upstream as a real end of
+stream instead of silence: the remote closes, the other copy returns, the handler thread ends and
+its permit returns to the budget. Before this, the TCP path joined both copies and neither closed
+anything, so five tunnels a guest had finished with held twenty descriptors — four per connection —
+and five permits for twelve seconds, until the far end timed out on its own; a command reusing a
+budget it had already spent was throttled by connections nobody was using. The Unix socket tunnel
+relay already half-closed both sides and is unchanged.
+
 Nothing here is authority. Both budgets bound work, as D145 requires, and neither grants or narrows a
 path, a host or an operation: landlock still decides what an opened descriptor may reach and the
 engine still decides every connection, so a command capped at 4096 descriptors can open nothing a

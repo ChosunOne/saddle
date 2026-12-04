@@ -11,9 +11,22 @@ pub enum Route {
     Unknown,
     TooLong,
     Tunnel(Target),
-    UnixTunnel { path: String, end: usize },
-    Absolute { target: Target, head: Vec<u8> },
-    Origin { target: Target, head: Vec<u8> },
+    UnixTunnel {
+        path: String,
+        end: usize,
+    },
+    Absolute {
+        target: Target,
+        head: Vec<u8>,
+        /// Where the head ended in what was read, so the bytes that follow
+        /// it (a request body) are relayed along with it.
+        end: usize,
+    },
+    Origin {
+        target: Target,
+        head: Vec<u8>,
+        end: usize,
+    },
 }
 
 pub fn route(buf: &[u8]) -> Route {
@@ -60,6 +73,7 @@ pub fn route(buf: &[u8]) -> Route {
         return Route::Absolute {
             target,
             head: rewritten,
+            end,
         };
     }
     let Some(host) = header(head, "host") else {
@@ -69,6 +83,7 @@ pub fn route(buf: &[u8]) -> Route {
         Ok(target) => Route::Origin {
             target,
             head: head.to_vec(),
+            end,
         },
         Err(_) => Route::Unknown,
     }
@@ -214,7 +229,7 @@ mod tests {
 
     #[test]
     fn an_absolute_line_is_rewritten_to_origin_form() {
-        let Route::Absolute { target, head } =
+        let Route::Absolute { target, head, .. } =
             r("GET http://crates.io/api?q=1 HTTP/1.1\r\nHost: crates.io\r\n\r\n")
         else {
             panic!("not absolute");

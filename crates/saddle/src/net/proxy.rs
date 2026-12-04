@@ -1,6 +1,7 @@
 use crate::net;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
+use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
 use std::thread;
 
@@ -22,7 +23,23 @@ pub enum Mode {
 
 pub struct Upstream {
     pub reader: Box<dyn Read + Send>,
-    pub writer: Box<dyn Write + Send>,
+    pub writer: Box<dyn HalfClose>,
+}
+
+pub trait HalfClose: Write + Send {
+    fn close_write(&mut self) -> io::Result<()>;
+}
+
+impl HalfClose for TcpStream {
+    fn close_write(&mut self) -> io::Result<()> {
+        self.shutdown(Shutdown::Write)
+    }
+}
+
+impl HalfClose for UnixStream {
+    fn close_write(&mut self) -> io::Result<()> {
+        self.shutdown(Shutdown::Write)
+    }
 }
 
 pub struct UnixUpstream {
@@ -50,7 +67,7 @@ pub struct Outcome {
 
 pub fn serve(
     guest_read: &mut (impl Read + Send),
-    guest_write: &mut (impl Write + Send),
+    guest_write: &mut impl HalfClose,
     mode: Mode,
     peer: &mut dyn Peer,
 ) -> io::Result<Outcome> {
@@ -78,8 +95,14 @@ pub fn serve(
         writer.flush()?;
     }
     thread::scope(|s| {
-        s.spawn(|| copy(guest_read, &mut *writer));
-        s.spawn(|| copy(&mut *reader, guest_write));
+        s.spawn(|| {
+            copy(guest_read, &mut *writer);
+            let _ = writer.close_write();
+        });
+        s.spawn(|| {
+            copy(&mut *reader, guest_write);
+            let _ = guest_write.close_write();
+        });
     });
     Ok(outcome)
 }
@@ -216,13 +239,21 @@ fn decide_http(buf: &[u8], mode: Mode, peer: &mut dyn Peer) -> io::Result<Step> 
         Route::Absolute {
             target,
             head: rewritten,
+            end,
         } => {
             let headers = head::header_names(&rewritten);
-            permit(&method_of(buf), &target, &headers, rewritten, peer)
+            // The read that finished the head may have carried part of the
+            // body with it. The upstream is waiting for that under the
+            // request's content-length, so it is relayed before the copy.
+            let mut first = rewritten;
+            first.extend_from_slice(&buf[end..]);
+            permit(&method_of(buf), &target, &headers, first, peer)
         }
-        Route::Origin { target, head } => {
+        Route::Origin { target, head, end } => {
             let headers = head::header_names(&head);
-            permit(&method_of(buf), &target, &headers, head, peer)
+            let mut first = head;
+            first.extend_from_slice(&buf[end..]);
+            permit(&method_of(buf), &target, &headers, first, peer)
         }
     }
 }
@@ -351,6 +382,7 @@ mod tests {
     struct Wire {
         inbound: Arc<Mutex<(Vec<u8>, usize)>>,
         outbound: Arc<Mutex<Vec<u8>>>,
+        closed: Arc<Mutex<bool>>,
     }
 
     impl Wire {
@@ -362,6 +394,10 @@ mod tests {
 
         fn written(&self) -> String {
             String::from_utf8(self.outbound.lock().unwrap().clone()).unwrap()
+        }
+
+        fn closed(&self) -> bool {
+            *self.closed.lock().unwrap()
         }
 
         fn read_half(&self) -> Reader {
@@ -393,6 +429,13 @@ mod tests {
             Ok(buf.len())
         }
         fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl HalfClose for Writer {
+        fn close_write(&mut self) -> io::Result<()> {
+            *self.0.closed.lock().unwrap() = true;
             Ok(())
         }
     }
@@ -496,6 +539,36 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_that_finishes_half_closes_the_upstream() {
+        let mut peer = Fake::allowing();
+        let (outcome, _) = run(
+            Mode::Proxy,
+            b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            &mut peer,
+        );
+        assert!(outcome.denials.is_empty());
+        assert_eq!(peer.opened.len(), 1);
+        assert!(
+            peer.opened[0].closed(),
+            "the upstream socket was left to time out instead of being told the guest finished"
+        );
+    }
+
+    #[test]
+    fn an_upstream_that_finishes_half_closes_the_guest() {
+        let mut peer = Fake::allowing();
+        let wire = Wire::with(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n");
+        let mut read = wire.read_half();
+        let mut write = wire.write_half();
+        serve(&mut read, &mut write, Mode::Proxy, &mut peer).unwrap();
+        assert!(peer.opened[0].closed());
+        assert!(
+            write.0.closed(),
+            "the guest was left waiting for a reply that will never come"
+        );
+    }
+
+    #[test]
     fn a_tls_connection_is_decided_on_its_server_name() {
         let mut peer = Fake::allowing();
         let (outcome, _) = run(
@@ -587,6 +660,33 @@ mod tests {
         assert_eq!(peer.opened.len(), 1);
         let sent = peer.opened[0].outbound.lock().unwrap().clone();
         assert_eq!(sent, hello, "the connection was altered in flight");
+    }
+
+    #[test]
+    fn a_body_read_with_the_head_is_relayed_upstream() {
+        for guest in [
+            "POST http://wiki.internal:8787/api/threads/28/posts HTTP/1.1\r\n\
+             Host: wiki.internal:8787\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: 2\r\n\r\n{}",
+            "POST /api/threads/28/posts HTTP/1.1\r\n\
+             Host: wiki.internal:8787\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: 2\r\n\r\n{}",
+        ] {
+            let mut peer = Fake::allowing();
+            run(Mode::Proxy, guest.as_bytes(), &mut peer);
+            assert_eq!(peer.decided, ["http://wiki.internal:8787"]);
+            let sent = String::from_utf8(peer.opened[0].outbound.lock().unwrap().clone()).unwrap();
+            assert!(
+                sent.starts_with("POST /api/threads/28/posts HTTP/1.1\r\n"),
+                "the head was not rewritten: {sent:?}"
+            );
+            assert!(
+                sent.ends_with("\r\n\r\n{}"),
+                "the body that shared the head's read was dropped: {sent:?}"
+            );
+        }
     }
 
     #[test]
