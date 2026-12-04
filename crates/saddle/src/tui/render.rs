@@ -10,6 +10,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::iter;
 use std::mem;
@@ -171,155 +172,165 @@ fn delimiters(text: &str) -> Cow<'_, str> {
     if !text.contains('$') && !text.contains("\\(") && !text.contains("\\[") {
         return Cow::Borrowed(text);
     }
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len() + 8);
-    let mut changed = false;
-    let mut fence: Option<(char, usize)> = None;
+    let bytes = text.as_bytes();
+    let mut out = None;
+    let mut copied = 0;
+    let mut fence = None;
+    let mut backticks = BacktickRuns::default();
+    let mut paren_close = 0;
+    let mut square_close = 0;
+    let mut dollar_stop = 0;
     let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if (i == 0 || chars[i - 1] == '\n')
-            && let Some(marker) = fence_marker(&chars[i..])
+    while i < bytes.len() {
+        if (i == 0 || bytes[i - 1] == b'\n')
+            && let Some(marker) = fence_marker(&bytes[i..])
         {
             match fence {
                 Some((open, count)) if open == marker.0 && marker.1 >= count => fence = None,
                 None => fence = Some(marker),
                 _ => {}
             }
-            let end = chars[i..]
+            i = bytes[i..]
                 .iter()
-                .position(|c| *c == '\n')
-                .map_or(chars.len(), |at| i + at);
-            out.extend(&chars[i..end]);
-            i = end;
+                .position(|&c| c == b'\n')
+                .map_or(bytes.len(), |at| i + at);
             continue;
         }
         if fence.is_some() {
-            out.push(c);
             i += 1;
             continue;
         }
-        match c {
-            '`' => {
-                let run = chars[i..].iter().take_while(|c| **c == '`').count();
-                match code_span_end(&chars, i + run, run) {
-                    Some(end) => {
-                        out.extend(&chars[i..end]);
-                        i = end;
-                    }
-                    None => {
-                        out.extend(&chars[i..i + run]);
-                        i += run;
-                    }
-                }
+        let rewrite = match bytes[i] {
+            b'`' => {
+                let run = bytes[i..].iter().take_while(|&&c| c == b'`').count();
+                i = backticks.close(bytes, i + run, run).unwrap_or(i + run);
+                continue;
             }
-            '\\' if matches!(chars.get(i + 1), Some('(' | '[')) => {
-                let (close, mark) = match chars[i + 1] {
-                    '(' => (')', "$"),
-                    _ => (']', "$$"),
+            b'\\' if matches!(bytes.get(i + 1), Some(b'(' | b'[')) => {
+                let (close, mark, cached) = match bytes[i + 1] {
+                    b'(' => (b')', "$", &mut paren_close),
+                    _ => (b']', "$$", &mut square_close),
                 };
-                let mut j = i + 2;
-                let mut end = None;
-                while j + 1 < chars.len() {
-                    if chars[j] == '\\' && chars[j + 1] == close {
-                        end = Some(j);
-                        break;
-                    }
-                    j += 1;
+                let start = i + 2;
+                if *cached < start {
+                    *cached = bytes[start..]
+                        .windows(2)
+                        .position(|pair| pair == [b'\\', close])
+                        .map_or(bytes.len(), |at| start + at);
                 }
-                match end {
-                    Some(j) if j > i + 2 => {
-                        let body: String = chars[i + 2..j].iter().collect();
-                        out.push_str(mark);
-                        out.push_str(body.trim());
-                        out.push_str(mark);
-                        changed = true;
-                        i = j + 2;
-                    }
-                    _ => {
-                        out.push(c);
-                        i += 1;
-                    }
-                }
+                (*cached > start && *cached < bytes.len())
+                    .then(|| (mark, text[start..*cached].trim(), *cached + 2))
             }
-            '$' if chars.get(i + 1) != Some(&'$') => {
-                let mut j = i + 1;
-                let mut end = None;
-                while j < chars.len() {
-                    match chars[j] {
-                        '\n' => break,
-                        '\\' => j += 2,
-                        '$' => {
-                            end = Some(j);
-                            break;
+            b'$' if bytes.get(i + 1) != Some(&b'$') => {
+                if let Some(end) = dollar_close(bytes, i + 1, &mut dollar_stop) {
+                    let body = &text[i + 1..end];
+                    let trimmed = body.trim();
+                    if maths_like(trimmed) {
+                        if trimmed.len() == body.len() {
+                            i = end + 1;
+                            continue;
                         }
-                        _ => j += 1,
+                        Some(("$", trimmed, end + 1))
+                    } else {
+                        None
                     }
-                }
-                match end {
-                    Some(j) if maths_like(&chars[i + 1..j]) => {
-                        let body: String = chars[i + 1..j].iter().collect();
-                        let trimmed = body.trim();
-                        if trimmed.len() != body.len() {
-                            out.push('$');
-                            out.push_str(trimmed);
-                            out.push('$');
-                            changed = true;
-                        } else {
-                            out.extend(&chars[i..=j]);
-                        }
-                        i = j + 1;
-                    }
-                    _ => {
-                        out.push(c);
-                        i += 1;
-                    }
+                } else {
+                    None
                 }
             }
-            _ => {
-                out.push(c);
-                i += 1;
-            }
+            _ => None,
+        };
+        if let Some((mark, body, end)) = rewrite {
+            let out = out.get_or_insert_with(|| String::with_capacity(text.len() + 8));
+            out.push_str(&text[copied..i]);
+            out.push_str(mark);
+            out.push_str(body);
+            out.push_str(mark);
+            copied = end;
+            i = end;
+        } else {
+            i += 1;
         }
     }
-    match changed {
-        true => Cow::Owned(out),
-        false => Cow::Borrowed(text),
+    match out {
+        Some(mut out) => {
+            out.push_str(&text[copied..]);
+            Cow::Owned(out)
+        }
+        None => Cow::Borrowed(text),
     }
 }
 
-fn code_span_end(chars: &[char], from: usize, run: usize) -> Option<usize> {
-    let mut j = from;
-    while j < chars.len() {
-        let here = chars[j..].iter().take_while(|c| **c == '`').count();
-        if here == 0 {
-            j += 1;
-            continue;
-        }
-        if here == run {
-            return Some(j + here);
-        }
-        j += here;
-    }
-    None
+#[derive(Default)]
+struct BacktickRuns {
+    scanned: usize,
+    single: VecDeque<usize>,
+    skipped: HashMap<usize, VecDeque<usize>>,
 }
 
-fn fence_marker(line: &[char]) -> Option<(char, usize)> {
-    let indent = line.iter().take_while(|c| **c == ' ').count();
+impl BacktickRuns {
+    fn close(&mut self, bytes: &[u8], from: usize, run: usize) -> Option<usize> {
+        let positions = if run == 1 {
+            Some(&mut self.single)
+        } else {
+            self.skipped.get_mut(&run)
+        };
+        if let Some(positions) = positions {
+            while positions.front().is_some_and(|&start| start < from) {
+                positions.pop_front();
+            }
+            if let Some(start) = positions.pop_front() {
+                return Some(start + run);
+            }
+        }
+        self.scanned = self.scanned.max(from);
+        while let Some(offset) = bytes[self.scanned..].iter().position(|&c| c == b'`') {
+            let start = self.scanned + offset;
+            let len = bytes[start..].iter().take_while(|&&c| c == b'`').count();
+            self.scanned = start + len;
+            if len == run {
+                return Some(self.scanned);
+            }
+            if len == 1 {
+                self.single.push_back(start);
+            } else {
+                self.skipped.entry(len).or_default().push_back(start);
+            }
+        }
+        self.scanned = bytes.len();
+        None
+    }
+}
+
+fn dollar_close(bytes: &[u8], from: usize, stop: &mut usize) -> Option<usize> {
+    if *stop < from {
+        let mut j = from;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'\n' | b'$' => break,
+                b'\\' => j += 2,
+                _ => j += 1,
+            }
+        }
+        *stop = j.min(bytes.len());
+    }
+    (bytes.get(*stop) == Some(&b'$')).then_some(*stop)
+}
+
+fn fence_marker(line: &[u8]) -> Option<(u8, usize)> {
+    let indent = line.iter().take_while(|&&c| c == b' ').take(4).count();
     if indent > 3 {
         return None;
     }
     let marker = *line.get(indent)?;
-    if marker != '`' && marker != '~' {
+    if marker != b'`' && marker != b'~' {
         return None;
     }
-    let count = line[indent..].iter().take_while(|c| **c == marker).count();
+    let count = line[indent..].iter().take_while(|&&c| c == marker).count();
     (count >= 3).then_some((marker, count))
 }
 
-fn maths_like(body: &[char]) -> bool {
-    let body: String = body.iter().collect();
-    let trimmed = body.trim();
+fn maths_like(trimmed: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
@@ -5785,6 +5796,64 @@ mod tests {
         assert_eq!(delimiters("a ` b and \\(x\\)").as_ref(), "a ` b and $x$");
         assert!(matches!(delimiters("a $x$ b"), Cow::Borrowed(_)));
         assert!(matches!(delimiters("plain prose"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn unfinished_delimiters_leave_long_suffixes_borrowed() {
+        let text = format!(
+            "{}{}{}",
+            r"see \( x and \[ y; ".repeat(2_000),
+            r"\$ x ".repeat(3_000),
+            (1..=300)
+                .map(|len| "`".repeat(len) + "x")
+                .collect::<String>(),
+        );
+        assert!(matches!(delimiters(&text), Cow::Borrowed(found) if found == text));
+    }
+
+    #[test]
+    fn delimiter_lookahead_preserves_code_and_escaped_unicode() {
+        for scalar in ['🦀', 'é', '𝑥', '測', '\u{301}'] {
+            for len in 1..=8 {
+                let ticks = "`".repeat(len);
+                let unmatched = "`".repeat(len + 1);
+                let protected = format!(r"prose {unmatched} prefix {ticks}\(no\) $ y ${ticks}");
+                let input = format!("{protected} $ \\{scalar} $ \\(\u{2003}{scalar} \u{2003}\\)");
+                let expected = format!("{protected} $\\{scalar}$ ${scalar}$");
+                assert_eq!(delimiters(&input), expected, "input: {input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cached_backtick_matches_agree_with_a_fresh_search() {
+        for encoded in 0..3_usize.pow(7) {
+            let mut lengths = encoded;
+            let text = (0..7)
+                .map(|_| {
+                    let len = 1 + lengths % 3;
+                    lengths /= 3;
+                    "`".repeat(len) + "x"
+                })
+                .collect::<String>();
+            let mut cache = BacktickRuns::default();
+            let mut i = 0;
+            while i < text.len() {
+                let len = text[i..].find('x').unwrap();
+                let from = i + len;
+                let mut start = from + 1;
+                let expected = text.get(start..).and_then(|rest| {
+                    rest.split_terminator('x').find_map(|run| {
+                        let end = start + run.len();
+                        start = end + 1;
+                        (run.len() == len).then_some(end)
+                    })
+                });
+                let actual = cache.close(text.as_bytes(), from, len);
+                assert_eq!(actual, expected, "input: {text:?} at {i}");
+                i = actual.unwrap_or(from) + 1;
+            }
+        }
     }
 
     #[test]
