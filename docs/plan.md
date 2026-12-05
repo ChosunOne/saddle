@@ -1047,6 +1047,25 @@ works offline, so it reports what a session would open with.
   window: kitty is sent the source band (`y` and `h` in pixels) for the rows that are on screen, and
   scrolls through the rest as it comes into view. iTerm2 has no source rectangle, so it is given the
   visible rows and shrinks the whole picture into them, which is honest rather than cropped.
+- **The band is fields of the placement, not text pasted onto its end.** The first version built the
+  source rectangle as a string that began with its own comma and appended it after the placement's
+  last field, so every cropped placement of a picture that fits went out as
+  `a=p,i=7,p=1,q=2,C=1,,y=380,h=20`. An empty field is not a control code: WezTerm's parser takes the
+  key as empty, finds no `=` for the value and drops the whole escape (`apc.rs`, `parse_apc`), kitty
+  answers `EINVAL` and `q=2` suppresses the answer, so nothing is placed and nothing is reported. A
+  whole picture sends no rectangle and was well formed, which is why this only showed on a picture
+  that straddled the fold: it kept the cells of its first placement while the text scrolled under it,
+  and the `a=d,d=I` that takes a picture off the screen is a different escape and still obeyed — a
+  picture that would not move and then vanished. The fields are now a list, joined once.
+- **A band of a picture that fits is cut by the cell, not by a fraction of the picture.** Without
+  `c`/`r` one image pixel is one screen pixel, so screen row *n* of a picture is image pixel
+  *n × the cell's height*; the source row was `from / rows × the picture's height`, which agrees only
+  when that height is a whole number of cells — which is exactly the 320×400 and 1200×2400 the first
+  tests used. A 61-pixel picture in 20-pixel cells slid by up to 19 pixels as it scrolled, and its
+  band was short of the rows it occupied, leaving a strip of the text below it. A scaled picture is
+  a different unit: its whole height occupies `Fit::rows` rows by construction, so a fraction of the
+  rows is a fraction of the picture. The crop therefore follows `Fit::scaled`, for the same reason
+  the box does.
 - It *fits* by being scaled, not by being dropped. `c`/`r` are sent only when the picture is too big
   for the room it has, with the box computed from the aspect ratio. A picture that fits is drawn one
   pixel to one pixel; a 1920×1080

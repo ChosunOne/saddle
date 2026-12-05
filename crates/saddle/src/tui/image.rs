@@ -180,24 +180,42 @@ fn kitty_place(pixels: (u32, u32), window: &Window, id: u32) -> String {
 }
 
 fn source(pixels: (u32, u32), window: &Window) -> String {
-    let band = crop(pixels, window);
-    if !window.full.scaled {
-        return band;
-    }
-    format!("c={},r={}{band}", window.full.cols, window.rows)
+    source_in(pixels, window, cell_px())
 }
 
-fn crop(pixels: (u32, u32), window: &Window) -> String {
-    if window.rows >= window.full.rows && window.from == 0 {
-        return String::new();
+pub fn source_in(pixels: (u32, u32), window: &Window, cell: (u32, u32)) -> String {
+    let mut fields: Vec<String> = Vec::new();
+    if window.full.scaled {
+        fields.push(format!("c={}", window.full.cols.max(1)));
+        fields.push(format!("r={}", window.rows.max(1)));
     }
-    let h_px = pixels.1 as f64;
-    let full = window.full.rows.max(1) as f64;
-    let y = ((window.from as f64 / full) * h_px).round() as u32;
-    let h = (((window.rows as f64 / full) * h_px).round() as u32)
-        .max(1)
-        .min(pixels.1.saturating_sub(y).max(1));
-    format!(",y={y},h={h}")
+    if let Some((y, h)) = crop_in(pixels, window, cell) {
+        fields.push(format!("y={y}"));
+        fields.push(format!("h={h}"));
+    }
+    fields.join(",")
+}
+
+pub fn crop_in(pixels: (u32, u32), window: &Window, cell: (u32, u32)) -> Option<(u32, u32)> {
+    let height = pixels.1.max(1);
+    if window.from == 0 && window.rows >= window.full.rows {
+        return None;
+    }
+    if window.full.scaled {
+        let full = f64::from(window.full.rows.max(1));
+        let at =
+            |rows: u16| (((f64::from(rows) / full) * f64::from(height)).round() as u32).min(height);
+        let top = at(window.from).min(height - 1);
+        let bottom = at(window.from.saturating_add(window.rows)).max(top + 1);
+        return Some((top, bottom - top));
+    }
+    let row = cell.1.max(1);
+    let top = (u32::from(window.from) * row).min(height - 1);
+    let bottom = u32::from(window.from)
+        .saturating_add(u32::from(window.rows))
+        .saturating_mul(row)
+        .min(height);
+    Some((top, bottom.saturating_sub(top).max(1)))
 }
 
 fn iterm2(data: &str, cols: u16, rows: u16) -> String {
@@ -391,6 +409,111 @@ mod tests {
         let out = draw(Protocol::Kitty, "BwcH", (320, 400), &top, 1).unwrap();
         assert!(out.contains(",y=0,h=80"), "{out}");
         assert!(!out.contains(",c=") && !out.contains(",r="), "{out}");
+    }
+
+    fn placement_fields(escape: &str) -> Vec<String> {
+        let body = escape
+            .strip_prefix("\x1b_Ga=p,")
+            .and_then(|rest| rest.strip_suffix("\x1b\\"))
+            .unwrap_or_else(|| panic!("not a placement: {escape:?}"));
+        body.split(',').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_placement_never_sends_an_empty_field_or_a_bare_comma() {
+        let small = fit((64, 64), (80, 24));
+        let odd = fit((133, 61), (80, 24));
+        let tall = fit((320, 400), (80, 24));
+        let big = fit((1200, 2400), (80, 24));
+        let cases = [
+            ((64, 64), Window::all(small)),
+            ((133, 61), Window::all(odd)),
+            (
+                (320, 400),
+                Window {
+                    full: tall,
+                    from: 5,
+                    rows: 10,
+                },
+            ),
+            (
+                (1200, 2400),
+                Window {
+                    full: big,
+                    from: 8,
+                    rows: 16,
+                },
+            ),
+        ];
+        for (pixels, window) in cases {
+            let out = draw(Protocol::Kitty, "BwcH", pixels, &window, 7).unwrap();
+            let fields = placement_fields(&out);
+            assert!(
+                fields.iter().all(|field| !field.is_empty()),
+                "an empty control field refuses the whole placement: {out:?}"
+            );
+            assert!(
+                fields.iter().all(|field| field
+                    .split_once('=')
+                    .is_some_and(|(key, value)| !key.is_empty() && !value.is_empty())),
+                "{out:?}"
+            );
+            assert_eq!(
+                fields.first().map(String::as_str),
+                Some("i=7"),
+                "the action is not a field: {out:?}"
+            );
+            assert!(!out.contains(",,"), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn a_band_of_a_picture_that_fits_is_measured_in_the_cells_it_is_drawn_in() {
+        let pixels = (133, 61);
+        let full = fit_in(pixels, (80, 24), (10, 20));
+        assert_eq!((full.cols, full.rows, full.scaled), (14, 4, false));
+        let band = |from, rows| Window { full, from, rows };
+        assert_eq!(crop_in(pixels, &band(0, 4), (10, 20)), None, "the whole");
+        assert_eq!(
+            crop_in(pixels, &band(1, 3), (10, 20)),
+            Some((20, 41)),
+            "row two of the picture, three rows of screen, and the rest of it"
+        );
+        assert_eq!(
+            crop_in(pixels, &band(3, 1), (10, 20)),
+            Some((60, 1)),
+            "the last row holds one pixel of the picture"
+        );
+        assert_eq!(
+            crop_in(pixels, &band(0, 2), (10, 20)),
+            Some((0, 40)),
+            "two rows of screen are two rows of picture"
+        );
+        let out = draw(Protocol::Kitty, "BwcH", pixels, &band(1, 3), 1).unwrap();
+        assert!(out.contains(",y=20,h=41"), "{out}");
+    }
+
+    #[test]
+    fn a_scaled_band_is_a_fraction_of_the_picture_it_was_scaled_from() {
+        let pixels = (1200, 2400);
+        let full = fit_in(pixels, (80, 24), (10, 20));
+        assert!(full.scaled);
+        let window = Window {
+            full,
+            from: 8,
+            rows: 16,
+        };
+        assert_eq!(
+            crop_in(pixels, &window, (10, 20)),
+            Some((800, 1600)),
+            "same fraction of the picture as the rows are of the box"
+        );
+        let top = Window {
+            full,
+            from: 0,
+            rows: 6,
+        };
+        assert_eq!(crop_in(pixels, &top, (10, 20)), Some((0, 600)));
     }
 
     #[test]
