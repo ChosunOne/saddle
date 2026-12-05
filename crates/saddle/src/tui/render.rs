@@ -4194,7 +4194,7 @@ mod tests {
     use crate::questions::{Asked, Outcome as QuestionOutcome, Selection as QuestionSelection};
     use crate::store::{Point, PointKind, Summary};
     use crate::team::{Beat, BusMessage, QueueItem, QueueState, Render};
-    use crate::tui::app::{Action, Cell};
+    use crate::tui::app::{Action, Cell, Drawn};
     use crate::tui::app::{AgentEvent, Header, Spent};
     use crate::tui::keys::Keys;
     use crate::tui::notify::Notify;
@@ -4552,6 +4552,161 @@ mod tests {
             plan.drawn.shown[0].3, 1,
             "one row of the picture is above the fold: {:?}",
             plan.drawn.shown
+        );
+    }
+
+    fn placement_field(escape: &str, key: &str) -> Option<u32> {
+        let body = escape.strip_prefix("\x1b_Ga=p,")?.strip_suffix("\x1b\\")?;
+        body.split(',').find_map(|field| {
+            let (name, value) = field.split_once('=')?;
+            (name == key).then(|| value.parse().ok()).flatten()
+        })
+    }
+
+    fn assert_well_formed_placement(escape: &str) {
+        let body = escape
+            .strip_prefix("\x1b_Ga=p,")
+            .and_then(|rest| rest.strip_suffix("\x1b\\"))
+            .unwrap_or_else(|| panic!("not a kitty placement: {escape:?}"));
+        assert!(!escape.contains(",,"), "an empty field: {escape:?}");
+        for field in body.split(',') {
+            let (key, value) = field
+                .split_once('=')
+                .unwrap_or_else(|| panic!("a field without a value: {escape:?}"));
+            assert!(
+                !key.is_empty() && !value.is_empty(),
+                "an empty field refuses the whole placement: {escape:?}"
+            );
+            assert!(
+                ["i", "p", "q", "C", "c", "r", "y", "h"].contains(&key),
+                "unknown field {key}: {escape:?}"
+            );
+        }
+        assert_eq!(placement_field(escape, "q"), Some(2), "{escape:?}");
+        assert_eq!(placement_field(escape, "C"), Some(1), "{escape:?}");
+        assert_eq!(placement_field(escape, "p"), Some(1), "{escape:?}");
+        assert!(
+            placement_field(escape, "i").is_some(),
+            "no image id: {escape:?}"
+        );
+    }
+
+    #[test]
+    fn seven_pictures_of_every_shape_are_placed_well_formed_at_every_scroll() {
+        let shapes = [
+            ("icon.png", 64, 64),
+            ("odd.png", 133, 61),
+            ("small.png", 320, 200),
+            ("wide.png", 640, 360),
+            ("fits.png", 1000, 400),
+            ("tall.png", 1200, 2400),
+            ("huge.png", 3024, 1964),
+        ];
+        let mut app = bare_app();
+        app.protocol = image::Protocol::Kitty;
+        for (index, (name, width, height)) in shapes.iter().enumerate() {
+            app.entries.push(Entry::User(format!("picture {index}")));
+            app.cache.push(None);
+            app.entries.push(Entry::Image(img(name, *width, *height)));
+            app.cache.push(None);
+        }
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let total = app.total_lines;
+        let mut drawn = Drawn::default();
+        let mut placed = vec![0usize; shapes.len()];
+        for scroll in 0..=total {
+            app.scroll = scroll;
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let seen = app.seen.clone().unwrap();
+            let (area, top, height) = (seen.area, seen.top, app.view_height);
+            let plan = plan_images(
+                image::Protocol::Kitty,
+                &drawn,
+                &app.images,
+                area,
+                top,
+                &app.covered,
+            );
+            for (row, column, escape) in &plan.place {
+                assert_well_formed_placement(escape);
+                assert!(
+                    *row < height,
+                    "placed below the area at scroll {scroll}: {row}"
+                );
+                assert!(
+                    *column < area.width,
+                    "placed past the right edge at scroll {scroll}"
+                );
+                let id = placement_field(escape, "i").unwrap();
+                let picture = app
+                    .images
+                    .iter()
+                    .find(|placed| placed.id == id)
+                    .unwrap_or_else(|| panic!("id {id} was not in the transcript"));
+                let index = shapes
+                    .iter()
+                    .position(|(_, width, height)| (*width, *height) == picture.pixels)
+                    .unwrap_or_else(|| panic!("no shape for {id}"));
+                let name = shapes[index].0;
+                placed[index] += 1;
+                let (from, rows) = image::band(picture.line, picture.box_.rows, top, height)
+                    .expect("a placed picture is on screen");
+                let window = image::Window {
+                    full: picture.box_,
+                    from,
+                    rows,
+                };
+                match image::crop_in(picture.pixels, &window, image::cell_px()) {
+                    Some((y, h)) => assert_eq!(
+                        (placement_field(escape, "y"), placement_field(escape, "h")),
+                        (Some(y), Some(h)),
+                        "the band of {name} is the cells it is drawn in: {escape:?}"
+                    ),
+                    None => assert!(
+                        placement_field(escape, "y").is_none()
+                            && placement_field(escape, "h").is_none(),
+                        "a whole {name} sends no source rectangle: {escape:?}"
+                    ),
+                }
+                if picture.box_.scaled {
+                    assert_eq!(
+                        (placement_field(escape, "c"), placement_field(escape, "r")),
+                        (Some(u32::from(picture.box_.cols)), Some(u32::from(rows))),
+                        "the box of {name} is what it was fitted to: {escape:?}"
+                    );
+                } else {
+                    assert!(
+                        placement_field(escape, "c").is_none()
+                            && placement_field(escape, "r").is_none(),
+                        "a {name} that fits sends no cell box: {escape:?}"
+                    );
+                }
+            }
+            for picture in &app.images {
+                let Some((from, rows)) = image::band(picture.line, picture.box_.rows, top, height)
+                else {
+                    continue;
+                };
+                let row = picture.line + usize::from(from) - top;
+                assert!(
+                    plan.drawn
+                        .shown
+                        .iter()
+                        .any(|(shown_row, _, id, shown_from, shown_rows)| {
+                            *id == picture.id
+                                && *shown_row == row
+                                && *shown_from == from
+                                && *shown_rows == rows
+                        }),
+                    "a visible picture is not on screen at scroll {scroll}: {plan:?}"
+                );
+            }
+            drawn = plan.drawn;
+        }
+        assert!(
+            placed.iter().all(|count| *count > 0),
+            "every picture was placed at some scroll: {placed:?}"
         );
     }
 
