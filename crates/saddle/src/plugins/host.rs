@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use crate::tasks;
 use anyhow::{Context, Error as HostError, Result, anyhow};
 use saddle_cap::{Location, Principal, RelPath, RootName, Scope};
-use saddle_loader::{HostServices, Invocation, Prepared, Service, ServiceReply, TaskOperation};
+use saddle_loader::{
+    GoalUpdate, HostServices, Invocation, Prepared, Service, ServiceReply, TaskOperation,
+};
 use saddle_policy::audit::sha256_hex;
 use saddle_policy::{Kind, Request};
 use saddle_wit::events::exports::saddle::plugin::plugin_events::{
@@ -41,10 +43,11 @@ use crate::network::Operation;
 use crate::provider::{Image, Provenance};
 use crate::session::Session;
 use crate::tools::timeout;
-use crate::{cancel, fs_access, questions, transcript};
+use crate::{cancel, fs_access, goal, questions, transcript};
 use crate::{network, search_transport};
 use saddle_wit::saddle::host::ask::{Outcome as AskOutcome, Question};
 use saddle_wit::saddle::host::exec::{Command, Reply as ExecReply};
+use saddle_wit::saddle::host::goal::State as GoalState;
 use saddle_wit::saddle::host::http::{Request as HttpRequest, Response as HttpResponse};
 use saddle_wit::saddle::host::web_search::Snapshot as SearchSnapshot;
 
@@ -158,6 +161,11 @@ enum Event {
         question: Question,
         allowance: Option<Duration>,
         answer: SyncSender<HostReply<AskOutcome, String>>,
+    },
+    Goal {
+        who: Principal,
+        update: GoalUpdate,
+        answer: SyncSender<HostReply<Option<GoalState>, String>>,
     },
     Mutate {
         who: Principal,
@@ -432,6 +440,20 @@ impl HostServices for Host {
         received
             .map_err(|_| anyhow!("question answer timed out"))?
             .map_err(|why| anyhow!(why))
+    }
+
+    fn goal(
+        &mut self,
+        call: &Invocation,
+        update: GoalUpdate,
+    ) -> Result<Result<Option<GoalState>, String>> {
+        self.request_event(call, "plugin goal request timed out", |answer| {
+            Event::Goal {
+                who: call.principal().clone(),
+                update,
+                answer,
+            }
+        })
     }
 
     fn apply_changes(
@@ -987,6 +1009,29 @@ fn execute_inner(
                             "a question is refused outside invocation",
                         )
                         .map(|_| Err("a question is refused outside invocation".into()))
+                        .map_err(HostError::from)
+                };
+                respond(result, answer, &mut fatal, &cancelled);
+            }
+            Ok(Event::Goal {
+                who,
+                update,
+                answer,
+            }) => {
+                let result = if invoking {
+                    goal::service(session, &who, call, update)
+                } else {
+                    session
+                        .audit
+                        .event(
+                            Kind::Decision,
+                            Some(&who),
+                            Some(Scope::Tool),
+                            Some(false),
+                            json!({"call_id":call,"operation":"goal"}),
+                            "goal progress is refused outside invocation",
+                        )
+                        .map(|_| Err("goal progress is refused outside invocation".into()))
                         .map_err(HostError::from)
                 };
                 respond(result, answer, &mut fatal, &cancelled);

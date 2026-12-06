@@ -63,6 +63,7 @@ Inside `crates/saddle/src`:
 | `standard`, `file_read`, `net/client` | protected scope-only delegation profiles; harness context/attachment reads and no-escape resolution; checked DNS/HTTP client helpers, none a native tool fallback (D147) |
 | `net` | the command network (D79): `hello` reads a hostname out of a TLS handshake, `head` out of a `CONNECT` line or a `Host` header, `proxy` decides and carries a connection, `bridge` joins the proxy's threads to the one engine and the one audit log |
 | `saddle-tools::diff` | guest-owned minimal line hunks of edited files, human-only and retained on replay; no native diff implementation remains (D146) |
+| `goal` | a person's pinned goal for one conversation (D232): `/goal` sets, shows or clears it, the `goal` tool reports plan/done/finish, the branch node and its prompt section, and the bounded follow-up turn that keeps the agent working while it is open |
 | `context` | instruction files (`AGENTS.md`, `AGENTS.local.md`, `CLAUDE.md` fallback), read through the policy |
 | `skills` | `SKILL.md` skills: discovery through the `read` gate, the prompt listing, `/skill:name` (D64, D67, D68, D69) |
 | `ignore` | re-exports `saddle-ignore`'s matching (`.gitignore`, `.ignore`, `.fdignore`), shared with `skills` and the editor's completion; the searching itself happens in a guest (D68, D133) |
@@ -91,7 +92,7 @@ evidence and questions. It requires delegated `model-invoke` authority and does 
 chat model or act on the answers.
 
 The ordinary tool names are `read`, `write`, `edit`, `patch`, `ls`, `find`, `grep`, `bash`, `run_binary`, `tasks`,
-`fetch`, `websearch`, `agent`, `swarm`, `decide`, `session_query`, `config_help`, `plugin_help`, `saddle_check` and `ask` (`tools::NAMES`); each runs a
+`fetch`, `websearch`, `agent`, `swarm`, `decide`, `session_query`, `config_help`, `plugin_help`, `saddle_check`, `ask` and `goal` (`tools::NAMES`); each runs a
 shipped WASI component chosen by the protected `[standard-tools]` table, and the binary holds no native implementation of any
 of them (D146, D147). `config_help` is `docs/settings.md` compiled into a guest that imports only the
 budgets snapshot, so its entry delegates no scope: `config_help = []` (D171); `plugin_help` is
@@ -103,7 +104,17 @@ ever covered, `pgup`/`pgdn` and the wheel still scroll while it waits, `enter` a
 view, a digit only moves the highlight and `n` opens a note; scrolled away it takes no answer key,
 `end` brings it back, `esc` still dismisses it and `ctrl+c` still cancels its turn — and it waits for
 the person with no deadline unless the protected `ask-wait-seconds` sets one, since a model may not
-decide how long a person has to think (D197). The one name that is
+decide how long a person has to think (D197). `goal` is `goal = []` and the mirror image: the person
+pins the objective for this conversation with `/goal <text>` — only they can set, replace or clear
+it — and the tool reaches `saddle:host/goal` to plan the steps, mark one done with what it
+established, or report the objective met. The objective and steps are in the system prompt on every
+request, so a compaction cannot lose them, and they are saved as a node on the conversation's branch
+so a resume brings them back and a rewind past `/goal` forgets them (D232). While a goal is open the
+session continues with a follow-up turn after one of the agent's turns that called a tool ends, up to
+`[goal] follow-ups` (default 8, renewed when the person writes, stopped by `finish`, `/goal clear`,
+a new goal, a cancelled, failed or step-limited turn, or one that called no tool); that is the
+session spending its own requests, never a grant, and only the lead continues — a worker has its
+brief. The one name that is
 the host's rather than a component's is `tool_search`, which is MCP discovery and decides nothing
 (D108).
 `saddle_check` reports the live session's local setup, grants and limits without the CLI check's
@@ -454,7 +465,9 @@ the file re-read the settings but never switch provider or model (D91). `/login`
 list, so a model is chosen the same way whether or not the credential was just entered.
 `/skill:<name> <request>` loads a skill's instructions into the conversation followed by the
 request, in the TUI and in line mode, and is the only way to reach a skill marked
-`disable-model-invocation` (D69). `/reload` reads the instruction files and skills again and rebuilds the
+`disable-model-invocation` (D69). `/goal <text>` pins a long-running goal to the conversation in
+both, `/goal` shows it and `/goal clear` stops it; the agent reports plan/done/finish with the `goal`
+tool and cannot change the objective (D232). `/reload` reads the instruction files and skills again and rebuilds the
 prompt, and re-reads the settings and the theme, so a change made mid-session is picked up without
 restarting (D70). `/theme` lists every theme with the highlight previewed on the whole screen — escape puts back the
 one that was in force — and `/theme <name>` switches straight to one and saves it (D74); colours are

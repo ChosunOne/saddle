@@ -121,6 +121,7 @@ enum Command {
     Name(Option<String>),
     SessionInfo,
     Mcp(String),
+    Goal(String),
     Tasks(String),
     Workers,
     OpenWorker(String),
@@ -294,7 +295,7 @@ fn work(
             shown_tasks = views;
         }
         ui.workers(&session.team.views());
-        if !(session.tasks.pending() || session.team.pending()) {
+        if !agent.background_ready(&session) {
             completion_requested = false;
         }
         let command = match commands.recv_timeout(tick) {
@@ -306,7 +307,7 @@ fn work(
                     fatal = Some(msg);
                     break;
                 }
-                if (session.tasks.pending() || session.team.pending()) && !completion_requested {
+                if agent.background_ready(&session) && !completion_requested {
                     let _ = events.send(AgentEvent::BackgroundReady);
                     completion_requested = true;
                     last_activity = Instant::now();
@@ -376,6 +377,8 @@ fn work(
             },
             Command::Clear => {
                 agent.clear();
+                session.goal = None;
+                session.conversation = None;
                 session.mcp.restore(&[]);
                 agent.refresh_tools(session.declared_tools());
             }
@@ -517,8 +520,18 @@ fn work(
                     }
                 }
             }
+            Command::Goal(arg) => match agent.goal_command(&mut session, &arg) {
+                Ok(note) => {
+                    let _ = events.send(AgentEvent::Note(note));
+                }
+                Err(e) => {
+                    let _ =
+                        events.send(AgentEvent::Note(format!("the goal was not changed: {e:#}")));
+                }
+            },
             Command::Resume(id) => match agent.resume(&id) {
                 Ok(saved) => {
+                    saved.restore(&mut session);
                     session.mcp.restore(&saved.declared);
                     agent.refresh_tools(session.declared_tools());
                     let _ = events.send(AgentEvent::Resumed(saved));
@@ -644,6 +657,9 @@ fn work(
             },
             Command::Clone => match agent.fork(None) {
                 Ok(saved) => {
+                    saved.restore(&mut session);
+                    session.mcp.restore(&saved.declared);
+                    agent.refresh_tools(session.declared_tools());
                     let _ = events.send(AgentEvent::Resumed(saved));
                 }
                 Err(e) => {
@@ -653,6 +669,7 @@ fn work(
             Command::Rewind { node, summarize } => match agent.rewind(node) {
                 Ok(left) => {
                     let mut resumed = left.resumed;
+                    resumed.restore(&mut session);
                     session.mcp.restore(&resumed.declared);
                     agent.refresh_tools(session.declared_tools());
                     if summarize
@@ -662,6 +679,7 @@ fn work(
                             .unwrap_or(false)
                     {
                         resumed = agent.state()?;
+                        resumed.restore(&mut session);
                         session.mcp.restore(&resumed.declared);
                         agent.refresh_tools(session.declared_tools());
                     }
@@ -1299,6 +1317,10 @@ impl Controller {
             }
             Action::Mcp(arg) => {
                 self.send(app, Command::Mcp(arg));
+                Ok(())
+            }
+            Action::Goal(arg) => {
+                self.send(app, Command::Goal(arg));
                 Ok(())
             }
             Action::Workers => {
@@ -3072,6 +3094,8 @@ mod tests {
                 provider: "synthetic".into(),
                 model: "what-it-was-using".into(),
             }),
+            conversation: None,
+            goal: None,
         });
         let action = app.agent(event).expect("a switch back to its own model");
         c.perform(&mut app, action);

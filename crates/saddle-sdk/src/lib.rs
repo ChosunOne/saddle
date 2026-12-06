@@ -85,6 +85,10 @@ pub mod question {
     pub use crate::saddle::host::ask::{Choice, Outcome, Question, Reply, Selection, ask};
 }
 
+pub mod goal {
+    pub use crate::saddle::host::goal::{State, Step, done, finish, plan};
+}
+
 pub mod persist {
     pub use crate::saddle::host::persist::{Change, Expectation, apply, get};
     pub fn put(key: &str, value: &[u8]) -> Result<(), String> {

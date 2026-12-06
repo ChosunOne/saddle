@@ -14,6 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::goal::Goal;
 use crate::provider::{Contribution, Item, Part, ToolCall, ToolResult, Usage, reasoning_text};
 
 mod kind {
@@ -22,6 +23,7 @@ mod kind {
     pub const TURN: &str = "turn";
     pub const COMPACTION: &str = "compaction";
     pub const DECLARED: &str = "declared";
+    pub const GOAL: &str = "goal";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -396,6 +398,12 @@ impl Store {
         Ok(())
     }
 
+    pub fn save_goal(&self, session: &str, goal: Option<&Goal>) -> Result<()> {
+        let body = serde_json::json!({ "goal": goal });
+        self.push(session, kind::GOAL, &body.to_string())?;
+        Ok(())
+    }
+
     pub fn compaction(&self, session: &str, summary: &str, kept: usize) -> Result<()> {
         let body = serde_json::json!({ "summary": summary, "kept": kept });
         self.push(session, kind::COMPACTION, &body.to_string())?;
@@ -542,6 +550,7 @@ impl Store {
         let mut usage = Usage::default();
         let mut cost = 0.0;
         let mut declared = Vec::new();
+        let mut goal = None;
         for node in self.branch(session)? {
             match node.kind.as_str() {
                 kind::USAGE => {
@@ -563,6 +572,10 @@ impl Store {
                         }
                     }
                 }
+                kind::GOAL => {
+                    let v: serde_json::Value = serde_json::from_str(&node.body).unwrap_or_default();
+                    goal = serde_json::from_value(v["goal"].clone()).unwrap_or_default();
+                }
                 _ => replay_item(&mut items, &node),
             }
         }
@@ -573,6 +586,7 @@ impl Store {
             usage,
             cost,
             declared,
+            goal,
         })
     }
 
@@ -878,6 +892,7 @@ pub struct Loaded {
     pub usage: Usage,
     pub cost: f64,
     pub declared: Vec<String>,
+    pub goal: Option<Goal>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1073,6 +1088,7 @@ fn import_one(conn: &Connection, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::goal::GoalStep;
     use crate::provider::{Api, Provenance, ToolCall};
     use saddle_cap::Scope;
     use serde_json::json;
@@ -1783,6 +1799,46 @@ mod tests {
             s.load(&id).unwrap().items,
             [Item::User("find me a tool".into())]
         );
+    }
+
+    #[test]
+    fn a_goal_is_on_the_branch_and_a_rewind_past_it_forgets_it() {
+        let s = store();
+        let id = s.begin("p", "m").unwrap();
+        s.append(&id, &Item::User("keep the build green".into()))
+            .unwrap();
+        s.save_goal(&id, Some(&Goal::new("keep the build green")))
+            .unwrap();
+        let mut goal = Goal::new("keep the build green");
+        goal.steps = vec![GoalStep {
+            text: "fix the warning".into(),
+            done: true,
+            note: "it was the unused import".into(),
+        }];
+        goal.follow_ups = 2;
+        s.save_goal(&id, Some(&goal)).unwrap();
+        let loaded = s.load(&id).unwrap().goal.expect("the latest goal wins");
+        assert_eq!(loaded.objective, "keep the build green");
+        assert_eq!(loaded.steps.len(), 1);
+        assert!(loaded.steps[0].done);
+        assert_eq!(loaded.follow_ups, 2);
+        assert_eq!(s.load(&id).unwrap().items.len(), 1, "it is not a message");
+
+        let nodes = entries(&s, &id);
+        let before = s.fork(&id, Some(nodes[0])).unwrap();
+        assert!(
+            s.load(&before).unwrap().goal.is_none(),
+            "the fork was taken before the goal"
+        );
+
+        s.save_goal(&id, None).unwrap();
+        assert!(
+            s.load(&id).unwrap().goal.is_none(),
+            "clearing is a node too"
+        );
+
+        s.rewind(&id, Some(nodes[0])).unwrap();
+        assert!(s.load(&id).unwrap().goal.is_none());
     }
 
     #[test]

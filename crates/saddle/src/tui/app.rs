@@ -140,6 +140,7 @@ pub enum Action {
     SettleWindow,
     Grant(PermissionsChange),
     OpenPermissions,
+    Goal(String),
     OpenTree,
     Rewind { node: Option<i64>, summarize: bool },
     Clone,
@@ -501,6 +502,11 @@ pub const COMMANDS: &[SlashCommand] = &[
         name: "/mcp",
         args: "[restart|disable|enable <server>]",
         about: "the MCP servers: which are configured, which are running, and one's restart or on/off",
+    },
+    SlashCommand {
+        name: "/goal",
+        args: "[text|clear]",
+        about: "pin a long-running goal for the agent, show it, or clear it; it continues across turns while open",
     },
     SlashCommand {
         name: "/tasks",
@@ -1979,6 +1985,7 @@ impl App {
             }
             "/session" => Some(Action::SessionInfo),
             "/mcp" => Some(Action::Mcp(text["/mcp".len()..].trim().to_owned())),
+            "/goal" => Some(Action::Goal(text["/goal".len()..].trim().to_owned())),
             "/tasks" => Some(Action::Tasks(text["/tasks".len()..].trim().to_owned())),
             "/workers" => {
                 self.open_overview();
@@ -2700,6 +2707,8 @@ mod tests {
                 provider: "mock".into(),
                 model: "m".into(),
             }),
+            conversation: None,
+            goal: None,
         }));
         assert_eq!(
             a.agent(AgentEvent::Listed),
@@ -3374,6 +3383,8 @@ mod tests {
             cost: 0.0,
             context: 0,
             model: None,
+            conversation: None,
+            goal: None,
         }));
         assert_eq!(
             a.entries[1..],

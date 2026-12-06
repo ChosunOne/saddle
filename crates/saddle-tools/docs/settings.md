@@ -590,6 +590,24 @@ tree-previous-end = "ctrl+p"
 | `background` | `true` | summarize while the turn carries on instead of stopping it (D78) |
 | `background-fraction` | `0.75` | the share of the window at which that starts |
 
+## goal
+
+`[goal]` is how a person's goal continues across turns (D232). `/goal <text>` pins one to the
+conversation in the TUI and in line mode, `/goal` shows it, and `/goal clear` stops it. The objective
+is the person's words: the agent's `goal` tool can plan steps, mark one done and report the objective
+met, and can never set, replace or clear it. The goal is saved on the conversation's branch, so a
+resume brings it back and a rewind that goes past it forgets it.
+
+| key | default | what it does |
+| --- | --- | --- |
+| `enabled` | `true` | whether an open goal continues the session on its own after a turn ends |
+| `follow-ups` | `8` | how many follow-up turns one goal may take between the person's own messages; the count starts again whenever they write, and `0` turns continuation off |
+
+A follow-up turn starts only when the previous turn called at least one tool, so a reply that asks a
+question or reports a blocker does not spin. `finish`, `/goal clear`, a new goal and a cancelled or
+failed turn all stop it. This spends the session's own model requests and is not a grant, a budget or
+an authority of any kind; `[tool-limits] goal-*` bounds the words and the steps, not the loop.
+
 ## context
 
 `[context]` is the instruction files (D32): the global `AGENTS.md`, then from the workspace root
@@ -765,6 +783,8 @@ most often wants:
 | `ask-bytes`, `ask-options` | one question's words, and how many choices it may offer |
 | `ask-option-bytes`, `ask-preview-bytes`, `ask-reply-bytes` | one choice's label and description, its preview, and the note or typed answer a person may send |
 | `ask-wait-seconds` | how long a question waits for its answer; `0` (the default) waits for the person, however long they take (D197) |
+| `goal-objective-bytes` | how long the person's goal may be, and how long the summary that finishes it may be (D232) |
+| `goal-steps`, `goal-step-bytes` | how many steps one plan may hold, and the size of one step's text or its note |
 
 ## commands
 

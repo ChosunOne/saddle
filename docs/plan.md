@@ -5432,6 +5432,62 @@ advertises a call the engine denies. The bound is the shape D120 already gives a
 `description` — the prompt line a person writes to say what a thing is for — rather than a new
 `[tool-limits]` budget, because it limits one configured sentence and not the work a call may do.
 
+**D232.** A person may pin a goal to one conversation with `/goal <text>`, and the session keeps
+working toward it across turns instead of stopping when the turn that was asked for does. A long task
+given in one prompt is one turn: the model answers, the turn ends, and whatever the conversation
+carried about the objective is either re-stated by the person or left to a compaction summary to
+compress away. Workers (D195) have briefs, but a worker is another conversation; the person talking
+to the lead had no way to say *this is the objective, keep going* and be held to it.
+
+The objective is the person's words and nothing else. `/goal` sets, replaces or clears it; the
+`goal` tool can `plan` the steps toward it, `done` one of them with a line saying what that
+established, and `finish` with a summary of what achieved it, and no action can rewrite the
+objective. This is D64 applied to a directive rather than a skill: the person owns the words, the
+model owns the progress report. A model that may redefine the goal can always narrow it to what it
+already did, which is the one failure the feature exists to prevent. `finish` is a report, not a
+disappearance: the objective stays in the prompt, marked finished, and the person still decides
+whether it is what they asked for.
+
+A goal lives in `Session.goal` while the run is open and in a `goal` node on the conversation's
+branch otherwise, exactly as an MCP declaration does (D109): a resume, a fork or a `/tree` jump
+brings it back, and a rewind that passes the `/goal` command forgets it. The node records the
+objective, the steps with their notes, whether the agent reported it finished and how many follow-up
+turns it has taken. The system prompt carries the goal and its steps at every request, so a
+compaction — which replaces messages, never the prompt — cannot lose them, and an agent that has
+compacted still knows what it is for.
+
+While the goal is open the session continues on its own: after a turn ends answering with the goal
+still open and that turn having called at least one tool, the session starts a follow-up turn. This
+is the machinery D174 already uses for a finished background task, and the same rule applies —
+independent work, then end the turn rather than poll. It stops on `finish`, `/goal clear`, a new
+goal, a cancelled, failed or step-limited turn, and on a turn that called no tool: an agent that
+answered with a question or a blocker has nothing to be nudged about, and continuing it would spend
+requests to repeat the same reply. It runs for the lead only, because a worker's task is its brief,
+and it is off for a Claude Code provider session, whose own loop owns the turn. The bound is
+`[goal] follow-ups` (default 8) per person message: the count starts again whenever the person
+writes, so someone in the conversation renews it and nobody has to remember a number. That is a
+spending setting beside `[compaction]`'s two (D77, D78), not a `[tool-limits]` budget, because it
+bounds turns rather than the work one call may do.
+
+`goal = []` is the delegation: the component imports `saddle:host/goal` and `HostInterface::Goal`
+asks for the `tool` registration grant, exactly as `ask` does (D197), because the operation reaches
+no filesystem, network, transcript or process. The guest owns the schema, the three actions, the
+bounds check and the text returned to the model; the host owns the pinned objective, the branch
+node, the prompt section, the decision and the audit. A progress call is decided as the agent's own
+`tool` action and recorded with the call's decision — `goal-plan`, `goal-done` or `goal-finish` with
+the sizes and hashes of what was sent — plus a `goal-progress` event with the resulting counts, and
+`/goal` records `goal-set` or `goal-clear` from the person with no principal. Sizes and hashes, not
+words, follow D197's question: the goal's text reaches the model by design, but one record shape for
+person-supplied text is easier to keep than two. `[tool-limits]` gains `goal-objective-bytes` (4096),
+`goal-steps` (32) and `goal-step-bytes` (512), and re-planning keeps the completion and note of a
+step whose text is unchanged, so adjusting a plan does not erase what was done.
+
+Alternatives considered. A file in the workspace would put the objective in the tree, where any
+command can write it (D42, D178), and would let the agent's own tools define what it is held to. A
+`goal` tool that sets the objective is the failure above. Continuation with no count is unbounded
+spending with nobody watching, which is why the count is a setting a person can lower to one or zero
+and raise when they want more.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |
@@ -5448,7 +5504,7 @@ advertises a call the engine denies. The bound is the shape D120 already gives a
 | `event-publish` | publishing custom events as the calling plugin | `saddle:host/plugin-events` import | per publication, principal attribution and queue/size budgets |
 | `event-subscribe` | receiving custom events, never harness events | `saddle:plugin/plugin-events` export | registration and every delivery |
 | `context-contribute` | adding notes and diagnostics to the context | `saddle:host/context-contribute` import | policy per call, slot schemas (D26) |
-| `tool` | registering tools the model can call, and asking the person a question | `saddle:plugin/tool` export, `saddle:host/ask` import (D197) | load-time check, catalogue rendering (D26); the person answers or dismisses |
+| `tool` | registering tools the model can call, asking the person a question, and reporting progress on the goal they pinned | `saddle:plugin/tool` export, `saddle:host/ask` and `saddle:host/goal` imports (D197, D232) | load-time check, catalogue rendering (D26); the person answers or dismisses, and the objective stays theirs |
 | `veto` | denying a pending tool call | `saddle:plugin/veto` export | policy per call (D21) |
 | `model-invoke` | spending tokens on the session provider | `saddle:host/model-invoke` import | policy per call, against a budget |
 | `ui` | rendering widgets in the terminal | `saddle:plugin/ui` export, `saddle:host/ui` import | per call, read-only render phase and closed widget vocabulary (D27, D156) |

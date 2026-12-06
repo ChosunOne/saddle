@@ -71,6 +71,8 @@ pub struct UserConfig {
     #[serde(default)]
     pub compaction: CompactionConfig,
     #[serde(default)]
+    pub goal: GoalConfig,
+    #[serde(default)]
     pub providers: BTreeMap<String, ProviderEntry>,
     #[serde(default)]
     pub decisions: DecisionSettings,
@@ -133,6 +135,13 @@ pub struct CompactionConfig {
     pub idle_seconds: Option<u64>,
     pub background: Option<bool>,
     pub background_fraction: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct GoalConfig {
+    pub enabled: Option<bool>,
+    pub follow_ups: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]

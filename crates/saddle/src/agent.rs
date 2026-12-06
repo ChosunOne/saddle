@@ -9,6 +9,7 @@ use crate::skills;
 use crate::tasks;
 use crate::team::Render;
 use saddle_policy::audit;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -39,6 +40,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use crate::cache;
 use crate::compact::{self, Reason};
 use crate::context::ContextFile;
+use crate::goal::{self, Goal, Settings as GoalSettings};
 use crate::mcp;
 use crate::plugins;
 use crate::plugins::HostFailure;
@@ -329,6 +331,15 @@ pub struct Resumed {
     pub cost: f64,
     pub context: u64,
     pub model: Option<store::Model>,
+    pub conversation: Option<String>,
+    pub goal: Option<Goal>,
+}
+
+impl Resumed {
+    pub fn restore(&self, session: &mut Session) {
+        session.conversation = self.conversation.clone();
+        session.goal = self.goal.clone();
+    }
 }
 
 pub struct Rewound {
@@ -375,6 +386,10 @@ pub struct Agent {
     pub cost: f64,
     misses: cache::Watcher,
     background: Option<Background>,
+    goal_settings: GoalSettings,
+    goal_bytes: usize,
+    worked: bool,
+    goal_unsaved: bool,
 }
 
 impl Agent {
@@ -408,7 +423,26 @@ impl Agent {
             cost: 0.0,
             misses: cache::Watcher::default(),
             background: None,
+            goal_settings: GoalSettings::default(),
+            goal_bytes: 0,
+            worked: false,
+            goal_unsaved: false,
         }
+    }
+
+    pub fn set_goal_settings(&mut self, settings: GoalSettings) {
+        self.goal_settings = settings;
+    }
+
+    pub fn goal_command(&mut self, session: &mut Session, arg: &str) -> Result<String> {
+        session.conversation = self.saved.clone();
+        let reply = goal::person(session, &self.goal_settings, arg)?;
+        self.goal_unsaved = session.conversation.is_none() && session.goal.is_some();
+        self.goal_bytes = session
+            .goal
+            .as_ref()
+            .map_or(0, |goal| goal::section(goal, &self.goal_settings).len());
+        Ok(reply)
     }
 
     pub fn open_worker(
@@ -425,6 +459,7 @@ impl Agent {
             self.lead = Some(self.saved.clone());
         }
         let resumed = self.resume(&id)?;
+        resumed.restore(session);
         session.mcp.restore(&resumed.declared);
         self.refresh_tools(session.declared_tools());
         ui.note(&format!(
@@ -440,9 +475,14 @@ impl Agent {
         match lead {
             Some(id) => {
                 let resumed = self.resume(&id)?;
+                resumed.restore(session);
                 session.mcp.restore(&resumed.declared);
             }
-            None => self.clear(),
+            None => {
+                self.clear();
+                session.conversation = None;
+                session.goal = None;
+            }
         }
         self.refresh_tools(session.declared_tools());
         ui.note("back in your own conversation; the workers are still running");
@@ -537,6 +577,7 @@ impl Agent {
         let added: usize = self.items[since..].iter().map(compact::chars).sum();
         if self.context_tokens == 0 {
             let fixed = self.system.len()
+                + self.goal_bytes
                 + self
                     .tools
                     .iter()
@@ -1083,6 +1124,8 @@ impl Agent {
             cost: loaded.cost,
             context,
             model: store.model_of(id)?,
+            conversation: Some(id.to_owned()),
+            goal: loaded.goal,
         })
     }
 
@@ -1285,6 +1328,8 @@ impl Agent {
             cost: loaded.cost,
             context: self.context_estimate(),
             model: store.model_of(&id)?,
+            conversation: Some(id.clone()),
+            goal: loaded.goal,
         };
         Ok(Rewound {
             resumed,
@@ -1293,12 +1338,12 @@ impl Agent {
     }
 
     pub fn state(&mut self) -> Result<Resumed> {
-        let (usage, declared) = match (&self.store, &self.saved) {
+        let (usage, declared, goal) = match (&self.store, &self.saved) {
             (Some(store), Some(id)) => {
                 let loaded = store.load(id)?;
-                (loaded.usage, loaded.declared)
+                (loaded.usage, loaded.declared, loaded.goal)
             }
-            _ => (Usage::default(), Vec::new()),
+            _ => (Usage::default(), Vec::new(), None),
         };
         Ok(Resumed {
             items: self.items.clone(),
@@ -1307,6 +1352,8 @@ impl Agent {
             cost: self.cost,
             context: self.context_estimate(),
             model: self.saved_model(),
+            conversation: self.saved.clone(),
+            goal,
         })
     }
 
@@ -1430,12 +1477,51 @@ impl Agent {
         session: &mut Session,
         ui: &mut dyn Ui,
     ) -> Result<Option<End>> {
-        if self.provider.is_none()
-            || self.uses_claude_code()
-            || !(tasks::pending(session)? || session.team.pending())
-        {
+        if self.provider.is_none() || self.uses_claude_code() {
             return Ok(None);
         }
+        if tasks::pending(session)? || session.team.pending() {
+            return self.turn_with_prompt(session, None, ui).map(Some);
+        }
+        self.goal_turn(session, ui)
+    }
+
+    pub fn background_ready(&self, session: &Session) -> bool {
+        self.provider.is_some()
+            && !self.uses_claude_code()
+            && (session.tasks.pending()
+                || session.team.pending()
+                || self.goal_continuation_due(session))
+    }
+
+    fn goal_continuation_due(&self, session: &Session) -> bool {
+        self.worked
+            && self.goal_settings.enabled
+            && session.team_label == "lead"
+            && session
+                .goal
+                .as_ref()
+                .is_some_and(|goal| goal.open() && goal.follow_ups < self.goal_settings.follow_ups)
+    }
+
+    fn goal_turn(&mut self, session: &mut Session, ui: &mut dyn Ui) -> Result<Option<End>> {
+        if !self.goal_continuation_due(session) {
+            return Ok(None);
+        }
+        let Some(mut goal) = session.goal.clone() else {
+            return Ok(None);
+        };
+        goal.follow_ups += 1;
+        session.conversation = self.saved.clone();
+        session.goal = Some(goal.clone());
+        goal::save(session, Some(&goal))?;
+        ui.note(&format!(
+            "the goal is still open (follow-up {}): {} of {} steps done",
+            goal.follow_ups,
+            goal.done(),
+            goal.steps.len()
+        ));
+        self.record(Item::User(goal.note()), ui);
         self.turn_with_prompt(session, None, ui).map(Some)
     }
 
@@ -1472,6 +1558,8 @@ impl Agent {
         prompt: Option<&str>,
         ui: &mut dyn Ui,
     ) -> Result<End> {
+        session.conversation = self.saved.clone();
+        self.worked = false;
         session
             .extensions
             .begin(&self.items, self.provider.as_ref().map(Provider::twin));
@@ -1485,6 +1573,7 @@ impl Agent {
         }
         let result = (|| {
             let end = self.turn_inner(session, prompt, ui)?;
+            self.worked &= matches!(end, End::Answered);
             if self.provider.is_some() {
                 self.turn_hook(
                     session,
@@ -1497,6 +1586,7 @@ impl Agent {
         })();
         session.extensions.active = false;
         if result.is_err() {
+            self.worked = false;
             session.extensions.pending.clear();
         }
         result
@@ -1579,7 +1669,15 @@ impl Agent {
             return Ok(End::Failed);
         }
         self.start_turn(session, ui);
+        session.conversation = self.saved.clone();
+        if self.goal_unsaved {
+            if let Some(goal) = session.goal.clone() {
+                goal::save(session, Some(&goal))?;
+            }
+            self.goal_unsaved = false;
+        }
         if let Some(prompt) = prompt {
+            goal::renew(session)?;
             let (prompt, images) = self.attach(session, prompt, ui)?;
             let hook_prompt = json!({"prompt":prompt});
             if images.is_empty() {
@@ -1654,8 +1752,17 @@ impl Agent {
                 Some((items, _)) => items,
                 None => &self.items,
             };
+            let goal_section = session
+                .goal
+                .as_ref()
+                .map(|goal| goal::section(goal, &self.goal_settings));
+            self.goal_bytes = goal_section.as_ref().map_or(0, String::len);
+            let system = match &goal_section {
+                Some(section) => Cow::Owned(format!("{}{section}", self.system)),
+                None => Cow::Borrowed(self.system.as_str()),
+            };
             let conv = Conversation {
-                system: &self.system,
+                system: system.as_ref(),
                 tools: &self.tools,
                 items,
                 session: self.saved.as_deref().unwrap_or_default(),
@@ -1763,6 +1870,7 @@ impl Agent {
                                 _ => None,
                             };
                         }
+                        self.worked = true;
                         let out = run_call(session, call, ui);
                         session.query_snapshot = None;
                         session.query_conversation = None;
@@ -1890,7 +1998,14 @@ impl Agent {
             "command": format!("/proc/{}/exe", process::id()),
             "args": ["__claude_mcp", path]
         }}});
-        let system = self.system.clone();
+        let system = match session.goal.as_ref() {
+            Some(goal) => format!(
+                "{}{}",
+                self.system,
+                goal::section(goal, &self.goal_settings)
+            ),
+            None => self.system.clone(),
+        };
         let turn_limit = self.max_steps.unwrap_or(20);
         if turn_limit == 0 {
             return Ok(End::StepLimit);
@@ -2847,6 +2962,93 @@ mod tests {
         assert_eq!(s.idle_fraction, 0.3);
         assert_eq!(s.background_fraction, 0.8);
         assert!(s.idle && s.background);
+    }
+
+    fn goal_session() -> (tempfile::TempDir, tempfile::TempDir, Session) {
+        let workspace = tempfile::tempdir().unwrap();
+        let xdg = tempfile::tempdir().unwrap();
+        unsafe {
+            env::set_var("XDG_CONFIG_HOME", xdg.path().join("config"));
+            env::set_var("XDG_STATE_HOME", xdg.path().join("state"));
+            env::set_var("HOME", xdg.path().join("home"));
+        }
+        let session = Session::open_with(workspace.path(), None, &Overrides::default()).unwrap();
+        (workspace, xdg, session)
+    }
+
+    fn goal_agent() -> Agent {
+        Agent::new(
+            None,
+            String::new(),
+            String::new(),
+            Vec::new(),
+            None,
+            None,
+            compact::Settings::default(),
+        )
+    }
+
+    #[test]
+    fn a_goal_is_continued_only_after_work_while_it_is_open_and_within_budget() {
+        let (_ws, _xdg, mut session) = goal_session();
+        let mut agent = goal_agent();
+        session.goal = Some(Goal::new("ship the retry-mode change"));
+        assert!(
+            !agent.goal_continuation_due(&session),
+            "nothing was done yet"
+        );
+        agent.worked = true;
+        assert!(agent.goal_continuation_due(&session));
+        session.goal.as_mut().unwrap().finished = true;
+        assert!(
+            !agent.goal_continuation_due(&session),
+            "a finished goal stops"
+        );
+        session.goal = Some(Goal::new("ship it"));
+        session.goal.as_mut().unwrap().follow_ups = agent.goal_settings.follow_ups;
+        assert!(
+            !agent.goal_continuation_due(&session),
+            "the budget is spent"
+        );
+        session.goal.as_mut().unwrap().follow_ups = 0;
+        session.team_label = "worker".into();
+        assert!(
+            !agent.goal_continuation_due(&session),
+            "a worker has its brief"
+        );
+        session.team_label = "lead".into();
+        agent.set_goal_settings(GoalSettings {
+            enabled: false,
+            ..GoalSettings::default()
+        });
+        assert!(
+            !agent.goal_continuation_due(&session),
+            "the setting turns it off"
+        );
+        session.close().unwrap();
+    }
+
+    #[test]
+    fn a_continuation_turn_counts_itself_and_records_why_it_started() {
+        let (_ws, _xdg, mut session) = goal_session();
+        let mut agent = goal_agent();
+        let mut ui = Recording::default();
+        session.goal = Some(Goal::new("ship the retry-mode change"));
+        assert!(
+            agent.goal_turn(&mut session, &mut ui).unwrap().is_none(),
+            "no work happened, so nothing nags the model"
+        );
+        assert_eq!(session.goal.as_ref().unwrap().follow_ups, 0);
+        agent.worked = true;
+        let end = agent.goal_turn(&mut session, &mut ui).unwrap();
+        assert!(end.is_some(), "the turn ran");
+        assert_eq!(session.goal.as_ref().unwrap().follow_ups, 1);
+        let Item::User(note) = agent.items.last().expect("the reason is recorded") else {
+            panic!("a goal continuation is an ordinary user item");
+        };
+        assert!(note.starts_with("[saddle goal]"), "{note}");
+        assert!(note.contains("follow-up 1"), "{note}");
+        session.close().unwrap();
     }
 
     #[derive(Default)]

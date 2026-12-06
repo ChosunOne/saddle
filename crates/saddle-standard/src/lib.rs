@@ -33,5 +33,6 @@ session_query = ["transcript-read"]
 config_help = []
 plugin_help = []
 ask = []
+goal = []
 saddle_check = []
 "#;

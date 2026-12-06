@@ -270,6 +270,11 @@ fn every_shipped_tool_accepts_the_optional_host_timeout_without_guest_schema_cha
             serde_json::json!({"question":"which one?", "options":[{"label":"this"}]}),
             false,
         ),
+        (
+            "goal",
+            serde_json::json!({"action":"plan", "steps":["read the retry code"]}),
+            false,
+        ),
     ] {
         input["timeout_secs"] = serde_json::json!(5);
         let (ok, text) = env.tool(name, input);
@@ -484,6 +489,34 @@ fn existing_configs_need_explicit_standard_profiles_and_omitted_scopes_never_inh
     doc.insert("standard-tools".into(), profiles.into());
     fs::write(env.policy_path(), toml::to_string(&doc).unwrap()).unwrap();
     assert!(env.tool("read", serde_json::json!({"path":"README"})).0);
+}
+
+#[test]
+fn goal_refuses_invention_and_says_only_the_person_sets_one() {
+    let env = ready();
+    let (ok, text) = env.tool(
+        "goal",
+        serde_json::json!({"action":"plan", "steps":["a step"]}),
+    );
+    assert!(!ok, "{text}");
+    assert!(text.contains("No goal is pinned"), "{text}");
+    assert!(text.contains("`/goal <text>`"), "{text}");
+
+    let (ok, text) = env.tool("goal", serde_json::json!({"action":"plan", "steps":[]}));
+    assert!(!ok && text.contains("between 1"), "{text}");
+
+    let (ok, text) = env.tool(
+        "goal",
+        serde_json::json!({"action":"done", "step":1, "summary":"no"}),
+    );
+    assert!(
+        !ok && text.contains("does not belong to action done"),
+        "{text}"
+    );
+
+    let audit = env.audit();
+    assert!(audit.contains("goal-plan"), "{audit}");
+    assert!(!audit.contains("read the retry code"), "{audit}");
 }
 
 #[test]

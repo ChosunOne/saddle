@@ -23,6 +23,7 @@ mod diagnostics;
 mod execution;
 mod file_read;
 mod fs_access;
+mod goal;
 mod ignore;
 mod mcp;
 mod net;
@@ -468,6 +469,7 @@ fn run_agent(
         compact::Settings::from_config(&user.compaction),
     );
     agent.set_context(context.clone());
+    agent.set_goal_settings(goal::Settings::from_config(&user.goal));
     agent.set_initial_name(args.name);
 
     if interactive {
@@ -487,6 +489,7 @@ fn run_agent(
     };
     if let Some(path) = &latest {
         let saved = agent.resume(path)?;
+        saved.restore(&mut session);
         session.mcp.restore(&saved.declared);
         agent.refresh_tools(session.declared_tools());
         out.info(&format!(
@@ -567,7 +570,7 @@ fn converse(
         let line = match input.recv_timeout(Duration::from_millis(50)) {
             Ok(line) => line?,
             Err(RecvTimeoutError::Timeout) => {
-                if tasks::pending(session)? || session.team.pending() {
+                if agent.background_ready(session) {
                     cancel::reset();
                     let _sigint = cancel::SigintGuard::install();
                     if let Some(end) = agent.background_turn(session, out)? {
@@ -608,7 +611,7 @@ fn wake_turns(
             }
             thread::sleep(Duration::from_millis(50));
         }
-        if !(tasks::pending(session)? || session.team.pending()) {
+        if !agent.background_ready(session) {
             return Ok(last);
         }
         cancel::reset();
@@ -649,6 +652,13 @@ fn line_turn(
                 Ok(note) => out.info(&note),
                 Err(error) if error.is::<HostFailure>() => return Err(error),
                 Err(error) => out.info(&format!("{error:#}")),
+            }
+            End::Answered
+        } else if text == "/goal" || text.starts_with("/goal ") {
+            let arg = text["/goal".len()..].trim();
+            match agent.goal_command(session, arg) {
+                Ok(note) => out.info(&note),
+                Err(error) => out.info(&format!("the goal was not changed: {error:#}")),
             }
             End::Answered
         } else if text == "/profile" || text.starts_with("/profile ") {

@@ -5,6 +5,7 @@ pub mod config_help;
 pub mod decide;
 mod diff;
 pub mod fetch;
+pub mod goal;
 mod guest;
 pub mod listing;
 pub mod mutation;

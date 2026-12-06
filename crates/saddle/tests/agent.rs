@@ -938,6 +938,78 @@ fn records(log: &Path) -> Vec<Value> {
         .collect()
 }
 
+#[test]
+fn a_pinned_goal_carries_the_work_into_a_follow_up_turn_and_finishes_it() {
+    let api = Api::Anthropic;
+    let (base, seen) = serve_dynamic(4, move |index, _body| match index {
+        0 => sse_response(&api.reply(
+            "Planning.",
+            &[(
+                "g1",
+                "goal",
+                json!({"action":"plan", "steps":["run the build"]}),
+            )],
+        )),
+        1 => sse_response(&api.reply("Planned; the build still has to run.", &[])),
+        2 => sse_response(&api.reply(
+            "Finished.",
+            &[(
+                "g2",
+                "goal",
+                json!({"action":"finish", "summary":"the build is green"}),
+            )],
+        )),
+        _ => sse_response(&api.reply("All done.", &[])),
+    });
+    let env = Env::new(api, &base);
+    let mut child = env
+        .command(&[])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin
+            .write_all(b"/goal keep the build green\nkeep the build green\n")
+            .unwrap();
+        stdin.flush().unwrap();
+        thread::sleep(Duration::from_millis(2_000));
+    }
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("the goal is still open (follow-up 1)"),
+        "{stderr}"
+    );
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4, "two turns of two requests");
+    let first = seen[0].body.to_string();
+    assert!(first.contains("GOAL: keep the build green"), "{first}");
+    let continuation = seen[2].body.to_string();
+    assert!(
+        continuation.contains("[saddle goal]"),
+        "the follow-up says why it started: {continuation}"
+    );
+    assert!(continuation.contains("run the build"), "{continuation}");
+
+    let db = env.xdg.path().join("state/saddle/sessions.db");
+    let conn = Connection::open(db).unwrap();
+    let body: String = conn
+        .query_row(
+            "SELECT body FROM nodes WHERE kind = 'goal' ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(body.contains("\"finished\":true"), "{body}");
+    assert!(body.contains("the build is green"), "{body}");
+}
+
 fn tool_loop(api: Api) {
     let calls = [
         (
@@ -1010,6 +1082,7 @@ fn tool_loop(api: Api) {
             "config_help",
             "edit",
             "find",
+            "goal",
             "grep",
             "ls",
             "patch",

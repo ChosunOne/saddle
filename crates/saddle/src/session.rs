@@ -3,6 +3,7 @@ use crate::config::ContextConfig;
 use crate::config::Overrides;
 use crate::config::SkillsConfig;
 use crate::config::ToolPath;
+use crate::goal::Goal;
 use crate::mcp::Exposure;
 use crate::mcp::McpTable;
 use crate::mcp::registry::Registry;
@@ -703,6 +704,8 @@ pub struct Session {
     pub cancel: Arc<AtomicBool>,
     pub net_in_flight: InFlight,
     pub questions: Option<Box<dyn Questioner>>,
+    pub goal: Option<Goal>,
+    pub conversation: Option<String>,
 }
 
 impl Session {
@@ -785,6 +788,8 @@ impl Session {
             cancel: Arc::new(AtomicBool::new(false)),
             net_in_flight: InFlight::default(),
             questions: None,
+            goal: None,
+            conversation: None,
         };
         session.tool_roots = configured_tool_roots(&session.setup);
         session.reload_skills()?;
@@ -839,6 +844,8 @@ impl Session {
             cancel: Arc::new(AtomicBool::new(false)),
             net_in_flight: self.net_in_flight.clone(),
             questions: None,
+            goal: None,
+            conversation: None,
         };
         session.tool_roots = configured_tool_roots(&session.setup);
         session.load_plugins()?;

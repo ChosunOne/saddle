@@ -10,6 +10,7 @@ world read-tool {
     import workers;
     import ui;
     import ask;
+    import goal;
     import diagnostics;
     import saddle:widgets/types@0.1.0;
     import plugin-events;

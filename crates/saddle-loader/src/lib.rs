@@ -38,6 +38,7 @@ use saddle_wit::saddle::host::fs_preimage::{self, Host as PreimageHost};
 use saddle_wit::saddle::host::fs_read::{self, Failure, Host, Path};
 use saddle_wit::saddle::host::fs_read_range::{self, Chunk, Host as RangeHost};
 use saddle_wit::saddle::host::fs_write::{self, Change, Expectation, Host as WriteHost};
+use saddle_wit::saddle::host::goal::{self, Host as GoalHost, State as GoalState};
 use saddle_wit::saddle::host::http::{
     self, Host as HttpHost, Request as HttpRequest, Response as HttpResponse,
 };
@@ -173,6 +174,12 @@ pub enum TaskOperation {
     Wake(String, bool),
 }
 
+pub enum GoalUpdate {
+    Plan(Vec<String>),
+    Done { step: u32, note: String },
+    Finish(String),
+}
+
 pub enum Service {
     Contribute(Contribution),
     PersistGet(String),
@@ -288,6 +295,13 @@ pub trait HostServices: Send + 'static {
         _allowance: Option<Duration>,
     ) -> anyhow::Result<Result<AskOutcome, String>> {
         Ok(Err("host does not implement questions".into()))
+    }
+    fn goal(
+        &mut self,
+        _call: &Invocation,
+        _update: GoalUpdate,
+    ) -> anyhow::Result<Result<Option<GoalState>, String>> {
+        Ok(Err("host does not implement goals".into()))
     }
     fn check(&mut self, _invocation: &Invocation) -> anyhow::Result<Result<String, String>> {
         Ok(Err("host does not implement diagnostics".into()))
@@ -587,6 +601,63 @@ impl<H: HostServices> AskHost for State<H> {
                 ));
             }
             self.host_question(|host, call, allowance| host.ask(call, question, allowance))
+        })
+    }
+}
+
+impl<H: HostServices> GoalHost for State<H> {
+    fn plan(
+        &mut self,
+        steps: Vec<String>,
+    ) -> Result<Result<Option<GoalState>, String>, wasmtime::Error> {
+        trap_body(|| {
+            if steps.is_empty()
+                || steps.len() > budgets::goal_steps()
+                || steps
+                    .iter()
+                    .any(|step| step.trim().is_empty() || step.len() > budgets::goal_step_bytes())
+            {
+                return Ok(Err(
+                    "the steps are empty, too many, or longer than the configured limit".into(),
+                ));
+            }
+            self.host_wait(
+                Duration::from_secs(budgets::host_wait_seconds() as u64),
+                |host, call, _| host.goal(call, GoalUpdate::Plan(steps)),
+            )
+        })
+    }
+
+    fn done(
+        &mut self,
+        step: u32,
+        note: String,
+    ) -> Result<Result<Option<GoalState>, String>, wasmtime::Error> {
+        trap_body(|| {
+            if note.len() > budgets::goal_step_bytes() {
+                return Ok(Err("the note exceeds the configured limit".into()));
+            }
+            self.host_wait(
+                Duration::from_secs(budgets::host_wait_seconds() as u64),
+                |host, call, _| host.goal(call, GoalUpdate::Done { step, note }),
+            )
+        })
+    }
+
+    fn finish(
+        &mut self,
+        summary: String,
+    ) -> Result<Result<Option<GoalState>, String>, wasmtime::Error> {
+        trap_body(|| {
+            if summary.trim().is_empty() || summary.len() > budgets::goal_objective_bytes() {
+                return Ok(Err(
+                    "the summary is empty or longer than the configured limit".into(),
+                ));
+            }
+            self.host_wait(
+                Duration::from_secs(budgets::host_wait_seconds() as u64),
+                |host, call, _| host.goal(call, GoalUpdate::Finish(summary)),
+            )
         })
     }
 }
@@ -1515,6 +1586,7 @@ fn bind_host<H: HostServices>(
         }
         HostInterface::Ui => ui::add_to_linker::<_, HasSelf<_>>(linker, |state| state),
         HostInterface::Ask => ask::add_to_linker::<_, HasSelf<_>>(linker, |state| state),
+        HostInterface::Goal => goal::add_to_linker::<_, HasSelf<_>>(linker, |state| state),
         HostInterface::Diagnostics => {
             diagnostics::add_to_linker::<_, HasSelf<_>>(linker, |state| state)
         }

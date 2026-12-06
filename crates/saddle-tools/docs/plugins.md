@@ -2,11 +2,11 @@
 
 Saddle's ordinary tools run shipped WASI components (D146–D147). `config_help` returns the reference
 compiled from `docs/settings.md` (D171), `plugin_help` returns this guide compiled from this file
-(D204), `saddle_check` reports local diagnostics for the current session (D202), and `ask` puts a
-question to the person in front of the session (D197). All four are selected without delegating
-operation scopes. There is no native fallback or
-native/plugin implementation picker, and `tool_search` is the one name that remains a host MCP
-catalogue operation. Filesystem effects, path resolution, permissions, audit, sandbox execution,
+(D204), `saddle_check` reports local diagnostics for the current session (D202), `ask` puts a
+question to the person in front of the session (D197), and `goal` reports progress on the goal the
+person pinned with `/goal` (D232). All five are selected without delegating operation scopes. There
+is no native fallback or native/plugin implementation picker, and `tool_search` is the one name that
+remains a host MCP catalogue operation. Filesystem effects, path resolution, permissions, audit, sandbox execution,
 HTTP/credentials and branch-only transcript SQL remain privileged core services. Guests own schemas,
 workflows, parsing, matching/traversal, pagination, minimal diffs and presentation.
 
@@ -50,6 +50,7 @@ config_help = []                 # the reference: nothing to delegate
 plugin_help = []                 # this guide: nothing to delegate
 saddle_check = []                # local live-session diagnostics: nothing to delegate
 ask = []                         # a question to the person: nothing to delegate (D197)
+goal = []                        # progress on the person's goal: nothing to delegate (D232)
 ```
 
 Presence authorizes registration of that fixed shipped component only. Each listed operation scope
@@ -377,6 +378,17 @@ steer publication through a swapped symlink or multiply-linked inode outside its
   is the person's, bounded by nothing unless `ask-wait-seconds` says so, and a model-set `timeout_secs`
   still bounds the whole call. The record keeps the question's and the answer's size and hash, never
   its words (D197).
+- **goal:** progress on the goal the person pinned to this conversation with `/goal`, which is
+  their own words and which no tool can set, replace or clear. The objective and its steps are shown
+  in the system prompt on every request, so a compaction cannot lose them; `plan` records or
+  replaces the steps (a step whose text is unchanged keeps its completion and note), `done` marks one
+  finished with a one-line note, and `finish` reports the objective met and stops the follow-up loop.
+  While the goal is open the session continues with a follow-up turn after one of the agent's ends
+  having done work, up to `[goal] follow-ups` (D232); this is the session spending its own requests, not
+  a grant, and a turn that calls no tool is not continued. The guest owns the schema, the bounds and
+  the text returned to the model; the host owns the pinned objective, the branch record, the prompt
+  section and the audit. The record keeps the objective's and the steps' sizes and hashes, never their
+  words.
 - **session_query:** read-only SQL over one conversation's branch snapshot, including pre-compaction
   messages, request usage and prose reasoning, with a `sessions` view naming the conversations of this
   workspace. No saved-database handle, writes or arbitrary SQL functions. Parent and delegate both
@@ -783,6 +795,9 @@ ask-option-bytes = 512
 ask-preview-bytes = 8192
 ask-reply-bytes = 4096
 ask-wait-seconds = 0
+goal-objective-bytes = 4096
+goal-steps = 32
+goal-step-bytes = 512
 metadata-bytes = 65536
 path-bytes = 4096
 directory-name-bytes = 1024
