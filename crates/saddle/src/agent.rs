@@ -2152,6 +2152,27 @@ pub fn grants_section(session: &Session) -> String {
             let _ = writeln!(s, "  {line}");
         }
     }
+    let described: Vec<_> = session
+        .setup
+        .launch_profiles
+        .iter()
+        .filter(|(name, _)| session.setup.granted_launch_profiles.contains(*name))
+        .filter_map(|(name, profile)| {
+            profile
+                .description
+                .as_deref()
+                .map(|description| format!("  {name} — {description}"))
+        })
+        .collect();
+    if !described.is_empty() {
+        s.push_str(
+            "\nThe launch profiles your run-binary grant names, described by the person who \
+             configured them:\n",
+        );
+        for line in described {
+            let _ = writeln!(s, "{line}");
+        }
+    }
     if !session.setup.standard_tools.is_empty() {
         s.push_str("\nStandard tools delegate only the following scopes from those grants (absent entries/scopes are not inherited):\n");
         for (name, scopes) in &session.setup.standard_tools {

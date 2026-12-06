@@ -4127,6 +4127,47 @@ fn the_prompt_and_tool_descriptions_explain_policy_checked_command_networking() 
 }
 
 #[test]
+fn the_prompt_describes_the_granted_launch_profiles_and_no_others() {
+    let (base, seen) = serve(vec![sse_response(&openai_sse("ok", &[]))]);
+    let env = Env::new(Api::Openai, &base);
+    let config_path = env.xdg.path().join("config/saddle/config.toml");
+    let mut config = fs::read_to_string(&config_path).unwrap();
+    config.push_str(
+        "\n[launch-profiles.gh]\nexecutable = \"/usr/bin/gh\"\n\
+         description = \"GitHub CLI for this repository's issues\"\n\
+         [launch-profiles.sim]\nexecutable = \"/usr/bin/true\"\n\
+         [launch-profiles.elsewhere]\nexecutable = \"/usr/bin/cat\"\n\
+         description = \"a profile no grant names\"\n",
+    );
+    fs::write(&config_path, config).unwrap();
+    env.write_override("\n[agent]\nrun-binary = [{ profile = \"gh\" }, { profile = \"sim\" }]\n");
+    let out = env.saddle(&["run", "hi"]);
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let system = seen.lock().unwrap()[0].body["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        system.contains("The launch profiles your run-binary grant names"),
+        "{system}"
+    );
+    assert!(
+        system.contains("gh — GitHub CLI for this repository's issues"),
+        "{system}"
+    );
+    assert!(
+        !system.contains("a profile no grant names"),
+        "an ungranted profile is described: {system}"
+    );
+    assert!(
+        !system.contains("\n  sim —"),
+        "a profile with no description is listed twice: {system}"
+    );
+    assert!(system.contains("agent.run-binary[0]"), "{system}");
+}
+
+#[test]
 fn the_prompt_names_the_servers_and_says_whose_words_a_result_is() {
     let (base, seen) = serve(vec![sse_response(&openai_sse("ok", &[]))]);
     let env = Env::new(Api::Openai, &base);

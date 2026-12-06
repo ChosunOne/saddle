@@ -14,6 +14,8 @@ use serde::Deserialize;
 use super::sandbox_overrides::resolve_missing;
 use crate::provider::CLAUDE_CODE;
 
+const MAX_DESCRIPTION: usize = 200;
+
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 enum Execution {
@@ -28,6 +30,7 @@ pub type Definitions = BTreeMap<String, Definition>;
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Definition {
     executable: Option<String>,
+    description: Option<String>,
     execution: Option<Execution>,
     read: Option<Vec<String>>,
     write: Option<Vec<String>>,
@@ -58,6 +61,12 @@ impl Definition {
         }
 
         replace(&mut self.execution, fields.execution, "execution", source);
+        replace(
+            &mut self.description,
+            fields.description,
+            "description",
+            source,
+        );
         replace(&mut self.read, fields.read, "read", source);
         replace(&mut self.write, fields.write, "write", source);
         replace(
@@ -111,6 +120,7 @@ impl Definition {
 #[derive(Debug)]
 pub struct Resolved {
     pub executable: PathBuf,
+    pub description: Option<String>,
     pub host_execution: bool,
     pub read: Vec<PathBuf>,
     pub write: Vec<PathBuf>,
@@ -226,6 +236,9 @@ pub fn resolve(
                 name,
                 Resolved {
                     executable,
+                    description: definition
+                        .description
+                        .map(|description| description.trim().to_owned()),
                     host_execution,
                     read,
                     write,
@@ -282,6 +295,9 @@ fn validate(name: &str, fields: &Definition) -> Result<()> {
     if !valid_launch_profile_name(name) {
         bail!("invalid launch profile name {name:?}: use 1-64 letters, digits, `-` or `_`");
     }
+    if let Some(description) = &fields.description {
+        validate_description(name, description)?;
+    }
     for host in fields.net.iter().flatten() {
         if !matches!(HostPattern::parse(host), Ok(HostPattern::Exact(_))) {
             bail!(
@@ -312,6 +328,20 @@ fn validate(name: &str, fields: &Definition) -> Result<()> {
         .chain(fields.unix_listen.iter().flatten())
     {
         expand(path).with_context(|| format!("launch-profiles.{name}"))?;
+    }
+    Ok(())
+}
+
+fn validate_description(name: &str, description: &str) -> Result<()> {
+    let description = description.trim();
+    if description.is_empty() {
+        bail!("launch-profiles.{name}.description must not be empty");
+    }
+    if description.chars().count() > MAX_DESCRIPTION {
+        bail!("launch-profiles.{name}.description is longer than {MAX_DESCRIPTION} characters");
+    }
+    if description.chars().any(char::is_control) {
+        bail!("launch-profiles.{name}.description must be one line without control characters");
     }
     Ok(())
 }
@@ -418,12 +448,75 @@ impl Baselines {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{Baselines, resolve};
+    use super::{Baselines, MAX_DESCRIPTION, resolve};
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
     use std::slice::from_ref;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_description_inherits_and_the_workspace_may_replace_it() {
+        let temp = tempdir().unwrap();
+        let executable = temp.path().join("program");
+        let base =
+            format!("[demo]\nexecutable = {executable:?}\ndescription = '  the demo tool  '\n");
+        let profiles = |overlay: &str| {
+            resolve(
+                toml::from_str(&base).unwrap(),
+                toml::from_str(overlay).unwrap(),
+                &[],
+            )
+            .unwrap()
+        };
+        let inherited = profiles("[demo]\ntimeout-secs = 5\n");
+        assert_eq!(
+            inherited["demo"].description.as_deref(),
+            Some("the demo tool")
+        );
+        assert_eq!(inherited["demo"].workspace_fields, ["timeout-secs"]);
+        let replaced = profiles("[demo]\ndescription = 'this directory only'\n");
+        assert_eq!(
+            replaced["demo"].description.as_deref(),
+            Some("this directory only")
+        );
+        assert_eq!(replaced["demo"].workspace_fields, ["description"]);
+    }
+
+    #[test]
+    fn a_description_is_one_short_line_of_text() {
+        let temp = tempdir().unwrap();
+        let executable = temp.path().join("program");
+        let base = format!("[demo]\nexecutable = {executable:?}\n");
+        let resolve_with = |written: &str| {
+            resolve(
+                toml::from_str(&base).unwrap(),
+                toml::from_str(&format!("[demo]\ndescription = {written}\n")).unwrap(),
+                &[],
+            )
+        };
+        for (written, expected) in [
+            (r#""""#, "must not be empty"),
+            (r#""   ""#, "must not be empty"),
+            (r#""one\ntwo""#, "one line without control characters"),
+            (r#""one\ttwo""#, "one line without control characters"),
+        ] {
+            let error = resolve_with(written).unwrap_err().to_string();
+            assert!(error.contains(expected), "{written}: {error}");
+        }
+        let long = "x".repeat(MAX_DESCRIPTION + 1);
+        let error = resolve_with(&format!("\"{long}\""))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("longer than 200 characters"), "{error}");
+        let exact = "x".repeat(MAX_DESCRIPTION);
+        assert_eq!(
+            resolve_with(&format!("\"{exact}\"")).unwrap()["demo"]
+                .description
+                .as_deref(),
+            Some(exact.as_str())
+        );
+    }
 
     #[test]
     fn workspace_fields_include_explicit_false_and_empty_replacements() {

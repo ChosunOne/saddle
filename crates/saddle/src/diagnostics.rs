@@ -110,7 +110,12 @@ pub fn report(session: &Session) -> String {
             } else {
                 ""
             };
-            let _ = writeln!(out, "  {name}: {access}{mode}");
+            let described = profile
+                .description
+                .as_deref()
+                .map(|description| format!(" · {description}"))
+                .unwrap_or_default();
+            let _ = writeln!(out, "  {name}: {access}{mode}{described}");
         }
     }
     let _ = writeln!(out, "tool limits (resource budgets, not grants)");

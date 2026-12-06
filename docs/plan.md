@@ -5415,6 +5415,23 @@ are callable without a search, which the `loaded` set alone denied — a bug the
 hid. A deferred tool is still uncallable until a search declares it, because a name the model cannot
 see comes with no schema, and calling it would be a second way in.
 
+**D231.** A launch profile may carry a `description`, and the agent is shown it beside that
+profile's name in the list of profiles its `run-binary` grant names. The grant line gives a model
+the name and nothing else, while the executable, the sandbox claims and the intent behind them live
+in configuration it never reads (D184); a person therefore had to explain in the conversation which
+of several profiles to reach for, and that explanation did not survive a compaction or reach a
+worker. The description is one line of at most 200 characters without control characters, must not
+be empty, and is inherited or replaced field by field in the protected workspace file exactly as
+`timeout-secs` is (D158), so a directory can describe what its own profile is for; `saddle check`
+prints it and names it among the workspace fields. `run_binary`'s own tool description points at
+the grants for the names and their descriptions.
+
+It is presentation and decides nothing: no decision, audit record or sandbox spec reads the field,
+and a profile the grant does not name is not described to the agent, since naming one only
+advertises a call the engine denies. The bound is the shape D120 already gives an MCP server's
+`description` — the prompt line a person writes to say what a thing is for — rather than a new
+`[tool-limits]` budget, because it limits one configured sentence and not the work a call may do.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

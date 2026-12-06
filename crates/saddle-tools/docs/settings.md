@@ -253,6 +253,7 @@ name one too (D227). They do not give existing tools access to the listed files.
 ```toml
 [launch-profiles.gh]
 executable = "/usr/bin/gh"
+description = "GitHub CLI for this repository's issues and pull requests"
 read = ["~/.config/gh/hosts.yml"]
 net = ["api.github.com"]
 timeout-secs = 30
@@ -271,6 +272,13 @@ replaces the whole inherited list; `+`/`-` list operators are not supported here
 absolute or start with `~/`, without `..`. `timeout-secs`, if set, is a positive integer. To choose
 a different executable, define a new profile by name. `saddle check` prints the effective definition
 and names the fields from the workspace file. No settings in the checkout define a profile.
+
+`description` is the one line the agent is shown beside that profile's name in the launch profiles
+its `run-binary` grant names, so it can choose between them without being told what each is for in
+the conversation. It is presentation, never authority: it grants nothing, and a profile it does not
+describe is listed by name alone. The text must be one line of at most 200 characters without
+control characters, and an empty one is refused. The protected workspace file may replace an
+inherited description; `saddle check` prints it and names it among the fields that file supplied.
 
 Named launches can read and write the current workspace by default (D190, D193), including
 repository metadata such as `.jj` and `.git`. These are separate from the `read` list:

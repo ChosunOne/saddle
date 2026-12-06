@@ -1103,6 +1103,9 @@ fn check(dir: &Path, overrides: &config::Overrides) -> Result<ExitCode> {
                 "not granted"
             };
             println!("  {name}: {:?} ({access})", profile.executable);
+            if let Some(description) = &profile.description {
+                println!("    description = {description:?}");
+            }
             if profile.host_execution {
                 println!("    execution = host (not sandboxed)");
             } else {

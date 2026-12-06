@@ -16,6 +16,48 @@ use serde_json::json;
 use super::{Env, stderr};
 
 #[test]
+fn a_launch_profile_description_is_printed_and_layers_per_workspace() {
+    let env = Env::new();
+    env.write_config(
+        "[launch-profiles.fixture]\nexecutable = '/bin/cat'\ndescription = 'reads a fixture'\n",
+    );
+    env.edit_agent(|agent| {
+        agent.insert(
+            "run-binary".into(),
+            toml::Value::try_from(json!([{"profile":"fixture"}])).unwrap(),
+        );
+    });
+    let check = env.saddle(&["check"]);
+    assert!(check.status.success(), "{}", stderr(&check));
+    let text = String::from_utf8_lossy(&check.stdout);
+    assert!(text.contains("description = \"reads a fixture\""), "{text}");
+    assert!(!text.contains("workspace fields"), "{text}");
+
+    env.write_override("[launch-profiles.fixture]\ndescription = 'reads the project fixture'\n");
+    let check = env.saddle(&["check"]);
+    assert!(check.status.success(), "{}", stderr(&check));
+    let text = String::from_utf8_lossy(&check.stdout);
+    assert!(
+        text.contains("description = \"reads the project fixture\"")
+            && text.contains("workspace fields: description"),
+        "{text}"
+    );
+    assert!(!text.contains("reads a fixture\""), "{text}");
+
+    for (description, error) in [
+        ("''", "must not be empty"),
+        (r#""two\nlines""#, "one line without control characters"),
+    ] {
+        env.write_override(&format!(
+            "[launch-profiles.fixture]\ndescription = {description}\n"
+        ));
+        let check = env.saddle(&["check"]);
+        assert!(!check.status.success());
+        assert!(stderr(&check).contains(error), "{}", stderr(&check));
+    }
+}
+
+#[test]
 fn launch_profile_grants_are_independent_and_layer_per_workspace() {
     let env = Env::new();
     env.write_config("[launch-profiles.fixture]\nexecutable = '/bin/cat'\n");
