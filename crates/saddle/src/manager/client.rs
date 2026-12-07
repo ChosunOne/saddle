@@ -64,10 +64,10 @@ pub(super) fn run(paths: &Paths, workspace: &Path) -> Result<()> {
         ..Switcher::default()
     };
     loop {
-        let Some(id) = switcher.run(paths, workspace)? else {
+        let Some((id, transcripts)) = switcher.run(paths, workspace)? else {
             return Ok(());
         };
-        if let Err(error) = run_attached(paths, id) {
+        if let Err(error) = run_attached(paths, id, transcripts) {
             switcher.status = format!("could not attach: {error:#}");
         }
     }
@@ -97,7 +97,7 @@ enum Intent {
     Quit,
     Refresh,
     Preview,
-    Open,
+    Open { transcripts: bool },
     BrowseWorkspaces,
     ChooseWorkspace,
     Submit,
@@ -137,7 +137,7 @@ fn phase_label(phase: &Phase) -> &'static str {
 }
 
 impl Switcher {
-    fn run(&mut self, paths: &Paths, workspace: &Path) -> Result<Option<String>> {
+    fn run(&mut self, paths: &Paths, workspace: &Path) -> Result<Option<(String, bool)>> {
         self.refresh(paths);
         let _screen = ScreenGuard::enter().context("entering the session switcher")?;
         let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
@@ -175,8 +175,8 @@ impl Switcher {
                         self.refresh_preview(paths);
                         preview_at = Instant::now();
                     }
-                    Intent::Open => match self.open(paths) {
-                        Ok(id) => return Ok(Some(id)),
+                    Intent::Open { transcripts } => match self.open(paths) {
+                        Ok(id) => return Ok(Some((id, transcripts))),
                         Err(error) => self.status = format!("{error:#}"),
                     },
                     Intent::BrowseWorkspaces => {
@@ -388,9 +388,13 @@ impl Switcher {
         }
         match key.code {
             KeyCode::Char('q') => return Intent::Quit,
-            KeyCode::Enter if key.kind == KeyEventKind::Press && self.selected.is_some() => {
+            KeyCode::Enter | KeyCode::Char('t')
+                if key.kind == KeyEventKind::Press && self.selected.is_some() =>
+            {
                 self.status.clear();
-                return Intent::Open;
+                return Intent::Open {
+                    transcripts: key.code == KeyCode::Char('t'),
+                };
             }
             KeyCode::PageUp => self.scroll = self.scroll.saturating_add(self.page_height.max(1)),
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(self.page_height.max(1)),
@@ -647,7 +651,7 @@ impl Switcher {
                 input,
             );
         } else {
-            let hints = "↑↓ switch · Enter open · r rename · g group · i inbox · n start · / cmd · q quit\nPgUp/PgDn scroll preview · Home/End top/bottom · Ctrl+] back from session";
+            let hints = "↑↓ switch · Enter open · t transcripts · r rename · g group · i inbox\nn start · / cmd · q quit · PgUp/PgDn scroll · Home/End jump · Ctrl+] detach";
             frame.render_widget(Paragraph::new(hints), input);
         }
         let text = match (&self.connection_error, self.status.is_empty()) {
@@ -781,7 +785,7 @@ impl Switcher {
             );
         } else {
             let empty = if self.view.is_some() {
-                "No preview yet. Press Enter to open the session."
+                "No preview yet. Enter opens the session; t opens its transcript picker."
             } else if self.selected.is_some() {
                 "Waiting for the selected session's preview…"
             } else {
@@ -1191,18 +1195,32 @@ mod tests {
     }
 
     #[test]
-    fn enter_opens_a_selection_unless_editing_a_command() {
+    fn enter_and_t_open_a_selection_unless_editing_a_command() {
         let mut switcher = Switcher::default();
         assert_eq!(press(&mut switcher, KeyCode::Enter), Intent::Stay);
+        assert_eq!(press(&mut switcher, KeyCode::Char('t')), Intent::Stay);
         switcher.update_rows(vec![row("stopped", None, "/a", "example", Phase::Stopped)]);
-        assert_eq!(press(&mut switcher, KeyCode::Enter), Intent::Open);
-        let repeat =
-            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
-        assert_eq!(switcher.key(repeat), Intent::Stay);
+        assert_eq!(
+            press(&mut switcher, KeyCode::Enter),
+            Intent::Open { transcripts: false }
+        );
+        assert_eq!(
+            press(&mut switcher, KeyCode::Char('t')),
+            Intent::Open { transcripts: true }
+        );
+        for code in [KeyCode::Enter, KeyCode::Char('t')] {
+            let repeat = KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Repeat);
+            assert_eq!(switcher.key(repeat), Intent::Stay);
+        }
         press(&mut switcher, KeyCode::Char('/'));
+        assert_eq!(press(&mut switcher, KeyCode::Char('t')), Intent::Stay);
+        assert_eq!(switcher.command.as_ref().unwrap().value(), "t");
         assert_eq!(press(&mut switcher, KeyCode::Enter), Intent::Submit);
         press(&mut switcher, KeyCode::Esc);
-        assert_eq!(press(&mut switcher, KeyCode::Enter), Intent::Open);
+        assert_eq!(
+            press(&mut switcher, KeyCode::Enter),
+            Intent::Open { transcripts: false }
+        );
     }
 
     #[test]

@@ -5601,6 +5601,17 @@ engines share the terminal picture path and the cache, keyed by notation, but ne
 one another's input. LaTeX input length, parser nesting and picture size are bounded; this is a
 math renderer, not a TeX document process, and it does not open files or run shell commands.
 
+**D248.** `/transcripts` and `/resume` open the same filterable workspace conversation list.
+Ctrl+R edits the selected transcript's name by id, without replacing the prompt draft or resuming
+that transcript. An empty name restores the first prompt as the title. Ctrl+D followed by `y`
+confirms permanent deletion; a repeat of Ctrl+D cannot confirm. This supersedes the picker
+keystrokes and prompt-based rename in D55. The list refreshes in place after edits. Workspace
+and writer-lease checks still apply, and the conversation in use must be switched away from or
+cleared before deleting it. In `saddle manage`, `t` attaches to the selected session and asks its
+ordinary TUI to show this same picker. Transcript edits do not rename or remove manager entries.
+A stopped entry whose saved conversation was deleted reopens with an empty conversation; an
+explicit `manage start --conversation` still requires the named conversation to exist.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

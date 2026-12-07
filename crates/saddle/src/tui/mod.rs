@@ -99,6 +99,7 @@ use crate::provider::decisions::{Backend as DecisionBackend, TYPESAFE_AUTH_ID, T
 use crate::provider::{self, Provider, Reply, Sink, ToolCall};
 use crate::session::{Session, Setup};
 use crate::store;
+use crate::store::Summary;
 use crate::tools::ToolOutput;
 use crate::tools::timeout;
 use sessions::SessionPicker;
@@ -142,6 +143,7 @@ pub(crate) enum Command {
     WorkerBack,
     Profile(String),
     Delete(String),
+    RenameSession(String, String),
     Effort(Effort),
     Shell {
         command: String,
@@ -705,14 +707,21 @@ pub(crate) fn work(
                     Err(e) => format!("{e:#}"),
                 }));
             }
-            Command::Delete(id) => match agent.delete_session(&id) {
-                Ok(()) => {
-                    let _ = events.send(AgentEvent::Note("deleted that conversation".into()));
-                }
-                Err(e) => {
-                    let _ = events.send(AgentEvent::Note(format!("could not delete: {e:#}")));
-                }
-            },
+            Command::Delete(id) => {
+                let status = match agent.delete_session(&id) {
+                    Ok(()) => "deleted that conversation".into(),
+                    Err(e) => format!("could not delete: {e:#}"),
+                };
+                let _ = events.send(AgentEvent::TranscriptEdited(status));
+            }
+            Command::RenameSession(id, name) => {
+                let status = match agent.rename_session(&id, &name) {
+                    Ok(()) if name.is_empty() => "cleared the conversation name".into(),
+                    Ok(()) => "renamed that conversation".into(),
+                    Err(e) => format!("could not rename: {e:#}"),
+                };
+                let _ = events.send(AgentEvent::TranscriptEdited(status));
+            }
             Command::Clone => match agent.fork(None) {
                 Ok(saved) => {
                     saved.restore(&mut session);
@@ -1147,6 +1156,17 @@ fn observe_event(observer: &mut Observer, event: &AgentEvent) -> Result<()> {
         AgentEvent::Note(text) => observer.note(text),
         AgentEvent::Reply { usage, cost } => observer.spend(usage.input, usage.output, *cost),
         AgentEvent::Steered(text) => observe_prompt(observer, text),
+        AgentEvent::Resumed(saved) => {
+            observer.replace_history(&saved.items)?;
+            if saved.usage.input != 0 || saved.usage.output != 0 || saved.cost != 0.0 {
+                observer.spend(saved.usage.input, saved.usage.output, saved.cost)?;
+            }
+            Ok(())
+        }
+        AgentEvent::Conversation(None) => {
+            observer.replace_history(&[])?;
+            observer.conversation(None)
+        }
         AgentEvent::Conversation(id) => observer.conversation(id.clone()),
         AgentEvent::TurnEnd(end) => observer.finished(end),
         AgentEvent::Fatal(_) => {
@@ -1209,6 +1229,16 @@ fn event_loop(
                 screen = Some(Screen::enter(app, managed)?);
                 last_mode_check = Instant::now();
                 app.reset_screen();
+                if observer
+                    .as_deref()
+                    .is_some_and(Observer::transcripts_requested)
+                    && let Err(error) = control.open_resume(app)
+                {
+                    app.note(
+                        NoteKind::Warn,
+                        &format!("could not list transcripts: {error:#}"),
+                    );
+                }
                 dirty = true;
             }
         }
@@ -1546,6 +1576,25 @@ impl Controller {
             }
             Action::WorkerStop(name) => {
                 self.team.stop(&name);
+                Ok(())
+            }
+            Action::RenameSession(id, name) => {
+                self.send(app, Command::RenameSession(id, name));
+                Ok(())
+            }
+            Action::RefreshTranscripts(status) => {
+                if let Some(picker) = &mut app.resume {
+                    picker.pending = false;
+                    picker.status = Some(match self.transcripts() {
+                        Ok(sessions) => {
+                            picker.refresh(sessions);
+                            status
+                        }
+                        Err(e) => format!("{status}; could not refresh: {e:#}"),
+                    });
+                } else {
+                    app.note(NoteKind::Info, &status);
+                }
                 Ok(())
             }
             Action::DeleteSession(id) => {
@@ -1962,19 +2011,23 @@ impl Controller {
     }
 
     fn open_resume(&self, app: &mut App) -> Result<()> {
+        if app.busy.is_some() {
+            app.note(
+                NoteKind::Info,
+                "transcripts can be opened after the turn ends",
+            );
+        } else if app.resume.is_none() {
+            app.resume = Some(SessionPicker::new(self.transcripts()?));
+        }
+        Ok(())
+    }
+
+    fn transcripts(&self) -> Result<Vec<Summary>> {
         let mut listed = self.store.list()?;
         self.store
             .adopt_workers(&self.paths.audit_dir(), &mut listed)?;
-        let sessions: Vec<_> = listed
-            .into_iter()
-            .filter(|session| !session.worker)
-            .collect();
-        if sessions.is_empty() {
-            app.note(NoteKind::Info, "no saved sessions in this workspace yet");
-        } else {
-            app.resume = Some(SessionPicker::new(sessions));
-        }
-        Ok(())
+        listed.retain(|session| !session.worker);
+        Ok(listed)
     }
 
     fn settings_values(&self, app: &App) -> Result<Values> {

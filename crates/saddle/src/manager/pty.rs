@@ -27,6 +27,7 @@ struct Admission {
     stream: UnixStream,
     size: Size,
     control: UnixStream,
+    transcripts: bool,
 }
 
 pub(super) fn open() -> Result<(Hub, File)> {
@@ -100,7 +101,13 @@ fn check(ret: libc::c_int) -> io::Result<libc::c_int> {
 }
 
 impl Hub {
-    pub(super) fn attach(&self, stream: UnixStream, size: Size, control: UnixStream) -> Result<()> {
+    pub(super) fn attach(
+        &self,
+        stream: UnixStream,
+        size: Size,
+        control: UnixStream,
+        transcripts: bool,
+    ) -> Result<()> {
         ensure!(
             !self.busy.swap(true, Ordering::AcqRel),
             "this session already has an attached client"
@@ -111,6 +118,7 @@ impl Hub {
                 stream,
                 size,
                 control,
+                transcripts,
             })
             .is_err()
         {
@@ -135,7 +143,7 @@ fn drain(mut master: File, requests: Receiver<Admission>, busy: &AtomicBool) {
             },
         };
         if let Some(request) = request {
-            let mut next = Client::new(request.stream, request.control);
+            let mut next = Client::new(request.stream, request.control, request.transcripts);
             if next
                 .prepare(&mut master, &request.size, &mut bytes)
                 .is_err()
@@ -179,17 +187,19 @@ struct Client {
     input: BufReader<UnixStream>,
     control: UnixStream,
     attached: bool,
+    transcripts: bool,
     frame: Vec<u8>,
     to_master: Pending,
     to_client: Pending,
 }
 
 impl Client {
-    fn new(stream: UnixStream, control: UnixStream) -> Self {
+    fn new(stream: UnixStream, control: UnixStream, transcripts: bool) -> Self {
         Self {
             input: BufReader::new(stream),
             control,
             attached: false,
+            transcripts,
             frame: Vec::new(),
             to_master: Pending::default(),
             to_client: Pending::default(),
@@ -223,7 +233,12 @@ impl Client {
             if !self.to_client.is_empty() {
                 return Ok(progress);
             }
-            send_frame(&self.control, &RunnerCommand::Attach)?;
+            let command = if self.transcripts {
+                RunnerCommand::AttachWithTranscripts
+            } else {
+                RunnerCommand::Attach
+            };
+            send_frame(&self.control, &command)?;
             self.attached = true;
         }
 
@@ -387,7 +402,7 @@ mod tests {
         slave.set_read_timeout(Some(Duration::from_secs(2)))?;
         let mut master = File::from(OwnedFd::from(master));
         stream.set_nonblocking(true)?;
-        let mut client = Client::new(stream, control);
+        let mut client = Client::new(stream, control, false);
         let mut frames = Vec::new();
         write_frame(&mut frames, &AttachInput::Input(vec![0, 255]))?;
         write_frame(&mut frames, &AttachInput::Input(vec![42]))?;
@@ -442,6 +457,15 @@ mod tests {
 
     #[test]
     fn attach_is_exclusive_and_drop_disconnects_the_client() -> Result<()> {
+        check_attachment(false)
+    }
+
+    #[test]
+    fn attach_can_route_a_request_for_the_transcript_picker() -> Result<()> {
+        check_attachment(true)
+    }
+
+    fn check_attachment(transcripts: bool) -> Result<()> {
         let (hub, mut slave) = match open() {
             Ok(pair) => pair,
             Err(error)
@@ -472,16 +496,17 @@ mod tests {
         peer.set_read_timeout(timeout)?;
         runner.set_read_timeout(timeout)?;
         slave.write_all(b"old")?;
-        hub.attach(stream, size, control.try_clone()?)?;
+        hub.attach(stream, size, control.try_clone()?, transcripts)?;
 
         let (other, _other_peer) = UnixStream::pair()?;
-        assert!(hub.attach(other, size, control).is_err());
+        assert!(hub.attach(other, size, control, !transcripts).is_err());
         let mut peer = BufReader::new(peer);
         let mut runner = BufReader::new(runner);
         assert!(matches!(read_frame(&mut peer)?, Some(Response::Ok)));
         assert!(matches!(
-            read_frame(&mut runner)?,
-            Some(RunnerCommand::Attach)
+            (read_frame(&mut runner)?, transcripts),
+            (Some(RunnerCommand::Attach), false)
+                | (Some(RunnerCommand::AttachWithTranscripts), true)
         ));
         slave.write_all(b"new")?;
         let mut bytes = [0; 3];

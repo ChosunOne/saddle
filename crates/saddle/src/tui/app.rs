@@ -106,6 +106,7 @@ pub enum AgentEvent {
     SignedIn(u64, Result<(), String>),
     Listed,
     Resumed(Resumed),
+    TranscriptEdited(String),
     Tree(Vec<Point>),
     Attached(Vec<Image>),
     Compaction(CompactEvent),
@@ -158,6 +159,8 @@ pub enum Action {
     Profile(String),
     BackgroundTurn,
     DeleteSession(String),
+    RenameSession(String, String),
+    RefreshTranscripts(String),
     Effort(Effort),
     Copy(String, &'static str),
     OpenUrl(String),
@@ -477,7 +480,12 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/resume",
         args: "",
-        about: "continue a saved session from this workspace",
+        about: "resume, rename or delete saved conversations in this workspace",
+    },
+    SlashCommand {
+        name: "/transcripts",
+        args: "",
+        about: "manage saved conversations (same picker as /resume)",
     },
     SlashCommand {
         name: "/logout",
@@ -1354,17 +1362,13 @@ impl App {
                     Some(Action::Resume(id))
                 }
                 PickOutcome::Rename(id, current) => {
-                    self.resume = None;
-                    self.editor.set(format!("/name {current}"));
-                    self.note(
-                        NoteKind::Info,
-                        "edit the name and press enter; enter alone clears it",
-                    );
-                    let _ = id;
-                    None
+                    picker.pending = true;
+                    picker.status = None;
+                    Some(Action::RenameSession(id, current))
                 }
                 PickOutcome::Delete(id) => {
-                    self.resume = None;
+                    picker.pending = true;
+                    picker.status = None;
                     Some(Action::DeleteSession(id))
                 }
             };
@@ -1945,7 +1949,8 @@ impl App {
                 None
             }
             "/exit" | "/quit" => Some(Action::Quit),
-            "/login" | "/logout" | "/model" | "/resume" | "/settings" | "/tree"
+            "/login" | "/logout" | "/model" | "/resume" | "/transcripts" | "/settings"
+            | "/tree"
                 if self.busy.is_some() =>
             {
                 self.info(&format!(
@@ -1966,7 +1971,7 @@ impl App {
                     Some(instructions.to_owned()).filter(|i| !i.is_empty()),
                 ))
             }
-            "/resume" => Some(Action::OpenResume),
+            "/resume" | "/transcripts" => Some(Action::OpenResume),
             "/tree" if self.busy.is_some() => {
                 self.info("/tree waits for the turn to end; esc cancels it");
                 None
@@ -2193,6 +2198,7 @@ impl App {
                 self.context = u.input + u.cache_read + u.cache_write + u.output;
             }
             AgentEvent::Conversation(_) => (),
+            AgentEvent::TranscriptEdited(status) => return Some(Action::RefreshTranscripts(status)),
             AgentEvent::Quota(quota) => self.quota = Some(quota),
             AgentEvent::BackgroundReady => {
                 if self.busy.is_none() {
@@ -2552,6 +2558,8 @@ fn display(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use super::*;
     use crate::provider::Usage;
     use crate::provider::{Api, ToolCall, ToolResult};
@@ -2560,6 +2568,7 @@ mod tests {
     use crate::store::Model;
     use crate::store::Point;
     use crate::store::PointKind;
+    use crate::store::Summary;
     use crate::tui::login::{Choice, Login, Outcome as LoginOutcome};
     use crate::tui::status::Template;
     use crate::tui::theme::ThemeTables;
@@ -3527,12 +3536,45 @@ mod tests {
         assert_eq!(a.key(key(KeyCode::Enter)), Some(Action::OpenSettings));
         type_text(&mut a, "/resume");
         assert_eq!(a.key(key(KeyCode::Enter)), Some(Action::OpenResume));
+        type_text(&mut a, "/transcripts");
+        assert_eq!(a.key(key(KeyCode::Enter)), Some(Action::OpenResume));
         a.resume = Some(SessionPicker::new(Vec::new()));
         type_text(&mut a, "abc");
         assert!(a.editor.is_empty(), "typing goes to the picker's filter");
         assert_eq!(a.resume.as_ref().unwrap().filter(), "abc");
         a.key(key(KeyCode::Esc));
         assert!(a.resume.is_none());
+    }
+
+    #[test]
+    fn transcript_rename_does_not_replace_the_prompt_draft() {
+        let mut a = app();
+        a.editor.set("unsent draft".into());
+        a.resume = Some(SessionPicker::new(vec![Summary {
+            id: "saved-other".into(),
+            name: None,
+            title: "other transcript".into(),
+            model: "mock".into(),
+            prompts: 1,
+            messages: 1,
+            forked_from: None,
+            worker: false,
+            updated: SystemTime::UNIX_EPOCH,
+        }]));
+        assert_eq!(
+            a.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            None
+        );
+        a.paste("the new name");
+        assert_eq!(
+            a.key(key(KeyCode::Enter)),
+            Some(Action::RenameSession(
+                "saved-other".into(),
+                "the new name".into()
+            ))
+        );
+        assert_eq!(a.editor.text(), "unsent draft");
+        assert!(a.resume.is_some());
     }
 
     fn branching_app() -> App {

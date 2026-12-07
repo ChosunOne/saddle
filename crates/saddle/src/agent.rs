@@ -1326,10 +1326,18 @@ impl Agent {
         store.name(id, name.unwrap_or_default())
     }
 
+    pub fn rename_session(&self, id: &str, name: &str) -> Result<()> {
+        let store = self
+            .store
+            .as_ref()
+            .context("this session is not being saved")?;
+        store.name(id, name)
+    }
+
     pub fn delete_session(&self, id: &str) -> Result<()> {
         if self.saved.as_deref() == Some(id) {
             anyhow::bail!(
-                "that is the conversation this session is writing to; /clear first, then delete it"
+                "that is the conversation this session is writing to; use /new or resume a different conversation before deleting it"
             );
         }
         let store = self

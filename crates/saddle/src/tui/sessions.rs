@@ -2,6 +2,7 @@ use std::time::{Duration, SystemTime};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use super::editor::Editor;
 use crate::store::Summary;
 
 pub const ROWS: usize = 12;
@@ -12,6 +13,9 @@ pub struct SessionPicker {
     pub selected: usize,
     filter: String,
     pub confirming: Option<String>,
+    pub rename: Option<(String, Editor)>,
+    pub status: Option<String>,
+    pub pending: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -31,6 +35,9 @@ impl SessionPicker {
             selected: 0,
             filter: String::new(),
             confirming: None,
+            rename: None,
+            status: None,
+            pending: false,
         }
     }
 
@@ -50,6 +57,17 @@ impl SessionPicker {
         self.matches.get(self.selected).map(|&i| &self.sessions[i])
     }
 
+    pub fn refresh(&mut self, sessions: Vec<Summary>) {
+        let selected = self.current().map(|s| s.id.clone());
+        let index = self.selected;
+        self.sessions = sessions;
+        self.refilter();
+        let found = self
+            .visible()
+            .position(|s| Some(&s.id) == selected.as_ref());
+        self.selected = found.unwrap_or_else(|| index.min(self.matches.len().saturating_sub(1)));
+    }
+
     fn refilter(&mut self) {
         let needle = self.filter.trim().to_lowercase();
         self.matches.clear();
@@ -65,9 +83,43 @@ impl SessionPicker {
             return PickOutcome::Stay;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.pending {
+            return if key.code == KeyCode::Esc {
+                PickOutcome::Close
+            } else {
+                PickOutcome::Stay
+            };
+        }
+        if let Some((id, editor)) = &mut self.rename {
+            match key.code {
+                KeyCode::Esc => self.rename = None,
+                KeyCode::Char('c') if ctrl => self.rename = None,
+                KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                    let result = PickOutcome::Rename(id.clone(), editor.text().trim().to_owned());
+                    self.rename = None;
+                    return result;
+                }
+                KeyCode::Left => editor.left(),
+                KeyCode::Right => editor.right(),
+                KeyCode::Home => editor.home(),
+                KeyCode::End => editor.end(),
+                KeyCode::Backspace => editor.backspace(),
+                KeyCode::Delete => editor.delete(),
+                KeyCode::Char('u') if ctrl => editor.clear(),
+                KeyCode::Char(c) if !ctrl && !c.is_control() => editor.insert(c),
+                _ => {}
+            }
+            return PickOutcome::Stay;
+        }
         let shown = self.matches.len();
-        if !(ctrl && key.code == KeyCode::Char('d')) {
-            self.confirming = None;
+        if let Some(id) = self.confirming.take() {
+            if key.code == KeyCode::Char('y')
+                && key.modifiers.is_empty()
+                && key.kind == KeyEventKind::Press
+            {
+                return PickOutcome::Delete(id);
+            }
+            return PickOutcome::Stay;
         }
         match key.code {
             KeyCode::Esc => return PickOutcome::Close,
@@ -83,19 +135,22 @@ impl SessionPicker {
                     return PickOutcome::Resume(s.id.clone());
                 }
             }
-            KeyCode::Char('d') if ctrl => {
-                if let Some(s) = self.current() {
-                    let id = s.id.clone();
-                    if self.confirming.as_deref() == Some(id.as_str()) {
-                        return PickOutcome::Delete(id);
-                    }
-                    self.confirming = Some(id);
-                }
+            KeyCode::Char('d') if ctrl && key.kind == KeyEventKind::Press => {
+                self.confirming = self.current().map(|s| s.id.clone());
             }
             KeyCode::Char('r') if ctrl => {
                 if let Some(s) = self.current() {
-                    let name = s.name.clone().unwrap_or_default();
-                    return PickOutcome::Rename(s.id.clone(), name);
+                    let mut editor = Editor::default();
+                    editor.set(
+                        s.name
+                            .as_deref()
+                            .unwrap_or_default()
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .collect(),
+                    );
+                    self.rename = Some((s.id.clone(), editor));
+                    self.status = None;
                 }
             }
             KeyCode::Backspace => {
@@ -116,7 +171,16 @@ impl SessionPicker {
     }
 
     pub fn paste(&mut self, text: &str) {
-        self.filter.extend(text.chars().filter(|c| !c.is_control()));
+        self.confirming = None;
+        if self.pending {
+            return;
+        }
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        if let Some((_, editor)) = &mut self.rename {
+            editor.insert_str(&text);
+            return;
+        }
+        self.filter.push_str(&text);
         self.refilter();
     }
 }
@@ -190,7 +254,10 @@ mod tests {
         p.key(key(KeyCode::Backspace));
         assert_eq!(p.confirming, None);
         assert_eq!(p.key(delete()), PickOutcome::Stay);
-        assert_eq!(p.key(delete()), PickOutcome::Delete("id-CAFÉ".into()));
+        assert_eq!(
+            p.key(key(KeyCode::Char('y'))),
+            PickOutcome::Delete("id-CAFÉ".into())
+        );
         p.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         assert_eq!(p.visible().len(), 3);
         assert_eq!(
@@ -208,5 +275,40 @@ mod tests {
         assert_eq!(age(ago(7200), now), "2h ago");
         assert_eq!(age(ago(3 * 86_400), now), "3d ago");
         assert_eq!(age(SystemTime::UNIX_EPOCH, now), "1970-01-01");
+    }
+
+    #[test]
+    fn rename_edits_the_selected_id_and_keeps_the_filter() {
+        let mut old = summary("old title");
+        old.name = Some(old.title.clone());
+        let mut picker = SessionPicker::new(vec![summary("other"), old]);
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        picker.paste("title");
+        assert_eq!(picker.key(ctrl('r')), PickOutcome::Stay);
+        assert_eq!(picker.rename.as_ref().unwrap().1.text(), "old title");
+        picker.key(ctrl('u'));
+        picker.paste("new title");
+        assert_eq!(
+            picker.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            PickOutcome::Rename("id-old title".into(), "new title".into())
+        );
+        assert_eq!(picker.filter(), "title");
+    }
+
+    #[test]
+    fn repeating_delete_key_cannot_confirm() {
+        let mut picker = SessionPicker::new(vec![summary("keep me")]);
+        let press = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        let repeat = KeyEvent {
+            kind: KeyEventKind::Repeat,
+            ..press
+        };
+        assert_eq!(picker.key(press), PickOutcome::Stay);
+        assert_eq!(picker.key(repeat), PickOutcome::Stay);
+        assert_eq!(picker.key(press), PickOutcome::Stay);
+        assert_eq!(
+            picker.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+            PickOutcome::Delete("id-keep me".into())
+        );
     }
 }

@@ -34,6 +34,7 @@ use super::tree::Tree;
 use crate::team::Beat;
 use crate::team::QueueState;
 use crate::team::Render;
+use crate::term::clean;
 use crate::tui::image;
 use crate::tui::math;
 use crate::tui::math::Formula;
@@ -3091,6 +3092,59 @@ fn draw_resume(frame: &mut Frame<'_>, picker: &SessionPicker, area: Rect, theme:
     let width = area.width.saturating_sub(4).min(96);
     let inner = width.saturating_sub(2) as usize;
     let accent = Style::new().fg(theme.accent);
+    if let Some((id, editor)) = &picker.rename {
+        let title = picker
+            .sessions()
+            .iter()
+            .find(|s| &s.id == id)
+            .map_or("", |s| s.title.as_str());
+        let (before, after) = editor.text().split_at(editor.cursor());
+        let before = keep_tail(before, inner.saturating_sub(9));
+        let after = keep_head(after, inner.saturating_sub(8 + before.width()));
+        let cursor = Some((1, 8 + before.width()));
+        return modal(
+            frame,
+            area,
+            width,
+            " Rename transcript ",
+            vec![
+                Line::raw(keep_head(&clean(title), inner)),
+                Line::from(vec![
+                    Span::styled("name  › ", accent),
+                    Span::raw(before),
+                    Span::raw(after),
+                ]),
+                Line::raw("enter save · empty clears the name · esc cancel"),
+            ],
+            cursor,
+            theme,
+        )
+        .seen;
+    }
+    if let Some(title) = picker.confirming.as_ref().and_then(|id| {
+        picker
+            .sessions()
+            .iter()
+            .find(|session| &session.id == id)
+            .map(|session| clean(&session.title))
+    }) {
+        return modal(
+            frame,
+            area,
+            width,
+            " Delete transcript? ",
+            vec![
+                Line::styled(
+                    "press y to permanently delete · esc cancels",
+                    Style::new().fg(theme.error),
+                ),
+                Line::raw(keep_head(&title, inner)),
+            ],
+            None,
+            theme,
+        )
+        .seen;
+    }
     let now = SystemTime::now();
     let mut lines: Vec<Line> = Vec::new();
     let visible_filter = keep_tail(picker.filter(), inner.saturating_sub(10));
@@ -3100,15 +3154,16 @@ fn draw_resume(frame: &mut Frame<'_>, picker: &SessionPicker, area: Rect, theme:
         Span::raw(visible_filter),
     ]));
     let shown = picker.visible().len();
-    let top = (picker.selected + 1).saturating_sub(SESSION_ROWS);
-    for (i, s) in picker.visible().enumerate().skip(top).take(SESSION_ROWS) {
+    let page = SESSION_ROWS.min(usize::from(area.height.saturating_sub(6)).max(1));
+    let top = (picker.selected + 1).saturating_sub(page);
+    for (i, s) in picker.visible().enumerate().skip(top).take(page) {
         let chosen = i == picker.selected;
         let plural = if s.prompts == 1 { "" } else { "s" };
         let meta = format!("  {} · {} prompt{plural}", age(s.updated, now), s.prompts);
         let head = if s.forked_from.is_some() {
-            format!("↳ {}", s.title)
+            format!("↳ {}", clean(&s.title))
         } else {
-            s.title.clone()
+            clean(&s.title)
         };
         let room = inner.saturating_sub(2 + meta.width());
         let title = keep_head(&head, room);
@@ -3128,40 +3183,28 @@ fn draw_resume(frame: &mut Frame<'_>, picker: &SessionPicker, area: Rect, theme:
         ]));
     }
     if shown == 0 {
-        lines.push(Line::from(Span::styled("no session matches", dim(theme))));
+        let empty = if picker.sessions().is_empty() {
+            "no saved conversations in this workspace"
+        } else {
+            "no transcript matches"
+        };
+        lines.push(Line::from(Span::styled(empty, dim(theme))));
     }
     lines.push(Line::default());
-    let confirming = picker
-        .confirming
-        .as_ref()
-        .and_then(|id| picker.sessions().iter().find(|s| &s.id == id))
-        .map(|s| s.title.as_str());
-    let help = match &confirming {
-        Some(title) => format!("ctrl+d again deletes `{title}` · any other key keeps it"),
-        None => format!(
-            "{} of {} · type to filter · enter resume · ctrl+r rename · ctrl+d delete · esc close",
+    lines.push(Line::styled(
+        format!(
+            "{} of {} · enter resume · ctrl+r rename · ctrl+d delete · esc close",
             shown,
             picker.sessions().len()
         ),
-    };
-    lines.push(Line::from(Span::styled(
-        help,
-        if confirming.is_some() {
-            Style::new().fg(theme.error)
-        } else {
-            dim(theme)
-        },
-    )));
-    modal(
-        frame,
-        area,
-        width,
-        " Resume a session ",
-        lines,
-        cursor,
-        theme,
-    )
-    .seen
+        dim(theme),
+    ));
+    if picker.pending {
+        lines.push(Line::raw("saving…"));
+    } else if let Some(status) = &picker.status {
+        lines.push(Line::raw(clean(status)));
+    }
+    modal(frame, area, width, " Transcripts ", lines, cursor, theme).seen
 }
 
 fn draw_settings(
@@ -7391,7 +7434,7 @@ mod tests {
         }]));
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let all = screen(&terminal);
-        assert!(all.contains("Resume a session"), "{all}");
+        assert!(all.contains("Transcripts"), "{all}");
         assert!(
             all.contains("› fix the flaky test in the sandbox crate"),
             "{all}"

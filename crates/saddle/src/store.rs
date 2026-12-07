@@ -452,7 +452,7 @@ impl Store {
     }
 
     pub fn name(&self, session: &str, name: &str) -> Result<()> {
-        let _lease = self.mutation(session)?;
+        let _lease = self.prepare_writer(session)?;
         let name = name.trim();
         self.conn.execute(
             "UPDATE sessions SET name = ?2 WHERE id = ?1",
@@ -1058,7 +1058,7 @@ impl Store {
     }
 
     pub fn delete(&self, session: &str) -> Result<()> {
-        let _lease = self.mutation(session)?;
+        let _lease = self.prepare_writer(session)?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM nodes WHERE session = ?1", params![session])?;
         tx.execute("DELETE FROM sessions WHERE id = ?1", params![session])?;
@@ -1380,6 +1380,12 @@ mod tests {
         assert!(reader.has_conversation(&id).unwrap());
         assert!(reader.load(&id).unwrap().items.is_empty());
         assert!(reader.prepare_writer(&id).err().unwrap().is::<WriterBusy>());
+        assert!(
+            reader
+                .name(&id, "contender")
+                .unwrap_err()
+                .is::<WriterBusy>()
+        );
         assert!(reader.delete(&id).unwrap_err().is::<WriterBusy>());
         assert!(reader.save_goal(&id, None).unwrap_err().is::<WriterBusy>());
         assert!(
@@ -1408,6 +1414,40 @@ mod tests {
         assert_eq!(reader.list().unwrap()[0].title, "reserved");
         drop(owner);
         assert!(reader.prepare_writer(&id).unwrap().is_some());
+    }
+
+    #[test]
+    fn transcript_edits_check_workspace_and_touch_only_the_selected_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("sessions.db");
+        let store = Store::open(&db, "/ws".into()).unwrap();
+        let elsewhere = Store::open(&db, "/elsewhere".into()).unwrap();
+        let keep = store.begin("p", "m").unwrap();
+        let edit = store.begin("p", "m").unwrap();
+        store
+            .append(&keep, &Item::User("keep this".into()))
+            .unwrap();
+        store
+            .append(&edit, &Item::User("edit this".into()))
+            .unwrap();
+        assert!(elsewhere.name(&edit, "wrong workspace").is_err());
+        assert!(elsewhere.delete(&edit).is_err());
+        let title = || {
+            store
+                .list()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.id == edit)
+                .unwrap()
+                .title
+        };
+        store.name(&edit, "new name").unwrap();
+        assert_eq!(title(), "new name");
+        store.name(&edit, "").unwrap();
+        assert_eq!(title(), "edit this");
+        store.delete(&edit).unwrap();
+        assert!(!store.has_conversation(&edit).unwrap());
+        assert_eq!(store.list().unwrap()[0].title, "keep this");
     }
 
     #[test]

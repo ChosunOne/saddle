@@ -68,6 +68,12 @@ Use ↑/↓ or Tab to browse sessions. The selected preview uses the same transc
 the subagent overview, including live reasoning and tool calls. Press **Enter** to open the
 selected session in the normal Saddle interface. **Ctrl+]** returns to the switcher without
 stopping work or discarding your draft. Prompts, questions, and `/permissions` work in the session itself.
+Press `t` on a selected session to open its workspace's transcript picker in the attached TUI.
+You can open the same picker in any normal Saddle TUI with `/transcripts` (or `/resume`). Type to
+filter, press **Enter** to resume, **Ctrl+R** to rename, or **Ctrl+D**, then **`y`**, to permanently
+delete. To delete the transcript you're using, start a fresh one with `/new` or resume a different
+one first. A transcript open in another live session can't be edited until that session releases it.
+
 In the switcher, press `r` to rename the selected session and `g` to move it to a group. Type
 an existing group name to join it, or a new name to create one; leave it blank to ungroup.
 `i` filters for sessions needing attention and `q` leaves the switcher without stopping sessions.

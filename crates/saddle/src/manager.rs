@@ -24,6 +24,7 @@ use crate::AgentArgs;
 use crate::agent::{Agent, Resumed};
 use crate::paths::{Paths, find_workspace};
 use crate::session::{Session, session_id};
+use crate::store::Store;
 use crate::team::{Beat, Render};
 use crate::term::clean;
 use crate::tui::{self, Header, Start, Startup};
@@ -119,6 +120,16 @@ struct Row {
     phase: Phase,
 }
 
+#[derive(Serialize, Deserialize)]
+struct RunnerSetup {
+    #[serde(flatten)]
+    row: Row,
+    #[serde(default)]
+    allow_missing_conversation: bool,
+    #[serde(default)]
+    supports_replace_preview: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct View {
     row: Row,
@@ -144,6 +155,7 @@ enum AttachInput {
 #[derive(Debug, Serialize, Deserialize)]
 enum RunnerCommand {
     Attach,
+    AttachWithTranscripts,
     Resize,
     Detach,
     Stop,
@@ -153,14 +165,37 @@ enum RunnerCommand {
 enum Request {
     Ping,
     List,
-    View { id: String },
-    Rename { id: String, name: String },
-    Group { id: String, project: Option<String> },
-    Start { spec: Spec },
-    Resume { id: String },
-    Stop { id: String },
-    Attach { id: String, size: Size },
+    View {
+        id: String,
+    },
+    Rename {
+        id: String,
+        name: String,
+    },
+    Group {
+        id: String,
+        project: Option<String>,
+    },
+    Start {
+        spec: Spec,
+    },
+    Resume {
+        id: String,
+    },
+    Stop {
+        id: String,
+    },
+    Attach {
+        id: String,
+        size: Size,
+        #[serde(default, skip_serializing_if = "is_false")]
+        transcripts: bool,
+    },
     Shutdown,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -184,11 +219,13 @@ enum RunnerEvent {
     Closed,
     Phase(Phase),
     Preview(Beat),
+    ReplacePreview(Vec<Beat>),
     Fatal(String),
 }
 
 pub struct Launch {
     stream: UnixStream,
+    supports_replace_preview: bool,
     pub workspace: PathBuf,
     pub conversation: Option<String>,
 }
@@ -203,10 +240,13 @@ impl Launch {
         start: Start,
         saved: Option<Resumed>,
     ) -> Result<ExitCode> {
-        let mut observer = Observer::new(self.stream)?;
+        let mut observer = Observer::new(self.stream, self.supports_replace_preview)?;
         observer.conversation(agent.saved_id().map(str::to_owned))?;
         if let Some(saved) = &saved {
             observer.history(&saved.items)?;
+            if saved.usage.input != 0 || saved.usage.output != 0 || saved.cost != 0.0 {
+                observer.spend(saved.usage.input, saved.usage.output, saved.cost)?;
+            }
         }
         tui::run(
             agent,
@@ -398,7 +438,7 @@ pub fn cli(
         Some(Cmd::Resume { id }) => Request::Resume { id },
         Some(Cmd::Stop { id }) => Request::Stop { id },
         Some(Cmd::Attach { id }) => {
-            attach::run(paths, id)?;
+            attach::run(paths, id, false)?;
             return Ok(ExitCode::SUCCESS);
         }
         Some(Cmd::Shutdown) => Request::Shutdown,
@@ -470,24 +510,18 @@ impl Entry {
     }
 
     fn beat(&mut self, beat: Beat) {
-        match beat {
-            Beat::Text(text) => self.preview.stream(&text, false),
-            Beat::Thinking(text) => self.preview.stream(&text, true),
-            beat => self.preview.push(beat),
-        }
-        match self.preview.beats.last_mut() {
-            Some(Beat::Text(text) | Beat::Thinking(text)) if text.len() > LINE_BYTES => {
-                let cut = text.ceil_char_boundary(text.len() - LINE_BYTES + '…'.len_utf8());
-                text.replace_range(..cut, "…");
-            }
-            _ => {}
-        }
-        let excess = self.preview.beats.len().saturating_sub(TAIL);
-        self.preview.beats.drain(..excess);
+        push_preview(&mut self.preview, beat);
     }
 
     fn clear_preview(&mut self) {
-        self.preview.beats.clear();
+        self.replace_preview(Vec::new());
+    }
+
+    fn replace_preview(&mut self, beats: Vec<Beat>) {
+        self.preview = Render {
+            beats,
+            ..Render::default()
+        };
     }
 
     fn output(&mut self, text: String) {
@@ -501,6 +535,23 @@ impl Entry {
             beats: self.preview.beats.clone(),
         }
     }
+}
+
+fn push_preview(preview: &mut Render, beat: Beat) {
+    match beat {
+        Beat::Text(text) => preview.stream(&text, false),
+        Beat::Thinking(text) => preview.stream(&text, true),
+        beat => preview.push(beat),
+    }
+    match preview.beats.last_mut() {
+        Some(Beat::Text(text) | Beat::Thinking(text)) if text.len() > LINE_BYTES => {
+            let cut = text.ceil_char_boundary(text.len() - LINE_BYTES + '…'.len_utf8());
+            text.replace_range(..cut, "…");
+        }
+        _ => {}
+    }
+    let excess = preview.beats.len().saturating_sub(TAIL);
+    preview.beats.drain(..excess);
 }
 
 fn label(text: &str, field: &str) -> Result<String> {
@@ -581,7 +632,7 @@ impl Manager {
         Ok(Response::Ok)
     }
 
-    fn launch(&mut self, id: &str) -> Result<()> {
+    fn launch(&mut self, id: &str, allow_missing_conversation: bool) -> Result<()> {
         ensure!(!self.shutting_down, "the manager is shutting down");
         ensure!(
             self.entries.values().filter(|e| e.live.is_some()).count() < LIVE_LIMIT,
@@ -595,7 +646,7 @@ impl Manager {
         entry.row.phase = Phase::Starting;
         entry.clear_preview();
         self.persist()?;
-        if let Err(error) = self.spawn(id) {
+        if let Err(error) = self.spawn(id, allow_missing_conversation) {
             let entry = self
                 .entries
                 .get_mut(id)
@@ -608,7 +659,7 @@ impl Manager {
         Ok(())
     }
 
-    fn spawn(&mut self, id: &str) -> Result<()> {
+    fn spawn(&mut self, id: &str, allow_missing_conversation: bool) -> Result<()> {
         let entry = self
             .entries
             .get_mut(id)
@@ -616,7 +667,14 @@ impl Manager {
         let (mut socket, runner) = UnixStream::pair()?;
         socket.set_write_timeout(Some(IO_TIMEOUT))?;
         let reader = socket.try_clone()?;
-        write_frame(&mut socket, &entry.row)?;
+        write_frame(
+            &mut socket,
+            &RunnerSetup {
+                row: entry.row.clone(),
+                allow_missing_conversation,
+                supports_replace_preview: true,
+            },
+        )?;
         let log = log_file(&self.dir, &format!("{id}.log"))?;
         let (hub, terminal) = pty::open()?;
         let control_fd = unsafe { libc::fcntl(runner.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
@@ -719,12 +777,12 @@ impl Manager {
                     phase: Phase::Starting,
                 });
                 self.entries.insert(id.clone(), entry);
-                self.launch(&id)?;
+                self.launch(&id, false)?;
                 Ok(Response::Started(id))
             }
             Request::Resume { id } => {
                 let id = self.id(&id)?;
-                self.launch(&id)?;
+                self.launch(&id, true)?;
                 Ok(Response::Started(id))
             }
             Request::Stop { id } => {
@@ -759,9 +817,6 @@ impl Manager {
             Some(RunnerEvent::Conversation(id)) => {
                 if entry.row.spec.conversation != id {
                     entry.row.spec.conversation = id;
-                    if entry.row.phase == Phase::Idle {
-                        entry.clear_preview();
-                    }
                     self.persist()?;
                 }
             }
@@ -771,6 +826,7 @@ impl Manager {
             Some(RunnerEvent::Phase(Phase::Stopped)) => entry.row.phase = Phase::Stopped,
             Some(RunnerEvent::Phase(_)) => (),
             Some(RunnerEvent::Preview(beat)) => entry.beat(beat),
+            Some(RunnerEvent::ReplacePreview(beats)) => entry.replace_preview(beats),
             Some(RunnerEvent::Closed) => entry.row.phase = Phase::Stopped,
             Some(RunnerEvent::Fatal(error)) => {
                 entry.row.phase = Phase::Failed;
@@ -875,7 +931,12 @@ fn handle(stream: &mut UnixStream, manager: &mut Manager, token: &str) -> Result
     let envelope: Envelope =
         read_frame(&mut BufReader::new(&*stream))?.context("missing manager request")?;
     ensure!(envelope.token == token, "manager authentication failed");
-    if let Request::Attach { id, size } = envelope.request {
+    if let Request::Attach {
+        id,
+        size,
+        transcripts,
+    } = envelope.request
+    {
         let id = manager.id(&id)?;
         let entry = &manager.entries[&id];
         ensure!(
@@ -886,8 +947,12 @@ fn handle(stream: &mut UnixStream, manager: &mut Manager, token: &str) -> Result
             .live
             .as_ref()
             .context("this session has no live runner; resume it first")?;
-        live.hub
-            .attach(stream.try_clone()?, size, live.socket.try_clone()?)?;
+        live.hub.attach(
+            stream.try_clone()?,
+            size,
+            live.socket.try_clone()?,
+            transcripts,
+        )?;
         return Ok(None);
     }
     manager.request(envelope.request).map(Some)
@@ -936,10 +1001,10 @@ pub fn child() -> Result<ExitCode> {
         return Err(io::Error::last_os_error().into());
     }
     let stream = UnixStream::from(unsafe { OwnedFd::from_raw_fd(3) });
-    let row: Row =
+    let setup: RunnerSetup =
         read_frame(&mut BufReader::with_capacity(1, &stream))?.context("missing runner setup")?;
     let mut reply = stream.try_clone()?;
-    let result = open_runner(row, stream);
+    let result = open_runner(setup, stream);
     let event = match &result {
         Ok(_) => RunnerEvent::Closed,
         Err(error) => RunnerEvent::Fatal(format!("{error:#}")),
@@ -948,19 +1013,32 @@ pub fn child() -> Result<ExitCode> {
     result
 }
 
-fn open_runner(row: Row, stream: UnixStream) -> Result<ExitCode> {
+impl RunnerSetup {
+    fn conversation_for_launch(&self, db: &Path) -> Result<Option<String>> {
+        if let Some(id) = &self.row.spec.conversation
+            && self.allow_missing_conversation
+            && !Store::open(db, self.row.spec.workspace.clone())?.has_conversation(id)?
+        {
+            return Ok(None);
+        }
+        Ok(self.row.spec.conversation.clone())
+    }
+}
+
+fn open_runner(setup: RunnerSetup, stream: UnixStream) -> Result<ExitCode> {
     let paths = Paths::from_env()?;
+    let row = &setup.row;
     ensure!(
         row.spec.workspace.canonicalize()? == row.spec.workspace
             && find_workspace(&row.spec.workspace) == row.spec.workspace,
         "this workspace moved or its root changed; start a new managed session for the new location"
     );
     let overrides = config::Overrides {
-        profile: row.spec.profile,
+        profile: row.spec.profile.clone(),
         ..Default::default()
     };
     let args = AgentArgs {
-        name: Some(row.spec.name),
+        name: Some(row.spec.name.clone()),
         provider: None,
         model: None,
         max_steps: None,
@@ -974,8 +1052,9 @@ fn open_runner(row: Row, stream: UnixStream) -> Result<ExitCode> {
     };
     let launch = Launch {
         stream,
+        supports_replace_preview: setup.supports_replace_preview,
         workspace: row.spec.workspace.clone(),
-        conversation: row.spec.conversation,
+        conversation: setup.conversation_for_launch(&paths.session_db())?,
     };
     run_agent(
         &row.spec.workspace,
@@ -990,6 +1069,7 @@ fn open_runner(row: Row, stream: UnixStream) -> Result<ExitCode> {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Result;
     use std::io::Cursor;
     use std::sync::mpsc;
 
@@ -997,7 +1077,10 @@ mod tests {
 
     use crate::team::Beat;
 
-    use super::{Entry, FRAME, Manager, Phase, Request, Row, Spec, TAIL, read_frame, write_frame};
+    use super::{
+        Entry, FRAME, Manager, Phase, Request, Row, RunnerSetup, Spec, Store, TAIL, read_frame,
+        write_frame,
+    };
 
     #[test]
     fn frames_keep_request_boundaries_and_reject_oversized_or_partial_messages() {
@@ -1016,6 +1099,107 @@ mod tests {
         assert!(read_frame::<Request>(&mut input).unwrap().is_none());
         assert!(read_frame::<Request>(&mut Cursor::new(b"\"List\"")).is_err());
         assert!(read_frame::<Request>(&mut Cursor::new(vec![b'a'; FRAME + 1])).is_err());
+    }
+
+    #[test]
+    fn attach_defaults_to_the_legacy_wire_format() {
+        let legacy = serde_json::json!({
+            "Attach": {
+                "id": "session",
+                "size": { "rows": 24, "cols": 80, "xpixel": 0, "ypixel": 0 }
+            }
+        });
+        let request: Request = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(matches!(
+            request,
+            Request::Attach {
+                transcripts: false,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(request).unwrap(), legacy);
+
+        let mut requested = legacy;
+        requested["Attach"]["transcripts"] = serde_json::json!(true);
+        let request: Request = serde_json::from_value(requested.clone()).unwrap();
+        assert!(matches!(
+            request,
+            Request::Attach {
+                transcripts: true,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(request).unwrap(), requested);
+    }
+
+    #[test]
+    fn reopening_a_deleted_conversation_falls_back_only_for_resume() -> Result<()> {
+        let dir = tempdir()?;
+        let workspace = dir.path().join("workspace");
+        let db = dir.path().join("sessions.db");
+        let store = Store::open(&db, workspace.clone())?;
+        let id = store.begin("openai", "model")?;
+        let row = Row {
+            id: "managed-id".into(),
+            spec: Spec {
+                workspace,
+                name: "kept label".into(),
+                project: None,
+                profile: None,
+                conversation: Some(id.clone()),
+            },
+            phase: Phase::Stopped,
+        };
+        let mut resume: RunnerSetup = serde_json::from_value(serde_json::to_value(&row)?)?;
+        assert!(!resume.supports_replace_preview);
+        assert!(!resume.allow_missing_conversation);
+        resume.allow_missing_conversation = true;
+        resume.supports_replace_preview = true;
+        let old_runner: Row = serde_json::from_value(serde_json::to_value(&resume)?)?;
+        assert_eq!(old_runner.id, row.id);
+        assert_eq!(
+            resume.conversation_for_launch(&db)?.as_deref(),
+            Some(id.as_str())
+        );
+        store.delete(&id)?;
+
+        assert!(resume.conversation_for_launch(&db)?.is_none());
+        assert_eq!(resume.row.spec.conversation.as_deref(), Some(id.as_str()));
+        assert_eq!(resume.row.spec.name, "kept label");
+        resume.allow_missing_conversation = false;
+        assert_eq!(
+            resume.conversation_for_launch(&db)?.as_deref(),
+            Some(id.as_str())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preview_replacement_drops_old_text_and_spend_even_without_a_new_id() {
+        let mut entry = Entry::new(Row {
+            id: "managed-id".into(),
+            spec: Spec {
+                workspace: "/workspace".into(),
+                name: "test".into(),
+                project: None,
+                profile: None,
+                conversation: Some("same-id".into()),
+            },
+            phase: Phase::Idle,
+        });
+        entry.beat(Beat::Text("abandoned answer".into()));
+        entry.beat(Beat::Spend {
+            input: 4,
+            output: 9,
+            cost: 2.0,
+        });
+        entry.replace_preview(vec![Beat::Prompt("retained prompt".into())]);
+        let view = entry.snapshot();
+        assert_eq!(view.row.spec.conversation.as_deref(), Some("same-id"));
+        assert_eq!(view.beats, [Beat::Prompt("retained prompt".into())]);
+        assert!(view.lines.is_empty());
+        entry.replace_preview(Vec::new());
+        assert!(entry.snapshot().beats.is_empty());
     }
 
     #[test]

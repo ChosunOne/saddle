@@ -22,7 +22,7 @@ const DETACH: u8 = 0x1d;
 const DETACH_CSI: &[u8] = b"\x1b[93;5u";
 const RESET: &[u8] = b"\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[0m\x1b[?1049l\x1b[?25h";
 
-pub(super) fn run(paths: &Paths, id: String) -> Result<()> {
+pub(super) fn run(paths: &Paths, id: String, transcripts: bool) -> Result<()> {
     let input = stdin();
     let mut output = stdout();
     ensure!(
@@ -36,6 +36,7 @@ pub(super) fn run(paths: &Paths, id: String) -> Result<()> {
         Request::Attach {
             id,
             size: size(dimensions),
+            transcripts,
         },
     )?;
     match response {
