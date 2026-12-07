@@ -54,18 +54,18 @@ fn stamp(seconds: u64) -> Option<String> {
 }
 
 pub fn quota(page: &Value) -> Option<Quota> {
-    windows(
+    Some(windows(
         page.get("rate_limit")?,
         ["primary_window", "secondary_window"],
-    )
+    ))
 }
 
 pub(super) fn stream_quota(event: &Value) -> Option<Quota> {
-    let limits = event.get("rate_limits")?;
-    windows(limits, ["primary", "secondary"])
+    let quota = windows(event.get("rate_limits")?, ["primary", "secondary"]);
+    (!quota.is_empty()).then_some(quota)
 }
 
-fn windows(limits: &Value, fields: [&str; 2]) -> Option<Quota> {
+fn windows(limits: &Value, fields: [&str; 2]) -> Quota {
     let mut windows = Vec::new();
     for field in fields {
         let window = &limits[field];
@@ -94,10 +94,10 @@ fn windows(limits: &Value, fields: [&str; 2]) -> Option<Quota> {
             reset: window["reset_at"].as_u64().and_then(stamp),
         });
     }
-    (!windows.is_empty()).then_some(Quota {
+    Quota {
         windows,
         ..Quota::default()
-    })
+    }
 }
 
 #[cfg(test)]
