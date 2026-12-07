@@ -2398,7 +2398,8 @@ changed came back on a model it had never used.
   `provider`/`model`, and the interface switches to it when it differs from what is in force —
   silently, because the resume note has already said what came back. A model that is no longer
   configured is an error note that names it and keeps the current one, rather than a conversation
-  quietly moving to a model nobody chose.
+  quietly moving to a model nobody chose. The TUI's startup lookup for context windows and
+  prices also uses the conversation's active model, not the provider's configured default.
 - **Rewinding, forking and cloning carry it too**, because they read the same row; a fork copies the
   row as it copies the branch (D53).
 - **A running session is not moved by a config change at all.** `/reload` reads the settings again

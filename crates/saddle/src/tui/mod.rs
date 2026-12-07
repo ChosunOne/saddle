@@ -2298,7 +2298,7 @@ impl Controller {
         if name.is_empty() {
             return Ok(());
         }
-        let p = self.build(&name)?;
+        let p = self.build_model(&name, Some(&app.header.model))?;
         let cache = self.paths.reported_windows();
         let events = self.events.clone();
         thread::Builder::new()
@@ -2456,7 +2456,7 @@ impl Controller {
             return Ok(());
         }
         let user = UserConfig::load(&self.paths.user_config())?;
-        let config = provider::endpoint(&name, &user.providers)?;
+        let config = provider::resolve(&name, &user.providers, Some(&app.header.model))?;
         let reported = provider::Reported::stored(&self.paths.reported_windows());
         let window = provider::context_window(&config, &reported);
         if window != app.header.context_window {
@@ -2871,7 +2871,7 @@ impl Drop for Screen {
 #[cfg(test)]
 mod tests {
     use crate::agent::Resumed;
-    use crate::provider::Usage;
+    use crate::provider::{ModelInfo, Reported, Usage};
     use crate::tui::Header;
     use crate::tui::image::Fit;
     use crate::tui::notify::Notify;
@@ -3286,6 +3286,34 @@ mod tests {
         assert_eq!(app.header.model, "kept");
         let written = fs::read_to_string(c.paths.user_config()).unwrap();
         assert!(written.contains("kept"), "{written}");
+    }
+
+    #[test]
+    fn startup_window_lookup_uses_the_conversation_model_without_a_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = controller(
+            dir.path(),
+            "provider = \"openai-chatgpt\"\n[providers.openai-chatgpt]\nbase-url = \"http://127.0.0.1:1\"\n",
+        );
+        let mut app = an_app();
+        app.header.provider = "openai-chatgpt".into();
+        app.header.model = "saved-model".into();
+        let active = c
+            .build_model(&app.header.provider, Some(&app.header.model))
+            .unwrap();
+        let mut reported = Reported::default();
+        reported.record(
+            &active.config.base_url,
+            &[ModelInfo {
+                id: app.header.model.clone(),
+                context_window: Some(234_567),
+                price: None,
+            }],
+        );
+        reported.save(&c.paths.reported_windows()).unwrap();
+        c.ask_window(&mut app).unwrap();
+        c.settle_window(&mut app).unwrap();
+        assert_eq!(app.header.context_window, 234_567);
     }
 
     #[test]
