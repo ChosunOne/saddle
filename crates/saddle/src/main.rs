@@ -25,6 +25,7 @@ mod file_read;
 mod fs_access;
 mod goal;
 mod ignore;
+mod manager;
 mod mcp;
 mod net;
 mod network;
@@ -53,7 +54,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use saddle_cap::Principal;
 use saddle_cap::policy::McpGrant;
@@ -155,6 +156,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SessionCmd,
     },
+    #[command(about = "Run and steer sessions across workspaces in one terminal")]
+    Manage {
+        #[command(subcommand)]
+        cmd: Option<manager::Cmd>,
+    },
     Audit {
         #[command(subcommand)]
         cmd: AuditCmd,
@@ -213,7 +219,7 @@ enum AuditCmd {
 }
 
 fn main() -> ExitCode {
-    {
+    let hidden = {
         let mut args = env::args_os().skip(1);
         match args.next().as_deref() {
             Some(arg) if arg == "__sandbox" => saddle_sandbox::helper_main(),
@@ -223,11 +229,12 @@ fn main() -> ExitCode {
                     _ => ExitCode::FAILURE,
                 };
             }
-            _ => {}
+            Some(arg) if arg == "__manager" => Some(manager::daemon()),
+            Some(arg) if arg == "__managed_runner" => Some(manager::child()),
+            _ => None,
         }
-    }
-    let cli = Cli::parse();
-    match run(cli) {
+    };
+    match hidden.unwrap_or_else(|| run(Cli::parse())) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("saddle: {e:#}");
@@ -250,6 +257,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
     }) = &cli.cmd
     {
         return decide(&paths, *decision_provider, *list_models);
+    }
+    if let Some(Cmd::Manage { cmd }) = cli.cmd {
+        ensure!(
+            cli.grant.is_empty() && cli.revoke.is_empty() && cli.session.is_none(),
+            "managed sessions use workspace policy and named profiles; use `manage start --conversation` for a saved conversation"
+        );
+        return manager::cli(&paths, &cli.dir, cli.profile, cmd);
     }
     let migrated: Vec<PathBuf> =
         config::migrate(&paths.user_config(), &paths.policies_dir()).unwrap_or_default();
@@ -291,8 +305,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
         theme: cli.use_theme,
     };
     match cli.cmd {
-        None => run_agent(&cli.dir, None, cli.agent, paths, created, one),
-        Some(Cmd::Run { prompt, agent }) => run_agent(&cli.dir, prompt, agent, paths, created, one),
+        None => run_agent(&cli.dir, None, cli.agent, paths, created, one, None),
+        Some(Cmd::Run { prompt, agent }) => {
+            run_agent(&cli.dir, prompt, agent, paths, created, one, None)
+        }
         Some(Cmd::Tools { config }) => {
             if config {
                 print!("{}", standard::DEFAULT_PROFILES);
@@ -316,7 +332,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Some(Cmd::Logout { provider }) => logout(&provider, &paths),
         Some(Cmd::Session { cmd }) => session_cmd(cmd, &paths),
         Some(Cmd::Decide { .. }) => unreachable!("handled above"),
-        Some(Cmd::Audit { .. }) => unreachable!("handled above"),
+        Some(Cmd::Audit { .. } | Cmd::Manage { .. }) => unreachable!("handled above"),
     }
 }
 
@@ -333,6 +349,7 @@ fn run_agent(
     paths: paths::Paths,
     created: Vec<String>,
     one: OneRun<'_>,
+    managed: Option<manager::Launch>,
 ) -> Result<ExitCode> {
     let user = UserConfig::load(&paths.user_config())?;
     let picked = {
@@ -343,18 +360,51 @@ fn run_agent(
         gate_workspace(&paths, &workspace, one.session)?
     };
     let session = picked.as_deref().unwrap_or(one.session);
+    let managed_store = if let Some(launch) = &managed {
+        Some(store::Store::open(
+            &paths.session_db(),
+            launch.workspace.clone(),
+        )?)
+    } else {
+        None
+    };
+    let saved_model = if let (Some(store), Some(id)) = (
+        &managed_store,
+        managed
+            .as_ref()
+            .and_then(|launch| launch.conversation.as_deref()),
+    ) {
+        ensure!(
+            store.has_conversation(id)?,
+            "no saved conversation {id} in this workspace"
+        );
+        store.model_of(id)?
+    } else {
+        None
+    };
     let auth = auth::AuthStore::load(&paths.auth_store())?;
     let mut reported = provider::Reported::stored(&paths.reported_windows());
-    let interactive =
-        prompt.is_none() && !args.json && io::stdin().is_terminal() && io::stdout().is_terminal();
+    let interactive = managed.is_none()
+        && prompt.is_none()
+        && !args.json
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal();
     let mut notes = created;
-    let (provider, start) = match args.provider.or_else(|| user.provider.clone()) {
+    let provider_name = args
+        .provider
+        .or_else(|| saved_model.as_ref().map(|m| m.provider.clone()))
+        .or_else(|| user.provider.clone());
+    let model = args
+        .model
+        .as_deref()
+        .or_else(|| saved_model.as_ref().map(|m| m.model.as_str()));
+    let (provider, start) = match provider_name {
         None if interactive => (None, tui::Start::ChooseProvider),
         None => bail!(
             "no provider chosen: run `saddle` to pick one, or pass -p (built in: {})",
             provider::builtin_names().join(", ")
         ),
-        Some(name) => match provider::resolve(&name, &user.providers, args.model.as_deref()) {
+        Some(name) => match provider::resolve(&name, &user.providers, model) {
             Ok(config) => {
                 let mut p = Provider::new(&name, config, auth.key(&name), &reported)
                     .with_stored_oauth(&paths.auth_store());
@@ -379,7 +429,12 @@ fn run_agent(
         },
     };
 
-    let mut session = Session::open_with(dir, Some(session), one.overrides)?;
+    let mut session = Session::open_at(
+        dir,
+        Some(session),
+        one.overrides,
+        managed.as_ref().map(|launch| launch.workspace.as_path()),
+    )?;
     session.search = provider
         .as_ref()
         .and_then(provider::Provider::search_target);
@@ -406,7 +461,9 @@ fn run_agent(
             }
         },
     };
-    if let Err(e) = tui::theme_selected(&user) {
+    if managed.is_none()
+        && let Err(e) = tui::theme_selected(&user)
+    {
         notes.push(format!("{e:#}"));
     }
     let header = tui::Header {
@@ -436,7 +493,10 @@ fn run_agent(
         theme: one.theme.clone().or_else(|| user.ui.theme.clone()),
         keys: user.keys.clone(),
     };
-    let store = store::Store::open(&paths.session_db(), session.setup.workspace.clone())?;
+    let store = match managed_store {
+        Some(store) => store,
+        None => store::Store::open(&paths.session_db(), session.setup.workspace.clone())?,
+    };
     let latest = if args.resume_latest {
         let found = store.latest()?;
         if found.is_none() {
@@ -447,11 +507,10 @@ fn run_agent(
         None
     };
     let max_steps = header.max_steps;
-    let mcp_notes = {
-        let mut registry = mem::take(&mut session.mcp);
-        let notes = registry.start_direct(&mut session);
-        session.mcp = registry;
-        notes
+    let mcp_notes = if managed.is_none() {
+        start_direct_mcp(&mut session)
+    } else {
+        Vec::new()
     };
     let base = agent::base_prompt(&session, &context);
     let system = agent::system_prompt(&session, &context);
@@ -472,6 +531,28 @@ fn run_agent(
     agent.set_goal_settings(goal::Settings::from_config(&user.goal));
     agent.set_initial_name(args.name);
 
+    if let Some(launch) = managed {
+        let saved = launch
+            .conversation
+            .as_deref()
+            .map(|id| agent.resume(id))
+            .transpose()?;
+        let conversation = agent.ensure_saved()?;
+        let mcp_notes = start_direct_mcp(&mut session);
+        let items = if let Some(saved) = saved {
+            saved.restore(&mut session);
+            session.mcp.restore(&saved.declared);
+            saved.items
+        } else {
+            Vec::new()
+        };
+        agent.refresh_tools(session.declared_tools());
+        session.conversation = Some(conversation.clone());
+        let mut notes = header.notes;
+        notes.push(format!("{} · {}", header.provider, header.model));
+        notes.extend(mcp_notes);
+        return launch.run(agent, session, conversation, notes, items);
+    }
     if interactive {
         tui::run(agent, session, header, paths, start, latest)?;
         return Ok(ExitCode::SUCCESS);
@@ -519,6 +600,13 @@ fn run_agent(
     let code = result?;
     closed?;
     Ok(code)
+}
+
+fn start_direct_mcp(session: &mut Session) -> Vec<String> {
+    let mut registry = mem::take(&mut session.mcp);
+    let notes = registry.start_direct(session);
+    session.mcp = registry;
+    notes
 }
 
 fn converse(

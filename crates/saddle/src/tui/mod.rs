@@ -2,6 +2,7 @@ use crate::compact::Event as CompactEvent;
 use crate::compact::Settings;
 use crate::config::Overrides;
 use crate::context;
+use crate::diagnostics;
 use crate::plugins::HostFailure;
 use crate::plugins::services::ModelUsage;
 use crate::plugins::services::panel::PanelView;
@@ -81,8 +82,9 @@ use ratatui::crossterm::terminal::{
     EnterAlternateScreen, enable_raw_mode, supports_keyboard_enhancement,
 };
 
+pub(crate) use app::AgentEvent;
 pub use app::Header;
-use app::{Action, AgentEvent, App, Drawn, NoteKind, Placed};
+use app::{Action, App, Drawn, NoteKind, Placed};
 use login::{CUSTOM_LABEL, Choice, Draft, Listed, Login, LoginRequest, Pick};
 use notify::Focus;
 use permissions::{Kind, Permissions, Row};
@@ -103,7 +105,7 @@ use sessions::SessionPicker;
 use settings::{Change, SettingsDialog, Values};
 use status::Template;
 
-enum Command {
+pub(crate) enum Command {
     Prompt { text: String, skill: Option<String> },
     BackgroundTurn,
     Clear,
@@ -127,6 +129,7 @@ enum Command {
     OpenWorker(String),
     WorkerBack,
     Profile(String),
+    ManagedProfile(Option<String>),
     Delete(String),
     Effort(Effort),
     Shell { command: String, share: bool },
@@ -160,7 +163,7 @@ pub fn run(
     let team = session.team.steering();
     let worker = thread::Builder::new()
         .name("saddle-agent".into())
-        .spawn(move || work(agent, session, cmd_rx, ev_tx))
+        .spawn(move || work(agent, session, cmd_rx, ev_tx, false))
         .context("starting the agent thread")?;
 
     let store = store::Store::open(&paths.session_db(), header.workspace.clone())?;
@@ -257,11 +260,12 @@ fn theme_from_config(paths: &Paths, selected: &Option<String>) -> Result<Theme> 
     theme::build(&name, &user.themes)
 }
 
-fn work(
+pub(crate) fn work(
     mut agent: Agent,
     mut session: Session,
     commands: Receiver<Command>,
     events: Sender<AgentEvent>,
+    managed: bool,
 ) -> Result<()> {
     let mut ui = ChannelUi(events.clone());
     session.questions = Some(Box::new(ChannelQuestions {
@@ -332,6 +336,8 @@ fn work(
         if matches!(&command, Command::Prompt { .. }) {
             completion_requested = false;
         }
+        let report_config =
+            managed && matches!(&command, Command::ManagedProfile(_) | Command::Reload);
         match command {
             Command::BackgroundTurn => match agent.background_turn(&mut session, &mut ui) {
                 Ok(end) => {
@@ -408,6 +414,18 @@ fn work(
                     }
                 }
             }
+            Command::ManagedProfile(name) => match session.switch_profile(name.as_deref()) {
+                Ok(()) => agent.refresh_extensions(&session, &mut ui),
+                Err(error) if error.is::<HostFailure>() => {
+                    fatal = Some(format!("{error:#}"));
+                    break;
+                }
+                Err(error) => {
+                    let _ = events.send(AgentEvent::ConfigurationError(format!(
+                        "profile unchanged: {error:#}"
+                    )));
+                }
+            },
             Command::SetMaxSteps(n) => agent.set_max_steps(n),
             Command::SetWindow(window) => agent.set_window(window),
             Command::SetPrice(price) => agent.set_price(price),
@@ -698,6 +716,10 @@ fn work(
                 }
             }
             Command::Quit => break,
+        }
+        if report_config {
+            let _ = events.send(AgentEvent::Grants(diagnostics::report(&session)));
+            let _ = events.send(AgentEvent::Configured(session.setup.profile.clone()));
         }
         last_activity = Instant::now();
     }

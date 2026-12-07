@@ -36,7 +36,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use cap_std::fs::Dir;
 use saddle_cap::policy::{NetGrant, POLICY_FILE, TOOL_READ_ROLES, TOOL_WRITE_ROLES, ToolReadGrant};
 use saddle_cap::sandbox::SandboxExtras;
@@ -165,15 +165,24 @@ pub struct Setup {
 
 impl Setup {
     pub fn load(start: &Path, tmp: &Path, overrides: &Overrides) -> Result<Self> {
-        Self::load_layered(start, tmp, overrides).map(|(setup, _)| setup)
+        Self::load_layered(start, tmp, overrides, None).map(|(setup, _)| setup)
     }
 
-    fn load_layered(start: &Path, tmp: &Path, overrides: &Overrides) -> Result<(Self, Policy)> {
+    fn load_layered(
+        start: &Path,
+        tmp: &Path,
+        overrides: &Overrides,
+        expected_workspace: Option<&Path>,
+    ) -> Result<(Self, Policy)> {
         let paths = Paths::from_env()?;
         let start = start
             .canonicalize()
             .with_context(|| format!("{}", start.display()))?;
         let workspace = find_workspace(&start);
+        ensure!(
+            expected_workspace.is_none_or(|path| workspace == path),
+            "workspace root changed; open a new session for the new location"
+        );
         let config_path = paths.user_config();
         let mut user = UserConfig::load(&config_path)?;
         let profile = user.profile_in_force(overrides.profile.as_deref())?;
@@ -710,11 +719,21 @@ pub struct Session {
 
 impl Session {
     pub fn open_with(start: &Path, id: Option<&str>, overrides: &Overrides) -> Result<Self> {
+        Self::open_at(start, id, overrides, None)
+    }
+
+    pub fn open_at(
+        start: &Path,
+        id: Option<&str>,
+        overrides: &Overrides,
+        expected_workspace: Option<&Path>,
+    ) -> Result<Self> {
         resources::raise_open_files();
         let id = id.map(str::to_owned).unwrap_or_else(session_id);
         let run = format!("{id}-{}", session_id());
         let tmp = PrivateTmp::create(&run)?;
-        let (setup, policy) = Setup::load_layered(start, tmp.path(), overrides)?;
+        let (setup, policy) =
+            Setup::load_layered(start, tmp.path(), overrides, expected_workspace)?;
         let policy = setup.with_tool_roles(policy);
         let sandbox = saddle_sandbox::availability();
 
@@ -804,8 +823,12 @@ impl Session {
     pub(crate) fn derive(&self, id: &str) -> Result<Self> {
         let run = format!("{id}-{}", session_id());
         let tmp = PrivateTmp::create(&run)?;
-        let (setup, policy) =
-            Setup::load_layered(&self.setup.start, tmp.path(), &self.setup.overrides)?;
+        let (setup, policy) = Setup::load_layered(
+            &self.setup.start,
+            tmp.path(),
+            &self.setup.overrides,
+            Some(&self.setup.workspace),
+        )?;
         let policy = setup.with_tool_roles(policy);
         let mut audit = AuditLog::create(&setup.paths.audit_dir(), &run)?;
         audit.event(
@@ -894,8 +917,12 @@ impl Session {
     }
 
     pub fn reload_policy(&mut self) -> Result<()> {
-        let (fresh, policy) =
-            Setup::load_layered(&self.setup.start, self._tmp.path(), &self.setup.overrides)?;
+        let (fresh, policy) = Setup::load_layered(
+            &self.setup.start,
+            self._tmp.path(),
+            &self.setup.overrides,
+            Some(&self.setup.workspace),
+        )?;
         let policy = fresh.with_tool_roles(policy);
         let file_roots = fresh.open_file_roots()?;
         let workers = self.team.stop_all();

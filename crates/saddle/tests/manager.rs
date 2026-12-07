@@ -1,0 +1,254 @@
+#![cfg(unix)]
+
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::net::UnixListener;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::ptr;
+use std::thread;
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+struct ManagerTest(TempDir);
+
+impl ManagerTest {
+    fn control(&self) -> PathBuf {
+        self.0.path().join("s/saddle/manager/control.sock")
+    }
+
+    fn command(&self, workspace: &Path, args: &[&str]) -> Command {
+        let base = self.0.path();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_saddle"));
+        cmd.arg("-C")
+            .arg(workspace)
+            .arg("manage")
+            .args(args)
+            .env("HOME", base.join("h"))
+            .env("XDG_STATE_HOME", base.join("s"))
+            .env("XDG_CONFIG_HOME", base.join("c"))
+            .env("XDG_CACHE_HOME", base.join("cache"))
+            .env("SADDLE_MANAGER_TEST_KEY", "dummy");
+        cmd
+    }
+
+    fn run(&self, workspace: &Path, args: &[&str]) -> String {
+        let result = self.command(workspace, args).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    }
+
+    fn wait_idle(&self, workspace: &Path, id: &str) {
+        until(|| {
+            let view = self.run(workspace, &["show", id]);
+            let phase = view.split_whitespace().nth(1);
+            assert!(
+                !matches!(phase, Some("Failed" | "Stopped" | "Interrupted")),
+                "{view}"
+            );
+            phase == Some("Idle")
+        });
+    }
+
+    fn shutdown(&self) {
+        self.run(self.0.path(), &["shutdown"]);
+        until(|| !self.control().exists());
+    }
+}
+
+impl Drop for ManagerTest {
+    fn drop(&mut self) {
+        if self.control().exists() {
+            let _ = self.command(self.0.path(), &["shutdown"]).output();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.control().exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+#[track_caller]
+fn until(mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !done() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the manager"
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+}
+
+struct Attached(Child);
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn open_pty() -> io::Result<(File, File)> {
+    let (mut master, mut slave) = (-1, -1);
+    let mut size = libc::winsize {
+        ws_row: 24,
+        ws_col: 96,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    if unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &raw mut size,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) })
+}
+
+fn detach(mut command: Command, mut master: File, slave: File) {
+    command
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave);
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = Attached(command.spawn().unwrap());
+    let mut rendered = Vec::new();
+    until(|| {
+        let mut poll = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let count = unsafe { libc::poll(&mut poll, 1, 30) };
+        if count > 0 && poll.revents & libc::POLLIN != 0 {
+            let mut chunk = [0; 8192];
+            let read = master.read(&mut chunk).unwrap();
+            rendered.extend_from_slice(&chunk[..read]);
+        }
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "dashboard exited early: {}",
+            String::from_utf8_lossy(&rendered)
+        );
+        String::from_utf8_lossy(&rendered).contains("Saddle manager")
+    });
+    master.write_all(b"q").unwrap();
+    until(|| {
+        child.0.try_wait().unwrap().is_some_and(|status| {
+            assert!(status.success(), "dashboard failed to detach: {status}");
+            true
+        })
+    });
+}
+
+#[test]
+fn manager_lists_multiple_workspaces_and_resumes_after_restart() {
+    let test = ManagerTest(tempfile::Builder::new().prefix("sm").tempdir().unwrap());
+    let base = test.0.path();
+    let control = test.control();
+    let manager_dir = control.parent().unwrap();
+    fs::create_dir_all(manager_dir).unwrap();
+    match UnixListener::bind(&control) {
+        Ok(socket) => {
+            drop(socket);
+            fs::remove_file(&control).unwrap();
+            fs::remove_dir(manager_dir).unwrap();
+        }
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            eprintln!("skipping manager lifecycle: execution sandbox denies Unix sockets");
+            return;
+        }
+        Err(error) => panic!("Unix socket probe failed: {error}"),
+    }
+    let (one, two) = (base.join("one"), base.join("two"));
+    fs::create_dir_all(one.join(".git")).unwrap();
+    fs::create_dir_all(two.join(".git")).unwrap();
+    fs::create_dir(base.join("h")).unwrap();
+    let config = base.join("c/saddle");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        r#"
+provider = "test"
+[providers.test]
+api = "openai"
+base-url = "http://127.0.0.1:1/v1"
+model = "test-model"
+api-key-env = "SADDLE_MANAGER_TEST_KEY"
+"#,
+    )
+    .unwrap();
+
+    assert!(test.run(&one, &["list"]).is_empty());
+    let id_one = test.run(&one, &["start", "first"]);
+    let id_two = test.run(&two, &["start", "second", "--project", "other"]);
+    let (id_one, id_two) = (id_one.trim(), id_two.trim());
+    assert_ne!(id_one, id_two);
+    test.wait_idle(&one, id_one);
+    test.wait_idle(&two, id_two);
+    let list = test.run(&one, &["list"]);
+    assert!(
+        list.contains(&format!(
+            "{id_one}  Idle  -  first  {}",
+            one.canonicalize().unwrap().display()
+        )),
+        "{list}"
+    );
+    assert!(
+        list.contains(&format!(
+            "{id_two}  Idle  other  second  {}",
+            two.canonicalize().unwrap().display()
+        )),
+        "{list}"
+    );
+
+    match open_pty() {
+        Ok((master, slave)) => detach(test.command(&one, &[]), master, slave),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+            ) =>
+        {
+            eprintln!("skipping dashboard detach check: PTY unavailable: {error}");
+        }
+        Err(error) => panic!("PTY setup failed: {error}"),
+    }
+    assert_eq!(
+        test.run(&two, &["list"]),
+        list,
+        "detach must leave both workers running"
+    );
+
+    test.shutdown();
+    let stopped = test.run(&two, &["list"]);
+    assert!(stopped.contains(&format!("{id_one}  Stopped")), "{stopped}");
+    assert!(stopped.contains(&format!("{id_two}  Stopped")), "{stopped}");
+    assert_eq!(test.run(&two, &["resume", id_one]).trim(), id_one);
+    test.wait_idle(&two, id_one);
+    assert!(
+        test.run(&two, &["list"])
+            .contains(&format!("{id_two}  Stopped"))
+    );
+    test.shutdown();
+}

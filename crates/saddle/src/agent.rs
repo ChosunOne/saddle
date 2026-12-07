@@ -376,7 +376,6 @@ pub struct Agent {
     store: Option<Store>,
     saved: Option<String>,
     initial_name: Option<String>,
-    lead: Option<Option<String>>,
     compaction: compact::Settings,
     steering: Steer,
     shown_panels: Vec<PanelView>,
@@ -413,7 +412,6 @@ impl Agent {
             store,
             saved: None,
             initial_name: None,
-            lead: None,
             compaction,
             steering: Steer::default(),
             shown_panels: Vec::new(),
@@ -434,9 +432,18 @@ impl Agent {
         self.goal_settings = settings;
     }
 
-    pub fn goal_command(&mut self, session: &mut Session, arg: &str) -> Result<String> {
+    fn with_goal_writer<T>(&self, session: &mut Session, run: impl FnOnce(&mut Session) -> T) -> T {
         session.conversation = self.saved.clone();
-        let reply = goal::person(session, &self.goal_settings, arg)?;
+        match &self.store {
+            Some(store) => store.with_goal_writer(|| run(session)),
+            None => run(session),
+        }
+    }
+
+    pub fn goal_command(&mut self, session: &mut Session, arg: &str) -> Result<String> {
+        let reply = self.with_goal_writer(session, |session| {
+            goal::person(session, &self.goal_settings, arg)
+        })?;
         self.goal_unsaved = session.conversation.is_none() && session.goal.is_some();
         self.goal_bytes = session
             .goal
@@ -451,40 +458,17 @@ impl Agent {
         name: &str,
         ui: &mut dyn Ui,
     ) -> Result<()> {
-        let Some(id) = session.team.conversation(name) else {
+        if session.team.conversation(name).is_none() {
             ui.note(&format!("no worker {name:?} is live"));
             return Ok(());
-        };
-        if self.lead.is_none() {
-            self.lead = Some(self.saved.clone());
         }
-        let resumed = self.resume(&id)?;
-        resumed.restore(session);
-        session.mcp.restore(&resumed.declared);
-        self.refresh_tools(session.declared_tools());
         ui.note(&format!(
             "viewing worker {name}; esc or ctrl+b goes back to the sessions"
         ));
         Ok(())
     }
 
-    pub fn close_worker(&mut self, session: &mut Session, ui: &mut dyn Ui) -> Result<()> {
-        let Some(lead) = self.lead.take() else {
-            return Ok(());
-        };
-        match lead {
-            Some(id) => {
-                let resumed = self.resume(&id)?;
-                resumed.restore(session);
-                session.mcp.restore(&resumed.declared);
-            }
-            None => {
-                self.clear();
-                session.conversation = None;
-                session.goal = None;
-            }
-        }
-        self.refresh_tools(session.declared_tools());
+    pub fn close_worker(&mut self, _session: &mut Session, ui: &mut dyn Ui) -> Result<()> {
         ui.note("back in your own conversation; the workers are still running");
         Ok(())
     }
@@ -506,6 +490,11 @@ impl Agent {
     }
 
     pub fn set_conversation(&mut self, id: &str) {
+        assert!(
+            self.store
+                .as_ref()
+                .is_some_and(|store| store.owns_writer(id))
+        );
         self.saved = Some(id.to_owned());
     }
 
@@ -1109,10 +1098,30 @@ impl Agent {
             .store
             .as_ref()
             .context("this session is not being saved, so there is nothing to resume")?;
+        let lease = store.prepare_writer(id)?;
+        self.resume_with_writer(id, lease)
+    }
+
+    fn resume_with_writer(
+        &mut self,
+        id: &str,
+        lease: Option<store::WriterLease>,
+    ) -> Result<Resumed> {
+        let store = self
+            .store
+            .as_ref()
+            .context("this session is not being saved")?;
         let loaded = store.load(id)?;
+        let model = store.model_of(id)?;
+        if let Some(lease) = lease {
+            store.install_writer(lease);
+        }
         self.initial_name = None;
         self.saved = Some(id.to_owned());
         self.items = loaded.items.clone();
+        self.background = None;
+        self.last_end = None;
+        self.goal_unsaved = false;
         self.context_tokens = 0;
         self.measured = 0;
         let context = self.context_estimate();
@@ -1123,7 +1132,7 @@ impl Agent {
             usage: loaded.usage,
             cost: loaded.cost,
             context,
-            model: store.model_of(id)?,
+            model,
             conversation: Some(id.to_owned()),
             goal: loaded.goal,
         })
@@ -1155,29 +1164,40 @@ impl Agent {
         self.saved = None;
     }
 
-    fn start_turn(&mut self, session: &Session, ui: &mut dyn Ui) {
+    pub fn ensure_saved(&mut self) -> Result<String> {
+        if let Some(id) = &self.saved {
+            return Ok(id.clone());
+        }
+        let store = self
+            .store
+            .as_ref()
+            .context("this session is not being saved")?;
         let (name, model) = self
             .provider
             .as_ref()
-            .map(|p| (p.name.clone(), p.config.model.clone()))
+            .map(|p| (p.name.as_str(), p.config.model.as_str()))
             .unwrap_or_default();
-        if self.saved.is_none()
-            && let Some(store) = &self.store
-        {
-            match store.begin(&name, &model) {
-                Ok(id) => {
-                    if let Some(label) = self.initial_name.take()
-                        && let Err(error) = store.name(&id, &label)
-                    {
-                        ui.note(&format!("could not name the conversation: {error:#}"));
-                    }
-                    self.saved = Some(id);
-                }
-                Err(e) => return self.saving_failed(e, ui),
-            }
+        let id = store.begin_writing(name, model, self.initial_name.as_deref())?;
+        self.initial_name = None;
+        self.saved = Some(id.clone());
+        Ok(id)
+    }
+
+    fn start_turn(&mut self, session: &Session, ui: &mut dyn Ui) {
+        if self.store.is_none() {
+            return;
         }
-        if let (Some(store), Some(id)) = (&self.store, &self.saved)
-            && let Err(e) = store.turn(id, session.audit.session(), &name, &model)
+        let id = match self.ensure_saved() {
+            Ok(id) => id,
+            Err(e) => return self.saving_failed(e, ui),
+        };
+        let (name, model) = self
+            .provider
+            .as_ref()
+            .map(|p| (p.name.as_str(), p.config.model.as_str()))
+            .unwrap_or_default();
+        if let Some(store) = &self.store
+            && let Err(e) = store.turn(&id, session.audit.session(), name, model)
         {
             self.saving_failed(e, ui);
         }
@@ -1214,15 +1234,15 @@ impl Agent {
     pub fn clear(&mut self) {
         self.items.clear();
         self.saved = None;
+        if let Some(store) = &self.store {
+            drop(store.take_writer());
+        }
+        self.last_end = None;
+        self.goal_unsaved = false;
         self.context_tokens = 0;
         self.measured = 0;
         self.background = None;
         self.cost = 0.0;
-    }
-
-    pub fn adopt(&mut self, id: &str) -> Result<Resumed> {
-        self.saved = None;
-        self.resume(id)
     }
 
     pub fn name(&mut self, name: Option<&str>) -> Result<()> {
@@ -1446,8 +1466,8 @@ impl Agent {
             .saved
             .as_deref()
             .context("this conversation has not been saved yet, so there is nothing to fork")?;
-        let id = store.fork(from, node)?;
-        self.adopt(&id)
+        let (id, lease) = store.fork_writing(from, node)?;
+        self.resume_with_writer(&id, Some(lease))
     }
 
     pub fn effort(&self) -> Option<String> {
@@ -1512,9 +1532,8 @@ impl Agent {
             return Ok(None);
         };
         goal.follow_ups += 1;
-        session.conversation = self.saved.clone();
         session.goal = Some(goal.clone());
-        goal::save(session, Some(&goal))?;
+        self.with_goal_writer(session, |session| goal::save(session, Some(&goal)))?;
         ui.note(&format!(
             "the goal is still open (follow-up {}): {} of {} steps done",
             goal.follow_ups,
@@ -1672,12 +1691,12 @@ impl Agent {
         session.conversation = self.saved.clone();
         if self.goal_unsaved {
             if let Some(goal) = session.goal.clone() {
-                goal::save(session, Some(&goal))?;
+                self.with_goal_writer(session, |session| goal::save(session, Some(&goal)))?;
             }
             self.goal_unsaved = false;
         }
         if let Some(prompt) = prompt {
-            goal::renew(session)?;
+            self.with_goal_writer(session, goal::renew)?;
             let (prompt, images) = self.attach(session, prompt, ui)?;
             let hook_prompt = json!({"prompt":prompt});
             if images.is_empty() {
@@ -1871,7 +1890,8 @@ impl Agent {
                             };
                         }
                         self.worked = true;
-                        let out = run_call(session, call, ui);
+                        let out =
+                            self.with_goal_writer(session, |session| run_call(session, call, ui));
                         session.query_snapshot = None;
                         session.query_conversation = None;
                         self.refresh_tools(session.declared_tools());
@@ -2048,7 +2068,9 @@ impl Agent {
                             };
                             parts.push(Part::Call(call.clone()));
                             self.record(Item::Assistant(parts), &mut **ui);
-                            let out = run_call(session, &call, &mut **ui)?;
+                            let out = self.with_goal_writer(session, |session| {
+                                run_call(session, &call, &mut **ui)
+                            })?;
                             self.record(
                                 Item::ToolResults(vec![ToolResult {
                                     provenance: out.provenance.clone(),
@@ -3372,6 +3394,40 @@ mod tests {
         );
         agent.resume(id).unwrap();
         agent
+    }
+
+    #[test]
+    fn agents_keep_their_lease_until_clear_fork_or_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("sessions.db");
+        let open = || Store::open(&db, "/ws".into()).unwrap();
+        let seed = open();
+        let first = seed.begin("p", "m").unwrap();
+        let second = seed.begin("p", "m").unwrap();
+        seed.append(&first, &Item::User("first".into())).unwrap();
+        seed.append(&second, &Item::User("second".into())).unwrap();
+        let mut a = agent_with(open(), &first);
+        let mut b = agent_with(open(), &second);
+        assert!(b.resume(&first).unwrap_err().is::<store::WriterBusy>());
+        assert!(b.resume("missing").is_err());
+        assert_eq!(
+            b.state().unwrap().conversation.as_deref(),
+            Some(second.as_str())
+        );
+        assert_eq!(b.items, [Item::User("second".into())]);
+        assert_eq!(a.ensure_saved().unwrap(), first);
+        let fork = a.fork(None).unwrap().conversation.unwrap();
+        b.resume(&first).unwrap();
+        assert!(b.resume(&fork).unwrap_err().is::<store::WriterBusy>());
+        a.clear();
+        a.set_initial_name(Some("managed".into()));
+        let blank = a.ensure_saved().unwrap();
+        assert_eq!(a.ensure_saved().unwrap(), blank);
+        assert!(seed.load(&blank).unwrap().items.is_empty());
+        assert!(b.resume(&blank).unwrap_err().is::<store::WriterBusy>());
+        b.resume(&fork).unwrap();
+        drop(a);
+        b.resume(&blank).unwrap();
     }
 
     #[test]

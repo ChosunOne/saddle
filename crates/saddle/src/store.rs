@@ -1,16 +1,22 @@
+use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
+use std::error::Error;
+use std::fmt;
 use std::fs;
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader};
 use std::mem::take;
 use std::path::{Path, PathBuf};
-use std::process;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{process, thread};
 
-use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use anyhow::{Context, Result, bail};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+};
+use saddle_policy::audit::sha256_hex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -128,7 +134,46 @@ fn now() -> String {
 
 pub struct Store {
     conn: Connection,
+    writer_dir: Option<PathBuf>,
+    writer: RefCell<Option<WriterLease>>,
     pub workspace: PathBuf,
+}
+
+#[derive(Debug)]
+pub struct WriterBusy(pub String);
+
+impl fmt::Display for WriterBusy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "conversation {} already has a writer (it is open in another runner)",
+            self.0
+        )
+    }
+}
+
+impl Error for WriterBusy {}
+
+pub(crate) struct WriterLease {
+    id: String,
+    _file: Option<File>,
+}
+
+struct GoalWriter {
+    dir: PathBuf,
+    id: String,
+}
+
+thread_local! {
+    static GOAL_WRITER: RefCell<Option<GoalWriter>> = const { RefCell::new(None) };
+}
+
+struct GoalWriterScope(Option<GoalWriter>);
+
+impl Drop for GoalWriterScope {
+    fn drop(&mut self) {
+        GOAL_WRITER.replace(self.0.take());
+    }
 }
 
 impl Store {
@@ -137,12 +182,57 @@ impl Store {
             fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        conn.pragma_update(None, "journal_mode", "wal")?;
-        conn.pragma_update(None, "synchronous", "normal")?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        conn.execute_batch(
-            "BEGIN;
-             CREATE TABLE IF NOT EXISTS sessions (
+        Self::migrate(&conn, path)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match conn.pragma_update(None, "journal_mode", "wal") {
+                Ok(()) => break,
+                Err(e)
+                    if matches!(
+                        e.sqlite_error_code(),
+                        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+                    ) && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) => return Err(e).context("enabling WAL for the conversation database"),
+            }
+        }
+        conn.pragma_update(None, "synchronous", "normal")?;
+        let mut writer_dir = fs::canonicalize(path)?.into_os_string();
+        writer_dir.push(".writers");
+        let store = Self {
+            conn,
+            writer_dir: Some(PathBuf::from(writer_dir)),
+            writer: RefCell::new(None),
+            workspace,
+        };
+        store.import_legacy(path)?;
+        Ok(store)
+    }
+
+    fn migrate(conn: &Connection, path: &Path) -> Result<()> {
+        let version = |db: &Connection| -> Result<u32> {
+            let found = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            if found > VERSION {
+                bail!(
+                    "{} was written by a newer saddle (schema {found}, this build reads {VERSION})",
+                    path.display()
+                );
+            }
+            Ok(found)
+        };
+        if version(conn)? == VERSION {
+            return Ok(());
+        }
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let found = version(&tx)?;
+        if found == VERSION {
+            return Ok(());
+        }
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sessions (
                  id        TEXT PRIMARY KEY,
                  workspace TEXT NOT NULL,
                  created   TEXT NOT NULL,
@@ -163,28 +253,17 @@ impl Store {
                  created TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS nodes_session ON nodes(session, id);
-             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             COMMIT;",
+             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
-        let found: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if found > VERSION {
-            anyhow::bail!(
-                "{} was written by a newer saddle (schema {found}, this build reads {VERSION})",
-                path.display()
-            );
-        }
         if found < 2 {
-            conn.execute_batch("ALTER TABLE sessions ADD COLUMN name TEXT")?;
+            tx.execute_batch("ALTER TABLE sessions ADD COLUMN name TEXT")?;
         }
         if found < 3 {
-            conn.execute_batch(
-                "ALTER TABLE sessions ADD COLUMN worker INTEGER NOT NULL DEFAULT 0",
-            )?;
+            tx.execute_batch("ALTER TABLE sessions ADD COLUMN worker INTEGER NOT NULL DEFAULT 0")?;
         }
-        conn.pragma_update(None, "user_version", VERSION)?;
-        let store = Self { conn, workspace };
-        store.import_legacy(path)?;
-        Ok(store)
+        tx.pragma_update(None, "user_version", VERSION)?;
+        tx.commit()?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -205,34 +284,133 @@ impl Store {
         )?;
         Ok(Self {
             conn,
+            writer_dir: None,
+            writer: RefCell::new(None),
             workspace: PathBuf::from(workspace),
         })
     }
 
+    fn lock_writer(&self, id: &str) -> Result<WriterLease> {
+        let file = if let Some(dir) = &self.writer_dir {
+            fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+            let path = dir.join(sha256_hex(id.as_bytes()));
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .with_context(|| format!("opening writer lock {}", path.display()))?;
+            match file.try_lock() {
+                Ok(()) => Some(file),
+                Err(TryLockError::WouldBlock) => return Err(WriterBusy(id.to_owned()).into()),
+                Err(TryLockError::Error(e)) => {
+                    return Err(e).with_context(|| format!("locking {}", path.display()));
+                }
+            }
+        } else {
+            None
+        };
+        Ok(WriterLease {
+            id: id.to_owned(),
+            _file: file,
+        })
+    }
+
+    pub(crate) fn owns_writer(&self, id: &str) -> bool {
+        self.writer
+            .borrow()
+            .as_ref()
+            .is_some_and(|lease| lease.id == id)
+    }
+
+    fn mutation(&self, id: &str) -> Result<Option<WriterLease>> {
+        if self.owns_writer(id) {
+            return Ok(None);
+        }
+        self.lock_writer(id).map(Some)
+    }
+
+    pub fn has_conversation(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND workspace = ?2)",
+            params![id, self.workspace.to_string_lossy()],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn prepare_writer(&self, id: &str) -> Result<Option<WriterLease>> {
+        if self.owns_writer(id) {
+            return Ok(None);
+        }
+        if self.has_conversation(id)? {
+            let lease = self.lock_writer(id)?;
+            if self.has_conversation(id)? {
+                return Ok(Some(lease));
+            }
+        }
+        bail!("no conversation {id} in this workspace");
+    }
+
+    pub(crate) fn install_writer(&self, lease: WriterLease) {
+        self.writer.replace(Some(lease));
+    }
+
+    pub(crate) fn take_writer(&self) -> Option<WriterLease> {
+        self.writer.take()
+    }
+
+    #[cfg(test)]
     pub fn begin(&self, provider: &str, model: &str) -> Result<String> {
-        self.create(provider, model, false)
+        let id = session_id();
+        self.create(&id, provider, model, false, None)?;
+        Ok(id)
     }
 
     pub fn begin_worker(&self, provider: &str, model: &str) -> Result<String> {
-        self.create(provider, model, true)
+        let id = session_id();
+        let lease = self.lock_writer(&id)?;
+        self.create(&id, provider, model, true, None)?;
+        self.install_writer(lease);
+        Ok(id)
     }
 
-    fn create(&self, provider: &str, model: &str, worker: bool) -> Result<String> {
+    pub(crate) fn begin_writing(
+        &self,
+        provider: &str,
+        model: &str,
+        name: Option<&str>,
+    ) -> Result<String> {
         let id = session_id();
+        let lease = self.lock_writer(&id)?;
+        self.create(&id, provider, model, false, name)?;
+        self.install_writer(lease);
+        Ok(id)
+    }
+
+    fn create(
+        &self,
+        id: &str,
+        provider: &str,
+        model: &str,
+        worker: bool,
+        name: Option<&str>,
+    ) -> Result<()> {
         let at = now();
         self.conn.execute(
-            "INSERT INTO sessions (id, workspace, created, updated, provider, model, worker)
-             VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6)",
+            "INSERT INTO sessions (id, workspace, created, updated, provider, model, worker, name)
+             VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7)",
             params![
                 id,
                 self.workspace.to_string_lossy(),
                 at,
                 provider,
                 model,
-                i64::from(worker)
+                i64::from(worker),
+                name.map(str::trim).filter(|name| !name.is_empty()),
             ],
         )?;
-        Ok(id)
+        Ok(())
     }
 
     fn leaf(&self, session: &str) -> Result<Option<i64>> {
@@ -248,21 +426,33 @@ impl Store {
     }
 
     fn push(&self, session: &str, kind: &str, body: &str) -> Result<i64> {
-        let parent = self.leaf(session)?;
+        let _lease = self.mutation(session)?;
+        self.push_owned(session, kind, body)
+    }
+
+    fn push_owned(&self, session: &str, kind: &str, body: &str) -> Result<i64> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let parent: Option<i64> = tx.query_row(
+            "SELECT leaf FROM sessions WHERE id = ?1",
+            params![session],
+            |r| r.get(0),
+        )?;
         let at = now();
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO nodes (session, parent, kind, body, created) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![session, parent, kind, body, at],
         )?;
-        let id = self.conn.last_insert_rowid();
-        self.conn.execute(
+        let id = tx.last_insert_rowid();
+        tx.execute(
             "UPDATE sessions SET leaf = ?2, updated = ?3 WHERE id = ?1",
             params![session, id, at],
         )?;
+        tx.commit()?;
         Ok(id)
     }
 
     pub fn name(&self, session: &str, name: &str) -> Result<()> {
+        let _lease = self.mutation(session)?;
         let name = name.trim();
         self.conn.execute(
             "UPDATE sessions SET name = ?2 WHERE id = ?1",
@@ -294,6 +484,7 @@ impl Store {
     }
 
     pub fn mark_worker(&self, session: &str) -> Result<()> {
+        let _lease = self.mutation(session)?;
         self.conn.execute(
             "UPDATE sessions SET worker = 1 WHERE id = ?1",
             params![session],
@@ -319,15 +510,19 @@ impl Store {
                 continue;
             };
             if record["args"].get("worker").is_some() {
-                self.mark_worker(&summary.id)?;
+                match self.mark_worker(&summary.id) {
+                    Ok(()) => marked += 1,
+                    Err(error) if error.is::<WriterBusy>() => (),
+                    Err(error) => return Err(error),
+                }
                 summary.worker = true;
-                marked += 1;
             }
         }
         Ok(marked)
     }
 
     pub fn model_change(&self, session: &str, provider: &str, model: &str) -> Result<()> {
+        let _lease = self.mutation(session)?;
         self.conn.execute(
             "UPDATE sessions SET provider = ?2, model = ?3, updated = ?4 WHERE id = ?1",
             params![session, provider, model, now()],
@@ -398,9 +593,33 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn with_goal_writer<T>(&self, run: impl FnOnce() -> T) -> T {
+        let writer = self.writer.borrow();
+        let goal_writer = self
+            .writer_dir
+            .as_ref()
+            .zip(writer.as_ref())
+            .map(|(dir, lease)| GoalWriter {
+                dir: dir.clone(),
+                id: lease.id.clone(),
+            });
+        let _scope = GoalWriterScope(GOAL_WRITER.replace(goal_writer));
+        run()
+    }
+
     pub fn save_goal(&self, session: &str, goal: Option<&Goal>) -> Result<()> {
+        let authorized = GOAL_WRITER.with_borrow(|writer| {
+            writer.as_ref().is_some_and(|writer| {
+                writer.id == session && self.writer_dir.as_ref() == Some(&writer.dir)
+            })
+        });
+        let _lease = if authorized {
+            None
+        } else {
+            self.mutation(session)?
+        };
         let body = serde_json::json!({ "goal": goal });
-        self.push(session, kind::GOAL, &body.to_string())?;
+        self.push_owned(session, kind::GOAL, &body.to_string())?;
         Ok(())
     }
 
@@ -737,6 +956,7 @@ impl Store {
     }
 
     pub fn rewind(&self, session: &str, node: Option<i64>) -> Result<()> {
+        let _lease = self.mutation(session)?;
         self.conn.execute(
             "UPDATE sessions SET leaf = ?2, updated = ?3 WHERE id = ?1",
             params![session, node, now()],
@@ -744,32 +964,45 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn fork(&self, session: &str, at: Option<i64>) -> Result<String> {
+        self.fork_writing(session, at).map(|(id, _)| id)
+    }
+
+    pub(crate) fn fork_writing(
+        &self,
+        session: &str,
+        at: Option<i64>,
+    ) -> Result<(String, WriterLease)> {
+        let _source = self.mutation(session)?;
         let chain = match at {
             None => self.branch(session)?,
             Some(id) => self.branch_to(Some(id))?,
         };
         let from_node = chain.last().map(|n| n.id);
         let id = session_id();
+        let lease = self.lock_writer(&id)?;
         let at = now();
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO sessions (id, workspace, created, updated, provider, model, from_session, from_node)
              SELECT ?1, workspace, ?2, ?2, provider, model, id, ?3 FROM sessions WHERE id = ?4",
             params![id, at, from_node, session],
         )?;
         let mut parent: Option<i64> = None;
         for node in &chain {
-            self.conn.execute(
+            tx.execute(
                 "INSERT INTO nodes (session, parent, kind, body, created) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![id, parent, node.kind, node.body, at],
             )?;
-            parent = Some(self.conn.last_insert_rowid());
+            parent = Some(tx.last_insert_rowid());
         }
-        self.conn.execute(
+        tx.execute(
             "UPDATE sessions SET leaf = ?2 WHERE id = ?1",
             params![id, parent],
         )?;
-        Ok(id)
+        tx.commit()?;
+        Ok((id, lease))
     }
 
     fn first_prompt(&self, session: &str) -> Result<Option<String>> {
@@ -825,10 +1058,11 @@ impl Store {
     }
 
     pub fn delete(&self, session: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM nodes WHERE session = ?1", params![session])?;
-        self.conn
-            .execute("DELETE FROM sessions WHERE id = ?1", params![session])?;
+        let _lease = self.mutation(session)?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM nodes WHERE session = ?1", params![session])?;
+        tx.execute("DELETE FROM sessions WHERE id = ?1", params![session])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1029,7 +1263,7 @@ fn import_one(conn: &Connection, path: &Path) -> Result<()> {
     let file = File::open(path).with_context(|| format!("{}", path.display()))?;
     let mut lines = BufReader::new(file).lines();
     let Some(Ok(first)) = lines.next() else {
-        anyhow::bail!("no header");
+        bail!("no header");
     };
     let Legacy::Header {
         id,
@@ -1037,20 +1271,24 @@ fn import_one(conn: &Connection, path: &Path) -> Result<()> {
         created,
     } = serde_json::from_str(&first)?
     else {
-        anyhow::bail!("the first line is not a header");
+        bail!("the first line is not a header");
     };
-    conn.execute(
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if tx.execute(
         "INSERT OR IGNORE INTO sessions (id, workspace, created, updated)
          VALUES (?1, ?2, ?3, ?3)",
         params![id, workspace.to_string_lossy(), created],
-    )?;
+    )? == 0
+    {
+        return Ok(());
+    }
     let mut leaf: Option<i64> = None;
     let mut push = |kind: &str, body: String| -> Result<()> {
-        conn.execute(
+        tx.execute(
             "INSERT INTO nodes (session, parent, kind, body, created) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![id, leaf, kind, body, now()],
         )?;
-        leaf = Some(conn.last_insert_rowid());
+        leaf = Some(tx.last_insert_rowid());
         Ok(())
     };
     for line in lines {
@@ -1078,10 +1316,11 @@ fn import_one(conn: &Connection, path: &Path) -> Result<()> {
             Err(_) => continue,
         }
     }
-    conn.execute(
+    tx.execute(
         "UPDATE sessions SET leaf = ?2 WHERE id = ?1",
         params![id, leaf],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -1092,12 +1331,125 @@ mod tests {
     use crate::provider::{Api, Provenance, ToolCall};
     use saddle_cap::Scope;
     use serde_json::json;
+    use std::env;
     use std::fs;
+    use std::io;
+    use std::sync::Barrier;
     use std::thread;
     use std::time::Duration;
 
     fn store() -> Store {
         Store::in_memory("/ws").unwrap()
+    }
+
+    #[test]
+    fn concurrent_openers_can_initialize_and_write_to_a_cold_database() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("sessions.db");
+        let start = Barrier::new(8);
+        let ids = thread::scope(|scope| {
+            (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        let store = Store::open(&db, "/ws".into()).unwrap();
+                        store.begin_writing("p", "m", None).unwrap()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let store = Store::open(&db, "/ws".into()).unwrap();
+        let other_workspace = Store::open(&db, "/other".into()).unwrap();
+        for id in ids {
+            assert!(store.has_conversation(&id).unwrap());
+            assert!(!other_workspace.has_conversation(&id).unwrap());
+        }
+        assert!(store.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn writer_excludes_other_mutations_but_not_readers_or_other_conversations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("sessions.db");
+        let owner = Store::open(&db, "/ws".into()).unwrap();
+        let reader = Store::open(&db, "/ws".into()).unwrap();
+        let id = owner.begin_writing("p", "m", Some("  reserved  ")).unwrap();
+        assert!(reader.has_conversation(&id).unwrap());
+        assert!(reader.load(&id).unwrap().items.is_empty());
+        assert!(reader.prepare_writer(&id).err().unwrap().is::<WriterBusy>());
+        assert!(reader.delete(&id).unwrap_err().is::<WriterBusy>());
+        assert!(reader.save_goal(&id, None).unwrap_err().is::<WriterBusy>());
+        assert!(
+            reader
+                .append(&id, &Item::User("contender".into()))
+                .unwrap_err()
+                .is::<WriterBusy>()
+        );
+        owner
+            .with_goal_writer(|| reader.save_goal(&id, Some(&Goal::new("finish the test"))))
+            .unwrap();
+        assert!(reader.save_goal(&id, None).unwrap_err().is::<WriterBusy>());
+        assert_eq!(
+            reader.load(&id).unwrap().goal.unwrap().objective,
+            "finish the test"
+        );
+        let other = reader.begin_worker("p", "m").unwrap();
+        assert!(
+            owner
+                .prepare_writer(&other)
+                .err()
+                .unwrap()
+                .is::<WriterBusy>()
+        );
+        owner.append(&id, &Item::User("hi".into())).unwrap();
+        assert_eq!(reader.list().unwrap()[0].title, "reserved");
+        drop(owner);
+        assert!(reader.prepare_writer(&id).unwrap().is_some());
+    }
+
+    #[test]
+    fn lock_is_released_when_a_writer_process_dies() {
+        const CHILD_DB: &str = "SADDLE_TEST_WRITER_CHILD_DB";
+        const CHILD_ID: &str = "SADDLE_TEST_WRITER_CHILD_ID";
+        if let Some(db) = env::var_os(CHILD_DB) {
+            let store = Store::open(Path::new(&db), "/ws".into()).unwrap();
+            let id = env::var(CHILD_ID).unwrap();
+            let _lease = store.prepare_writer(&id).unwrap().unwrap();
+            println!("writer ready");
+            let _ = io::stdin().lock().lines().next();
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("sessions.db");
+        let store = Store::open(&db, "/ws".into()).unwrap();
+        let id = store.begin("p", "m").unwrap();
+        let mut child = process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::tests::lock_is_released_when_a_writer_process_dies",
+                "--nocapture",
+            ])
+            .env(CHILD_DB, &db)
+            .env(CHILD_ID, &id)
+            .stdin(process::Stdio::piped())
+            .stdout(process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ready = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .any(|line| line.unwrap() == "writer ready");
+        let blocked = store
+            .prepare_writer(&id)
+            .err()
+            .is_some_and(|e| e.is::<WriterBusy>());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(ready);
+        assert!(blocked);
+        assert!(store.prepare_writer(&id).unwrap().is_some());
     }
 
     fn conversation(s: &Store, id: &str) {

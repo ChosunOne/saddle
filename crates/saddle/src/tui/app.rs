@@ -95,6 +95,9 @@ pub enum AgentEvent {
     Bus(Vec<BusMessage>),
     Queue(Vec<QueueItem>),
     BackgroundReady,
+    Configured(Option<String>),
+    Grants(String),
+    ConfigurationError(String),
     TurnEnd(End),
     Fatal(String),
     Closed,
@@ -2175,6 +2178,7 @@ impl App {
                 self.cost += cost;
                 self.context = u.input + u.cache_read + u.cache_write + u.output;
             }
+            AgentEvent::Configured(_) | AgentEvent::Grants(_) | AgentEvent::ConfigurationError(_) => (),
             AgentEvent::Quota(quota) => self.quota = Some(quota),
             AgentEvent::BackgroundReady => {
                 if self.busy.is_none() {

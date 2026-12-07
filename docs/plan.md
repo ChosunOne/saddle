@@ -5488,6 +5488,26 @@ command can write it (D42, D178), and would let the agent's own tools define wha
 spending with nobody watching, which is why the count is a setting a person can lower to one or zero
 and raise when they want more.
 
+**D234.** `saddle manage` supervises independent sessions across workspaces. A dashboard can
+switch between them, queue or steer input, answer a session-scoped question and detach without
+stopping a turn. The local supervisor starts on demand and owns the catalog and runner processes;
+a managed session id is stable across runner lifetimes and refers to a separately saved
+conversation. A project label only organizes the dashboard. It does not own a grant, share a
+transcript, or merge workspaces. An operator can see the current policy report, select a protected
+profile or request a reload; each runner still loads, enforces and audits its own policy. Reload
+cannot switch the runner to a different workspace root. The manager socket and authentication key
+live in the protected state directory, and no tool or model gets a manager control API.
+
+The manager saves catalog changes separately from the ordinary SQLite conversation store. A
+conversation has one writer lease at a time, including standalone resumes; readers and distinct
+conversations do not wait for that lease. Locks are process-held, not stale PID files. The
+supervisor retains a bounded live text view, not another transcript store. Stop closes a runner
+and its session-owned work; after a crash the catalog marks interrupted sessions, and resume starts
+from saved history without replaying a request or guessing whether a tool already took effect.
+Input queues and pending questions are live state, not crash-durable submissions. The experimental
+scope is one local user: remote clients, work-item dependencies, automatic orchestration and
+checkpoint/replay semantics are deferred.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |
