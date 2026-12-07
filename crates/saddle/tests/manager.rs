@@ -118,7 +118,7 @@ fn open_pty() -> io::Result<(File, File)> {
     Ok(unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) })
 }
 
-fn detach(mut command: Command, mut master: File, slave: File) {
+fn switch_and_detach(mut command: Command, mut master: File, slave: File) {
     command
         .stdin(slave.try_clone().unwrap())
         .stdout(slave.try_clone().unwrap())
@@ -132,6 +132,27 @@ fn detach(mut command: Command, mut master: File, slave: File) {
         });
     }
     let mut child = Attached(command.spawn().unwrap());
+    wait_for_frame(&mut child, &mut master, "Saddle sessions");
+    master.write_all(b"\r").unwrap();
+    wait_for_frame(&mut child, &mut master, "ctrl+]");
+    master.write_all(b"preserved-native-draft").unwrap();
+    wait_for_frame(&mut child, &mut master, "preserved-native-draft");
+    master.write_all(b"\x1d").unwrap();
+    wait_for_frame(&mut child, &mut master, "Saddle sessions");
+    master.write_all(b"\r").unwrap();
+    wait_for_frame(&mut child, &mut master, "preserved-native-draft");
+    master.write_all(b"\x1d").unwrap();
+    wait_for_frame(&mut child, &mut master, "Saddle sessions");
+    master.write_all(b"q").unwrap();
+    until(|| {
+        child.0.try_wait().unwrap().is_some_and(|status| {
+            assert!(status.success(), "dashboard failed to detach: {status}");
+            true
+        })
+    });
+}
+
+fn wait_for_frame(child: &mut Attached, master: &mut File, text: &str) {
     let mut rendered = Vec::new();
     until(|| {
         let mut poll = libc::pollfd {
@@ -150,14 +171,7 @@ fn detach(mut command: Command, mut master: File, slave: File) {
             "dashboard exited early: {}",
             String::from_utf8_lossy(&rendered)
         );
-        String::from_utf8_lossy(&rendered).contains("Saddle manager")
-    });
-    master.write_all(b"q").unwrap();
-    until(|| {
-        child.0.try_wait().unwrap().is_some_and(|status| {
-            assert!(status.success(), "dashboard failed to detach: {status}");
-            true
-        })
+        String::from_utf8_lossy(&rendered).contains(text)
     });
 }
 
@@ -223,7 +237,7 @@ api-key-env = "SADDLE_MANAGER_TEST_KEY"
     );
 
     match open_pty() {
-        Ok((master, slave)) => detach(test.command(&one, &[]), master, slave),
+        Ok((master, slave)) => switch_and_detach(test.command(&one, &[]), master, slave),
         Err(error)
             if matches!(
                 error.kind(),

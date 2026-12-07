@@ -1164,6 +1164,10 @@ impl Agent {
         self.saved = None;
     }
 
+    pub fn saved_id(&self) -> Option<&str> {
+        self.saved.as_deref()
+    }
+
     pub fn ensure_saved(&mut self) -> Result<String> {
         if let Some(id) = &self.saved {
             return Ok(id.clone());

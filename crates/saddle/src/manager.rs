@@ -4,7 +4,7 @@ use std::env;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
@@ -21,15 +21,19 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::AgentArgs;
-use crate::agent::Agent;
+use crate::agent::{Agent, Resumed};
 use crate::paths::{Paths, find_workspace};
-use crate::provider::Item;
 use crate::session::{Session, session_id};
 use crate::term::clean;
+use crate::tui::{self, Header, Start, Startup};
 use crate::{OneRun, allow, config, defaults, run_agent};
 
+mod attach;
 mod client;
-mod runner;
+mod pty;
+pub(crate) mod runner;
+
+use runner::Observer;
 
 const FRAME: usize = 512 * 1024;
 const LINE_BYTES: usize = 4096;
@@ -49,6 +53,9 @@ pub enum Cmd {
         conversation: Option<String>,
     },
     Show {
+        id: String,
+    },
+    Attach {
         id: String,
     },
     Resume {
@@ -101,43 +108,28 @@ struct Row {
 struct View {
     row: Row,
     lines: Vec<String>,
-    grants: Option<String>,
-    question: Option<Question>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct Question {
-    id: u64,
-    text: String,
-    choices: Vec<Choice>,
-    allow_other: bool,
-    allow_note: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct Choice {
-    label: String,
-    description: String,
-    preview: String,
-    recommended: bool,
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Size {
+    rows: u16,
+    cols: u16,
+    xpixel: u16,
+    ypixel: u16,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-enum Action {
-    Prompt(String),
-    Steer(String),
-    Answer { id: u64, answer: Answer },
-    Interrupt,
+enum AttachInput {
+    Resize(Size),
+    Input(Vec<u8>),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+enum RunnerCommand {
+    Attach,
+    Resize,
+    Detach,
     Stop,
-    Profile(Option<String>),
-    Reload,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-enum Answer {
-    Choice { index: usize, note: String },
-    Typed(String),
-    Dismiss,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -147,7 +139,8 @@ enum Request {
     View { id: String },
     Start { spec: Spec },
     Resume { id: String },
-    Act { id: String, action: Action },
+    Stop { id: String },
+    Attach { id: String, size: Size },
     Shutdown,
 }
 
@@ -168,12 +161,10 @@ struct Envelope {
 
 #[derive(Debug, Serialize, Deserialize)]
 enum RunnerEvent {
-    Ready { conversation: String },
+    Conversation(Option<String>),
+    Closed,
     Phase(Phase),
     Output(String),
-    Question(Option<Question>),
-    Profile(Option<String>),
-    Grants(String),
     Fatal(String),
 }
 
@@ -188,11 +179,27 @@ impl Launch {
         self,
         agent: Agent,
         session: Session,
-        conversation: String,
-        notes: Vec<String>,
-        items: Vec<Item>,
+        header: Header,
+        paths: Paths,
+        start: Start,
+        saved: Option<Resumed>,
     ) -> Result<ExitCode> {
-        runner::run(self.stream, agent, session, conversation, notes, items)?;
+        let mut observer = Observer::new(self.stream)?;
+        observer.conversation(agent.saved_id().map(str::to_owned))?;
+        if let Some(saved) = &saved {
+            observer.history(&saved.items)?;
+        }
+        tui::run(
+            agent,
+            session,
+            header,
+            paths,
+            start,
+            Startup::Managed {
+                resumed: saved.map(Box::new),
+                observer,
+            },
+        )?;
         Ok(ExitCode::SUCCESS)
     }
 }
@@ -251,18 +258,28 @@ fn save<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<()> {
     Ok(())
 }
 
-fn call(paths: &Paths, request: Request) -> Result<Response> {
+fn connect(paths: &Paths, request: Request) -> Result<(UnixStream, Response)> {
     let dir = directory(paths);
     let token = serde_json::from_reader(File::open(dir.join("token"))?)?;
     let mut stream = UnixStream::connect(dir.join("control.sock"))
         .context("connecting to the session manager")?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    let attach = matches!(request, Request::Attach { .. });
     write_frame(&mut stream, &Envelope { token, request })?;
-    match read_frame(&mut BufReader::new(stream))?.context("manager closed without replying")? {
+    let response = if attach {
+        read_frame(&mut BufReader::with_capacity(1, &stream))?
+    } else {
+        read_frame(&mut BufReader::new(&stream))?
+    };
+    match response.context("manager closed without replying")? {
         Response::Error(error) => bail!("{error}"),
-        response => Ok(response),
+        response => Ok((stream, response)),
     }
+}
+
+fn call(paths: &Paths, request: Request) -> Result<Response> {
+    connect(paths, request).map(|(_, response)| response)
 }
 
 fn log_file(dir: &Path, name: &str) -> Result<File> {
@@ -358,10 +375,11 @@ pub fn cli(
         },
         Some(Cmd::Show { id }) => Request::View { id },
         Some(Cmd::Resume { id }) => Request::Resume { id },
-        Some(Cmd::Stop { id }) => Request::Act {
-            id,
-            action: Action::Stop,
-        },
+        Some(Cmd::Stop { id }) => Request::Stop { id },
+        Some(Cmd::Attach { id }) => {
+            attach::run(paths, id)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Some(Cmd::Shutdown) => Request::Shutdown,
     };
     match call(paths, request)? {
@@ -377,9 +395,6 @@ pub fn cli(
             }
             for line in view.lines {
                 println!("{}", clean(&line));
-            }
-            if let Some(question) = view.question {
-                println!("question: {}", clean(&question.text));
             }
         }
         Response::Started(id) => println!("{id}"),
@@ -403,6 +418,7 @@ fn print_row(row: &Row) {
 struct Live {
     child: Child,
     socket: UnixStream,
+    hub: pty::Hub,
     stop_at: Option<Instant>,
     eof: bool,
 }
@@ -411,8 +427,6 @@ struct Entry {
     row: Row,
     live: Option<Live>,
     lines: VecDeque<String>,
-    grants: Option<String>,
-    question: Option<Question>,
 }
 
 impl Entry {
@@ -421,8 +435,6 @@ impl Entry {
             row,
             live: None,
             lines: VecDeque::new(),
-            question: None,
-            grants: None,
         }
     }
 
@@ -441,8 +453,6 @@ impl Entry {
         View {
             row: self.row.clone(),
             lines: self.lines.iter().cloned().collect(),
-            question: self.question.clone(),
-            grants: self.grants.clone(),
         }
     }
 }
@@ -512,7 +522,6 @@ impl Manager {
         ensure!(entry.live.is_none(), "this session already has a runner");
         entry.row.phase = Phase::Starting;
         entry.lines.clear();
-        entry.grants = None;
         self.persist()?;
         if let Err(error) = self.spawn(id) {
             let entry = self
@@ -537,15 +546,31 @@ impl Manager {
         let reader = socket.try_clone()?;
         write_frame(&mut socket, &entry.row)?;
         let log = log_file(&self.dir, &format!("{id}.log"))?;
-        let child = Command::new(executable()?)
+        let (hub, terminal) = pty::open()?;
+        let control_fd = unsafe { libc::fcntl(runner.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
+        if control_fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let control_fd = unsafe { OwnedFd::from_raw_fd(control_fd) };
+        let mut command = Command::new(executable()?);
+        command
             .arg("__managed_runner")
-            .stdin(Stdio::from(OwnedFd::from(runner)))
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()?;
+            .stdin(Stdio::from(terminal.try_clone()?))
+            .stdout(Stdio::from(terminal))
+            .stderr(log);
+        unsafe {
+            command.pre_exec(move || {
+                if libc::dup2(control_fd.as_raw_fd(), 3) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn()?;
         entry.live = Some(Live {
             child,
             socket,
+            hub,
             stop_at: None,
             eof: false,
         });
@@ -621,31 +646,17 @@ impl Manager {
                 self.launch(&id)?;
                 Ok(Response::Started(id))
             }
-            Request::Act { id, action } => {
+            Request::Stop { id } => {
                 let id = self.id(&id)?;
                 let entry = self
                     .entries
                     .get_mut(&id)
                     .context("unknown managed session")?;
-                ensure!(
-                    entry.row.phase != Phase::Stopping,
-                    "this session is stopping"
-                );
-                ensure!(
-                    entry.row.phase != Phase::Starting || matches!(action, Action::Stop),
-                    "this session is still starting"
-                );
-                let live = entry
-                    .live
-                    .as_mut()
-                    .context("this session has no live runner; resume it first")?;
-                if matches!(action, Action::Stop) {
-                    stop(entry);
-                } else {
-                    write_frame(&mut live.socket, &action)?;
-                }
+                ensure!(entry.live.is_some(), "this session has no live runner");
+                stop(entry);
                 Ok(Response::Ok)
             }
+            Request::Attach { .. } => bail!("missing terminal connection"),
             Request::Shutdown => {
                 self.shutting_down = true;
                 for entry in self.entries.values_mut() {
@@ -664,9 +675,14 @@ impl Manager {
             return Ok(());
         };
         match event {
-            Some(RunnerEvent::Ready { conversation }) => {
-                entry.row.spec.conversation = Some(conversation);
-                self.persist()?;
+            Some(RunnerEvent::Conversation(id)) => {
+                if entry.row.spec.conversation != id {
+                    entry.row.spec.conversation = id;
+                    if entry.row.phase == Phase::Idle {
+                        entry.lines.clear();
+                    }
+                    self.persist()?;
+                }
             }
             Some(RunnerEvent::Phase(phase)) if entry.row.phase != Phase::Stopping => {
                 entry.row.phase = phase
@@ -674,12 +690,7 @@ impl Manager {
             Some(RunnerEvent::Phase(Phase::Stopped)) => entry.row.phase = Phase::Stopped,
             Some(RunnerEvent::Phase(_)) => (),
             Some(RunnerEvent::Output(text)) => entry.output(text),
-            Some(RunnerEvent::Question(question)) => entry.question = question,
-            Some(RunnerEvent::Grants(report)) => entry.grants = Some(report),
-            Some(RunnerEvent::Profile(profile)) => entry.output(format!(
-                "effective profile: {}",
-                profile.as_deref().unwrap_or("none")
-            )),
+            Some(RunnerEvent::Closed) => entry.row.phase = Phase::Stopped,
             Some(RunnerEvent::Fatal(error)) => {
                 entry.row.phase = Phase::Failed;
                 entry.output(error);
@@ -712,7 +723,6 @@ impl Manager {
                 continue;
             }
             entry.live = None;
-            entry.question = None;
             if entry.row.phase.live() {
                 entry.row.phase = Phase::Interrupted;
                 entry.output(
@@ -732,8 +742,7 @@ fn stop(entry: &mut Entry) {
     if let Some(live) = entry.live.as_mut()
         && entry.row.phase != Phase::Stopping
     {
-        let _ = write_frame(&mut live.socket, &Action::Stop);
-        let _ = live.socket.shutdown(Shutdown::Write);
+        let _ = write_frame(&mut live.socket, &RunnerCommand::Stop);
         live.stop_at = Some(Instant::now() + Duration::from_secs(8));
         entry.row.phase = Phase::Stopping;
     }
@@ -756,8 +765,11 @@ fn serve(
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
-                let answer = handle(&mut stream, manager, token)
-                    .unwrap_or_else(|error| Response::Error(format!("{error:#}")));
+                let answer = match handle(&mut stream, manager, token) {
+                    Ok(Some(answer)) => answer,
+                    Ok(None) => continue,
+                    Err(error) => Response::Error(format!("{error:#}")),
+                };
                 if write_frame(&mut stream, &answer).is_err() {
                     let _ = write_frame(
                         &mut stream,
@@ -776,13 +788,28 @@ fn serve(
     }
 }
 
-fn handle(stream: &mut UnixStream, manager: &mut Manager, token: &str) -> Result<Response> {
+fn handle(stream: &mut UnixStream, manager: &mut Manager, token: &str) -> Result<Option<Response>> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let envelope: Envelope =
-        read_frame(&mut BufReader::new(stream))?.context("missing manager request")?;
+        read_frame(&mut BufReader::new(&*stream))?.context("missing manager request")?;
     ensure!(envelope.token == token, "manager authentication failed");
-    manager.request(envelope.request)
+    if let Request::Attach { id, size } = envelope.request {
+        let id = manager.id(&id)?;
+        let entry = &manager.entries[&id];
+        ensure!(
+            entry.row.phase != Phase::Stopping,
+            "this session is stopping"
+        );
+        let live = entry
+            .live
+            .as_ref()
+            .context("this session has no live runner; resume it first")?;
+        live.hub
+            .attach(stream.try_clone()?, size, live.socket.try_clone()?)?;
+        return Ok(None);
+    }
+    manager.request(envelope.request).map(Some)
 }
 
 pub fn daemon() -> Result<ExitCode> {
@@ -824,17 +851,19 @@ pub fn daemon() -> Result<ExitCode> {
 }
 
 pub fn child() -> Result<ExitCode> {
-    let stream = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
-    let null = File::open("/dev/null")?;
-    if unsafe { libc::dup2(null.as_fd().as_raw_fd(), libc::STDIN_FILENO) } < 0 {
+    if unsafe { libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
         return Err(io::Error::last_os_error().into());
     }
-    let row: Row = read_frame(&mut BufReader::new(&stream))?.context("missing runner setup")?;
+    let stream = UnixStream::from(unsafe { OwnedFd::from_raw_fd(3) });
+    let row: Row =
+        read_frame(&mut BufReader::with_capacity(1, &stream))?.context("missing runner setup")?;
     let mut reply = stream.try_clone()?;
     let result = open_runner(row, stream);
-    if let Err(error) = &result {
-        let _ = write_frame(&mut reply, &RunnerEvent::Fatal(format!("{error:#}")));
-    }
+    let event = match &result {
+        Ok(_) => RunnerEvent::Closed,
+        Err(error) => RunnerEvent::Fatal(format!("{error:#}")),
+    };
+    let _ = write_frame(&mut reply, &event);
     result
 }
 
@@ -931,7 +960,7 @@ mod tests {
         let running = &reopened.entries["a0"];
         assert_eq!(running.row.phase, Phase::Interrupted);
         assert_eq!(running.row.spec.conversation.as_deref(), Some("saved-a0"));
-        assert!(running.live.is_none() && running.question.is_none() && running.lines.is_empty());
+        assert!(running.live.is_none() && running.lines.is_empty());
         assert_eq!(reopened.entries["b0"].row.phase, Phase::Stopped);
     }
 }

@@ -60,25 +60,23 @@ saddle -C ~/src/web manage start "Review UI" --project Platform
 saddle manage
 ```
 
-Use ↑/↓ or Tab to switch sessions, `p` to queue a prompt, `s` to steer a running turn, `i` to
-filter for sessions needing attention, and `?` for help. `q` detaches; reopen `saddle manage` to
-pick up where you left off. `/permissions` shows the selected runner's effective grants;
-`/profile NAME` switches that runner to an existing profile, and `/reload` applies protected policy
-edits. Profile switches in the dashboard last for the life of that runner. To reuse an explicit
-profile after restart, pass `--profile NAME` when you first register the session. Project names are
-labels, not permissions or filesystem isolation; use separate worktrees for parallel edits.
+Use ↑/↓ or Tab to browse sessions and their previews, then **Enter** to open the selected
+session in the normal Saddle interface. **Ctrl+]** returns to the switcher without stopping
+work or discarding your draft. Prompts, questions, and `/permissions` work in the session itself.
+In the switcher, `i` filters for sessions needing attention, `?` shows help, and `q` leaves
+the manager without stopping sessions. Project labels do not share permissions or isolate writes;
+use separate worktrees for parallel edits.
 
-`saddle manage list` and `saddle manage show ID` work without the dashboard. `saddle manage stop ID`
-stops a runner, `saddle manage resume ID` reopens its saved conversation, and `saddle manage shutdown`
-stops all managed runners without deleting their conversations. To bring an existing saved
-conversation under management, use `manage start NAME --conversation CONVERSATION_ID` in the
-original workspace. Close any other writer to that conversation first.
+`saddle manage attach ID` opens a running session directly. `list` and `show ID` work without a
+terminal UI. `stop ID` stops a session, `resume ID` reopens its saved conversation, and `shutdown`
+stops all managed sessions without deleting conversations. To bring an existing conversation
+under management, use `manage start NAME --conversation CONVERSATION_ID` in the original
+workspace. Close any other writer to that conversation first.
 
-Detaching keeps work running. A runner or manager crash is different: the saved conversation can
-be resumed, but unsubmitted queued prompts and in-flight tool calls are not replayed. The dashboard
-is a bounded text view, not the full standalone TUI. The local manager uses the environment of
-its first launch; shut it down and restart it after changing credentials supplied as environment
-variables or upgrading the executable.
+Detaching keeps work running. After a crash, the saved conversation can be resumed, but drafts,
+unsent queued prompts, and in-flight tool calls are not replayed. One terminal can attach to each
+session at a time. Shut down the manager before upgrading Saddle or changing credentials supplied
+through its launch environment.
 
 ## Ask a decision model
 

@@ -5508,6 +5508,20 @@ Input queues and pending questions are live state, not crash-durable submissions
 scope is one local user: remote clients, work-item dependencies, automatic orchestration and
 checkpoint/replay semantics are deferred.
 
+**D235.** The managed session itself is the normal full-screen Saddle TUI. This supersedes
+D234's use of a separate dashboard for prompting, steering and answering questions. The switcher
+shows session status and a bounded text preview; Enter opens the session, and Ctrl+] detaches
+back to the switcher. The same live app, draft, transcript, question and model turn stay in the
+runner. The runner processes agent events while it is detached and redraws from its own state
+on attachment, rather than replaying terminal bytes or reconstructing the app in the manager.
+
+Each runner has a private pseudo-terminal. Only the authenticated local client can supply terminal
+input, and just one client may attach to a runner at a time. The pseudo-terminal is not made a
+controlling terminal, the manager control descriptor is closed on exec, and agent children keep
+their existing piped I/O and policy. The manager drains output while detached and drops a stalled
+attachment rather than stalling the session. The switcher never turns preview text into terminal
+controls. Normal standalone Saddle remains independent of the manager.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

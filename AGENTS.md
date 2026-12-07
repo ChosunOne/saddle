@@ -50,7 +50,7 @@ Inside `crates/saddle/src`:
 | --- | --- |
 | `agent` | the model loop (no request limit unless one is set, D37; a turn stops on a repeated call and answer, D38), the system prompt (base plus grants, so a policy reload replaces only the grants, D47), tool dispatch, and compaction — synchronous at the hard threshold, started in the background at three quarters (D78), and run by the worker thread when the session is idle (D77) |
 | `session` | opening the workspace, resolving roots, the policy engine and audit log for a session |
-| `manager` | the local `saddle manage` supervisor, catalog, dashboard and headless runner bridge (D234); it coordinates independent sessions without granting any authority or replaying interrupted work |
+| `manager` | the local `saddle manage` supervisor, catalog, session switcher and native TUI attachment (D234, D235); it coordinates independent sessions without granting any authority or replaying interrupted work |
 | `resources` | the session's own descriptor ceiling: raising Saddle's soft `RLIMIT_NOFILE` to the machine's hard limit, clamped to 65536, and reporting both (D226) |
 | `plugins` | protected/digest-pinned loading, tool registration, provenance and CLI installation (D128); worker-to-session host calls through the one engine/audit log, reload revocation and bounded reads (D129) |
 | `network`, `search_transport` | per-hop attributed HTTP and protected provider/Exa communication, bounded per-principal raw search snapshots; parsing/presentation is guest-owned (D143) |

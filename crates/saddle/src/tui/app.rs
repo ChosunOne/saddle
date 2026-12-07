@@ -95,9 +95,7 @@ pub enum AgentEvent {
     Bus(Vec<BusMessage>),
     Queue(Vec<QueueItem>),
     BackgroundReady,
-    Configured(Option<String>),
-    Grants(String),
-    ConfigurationError(String),
+    Conversation(Option<String>),
     TurnEnd(End),
     Fatal(String),
     Closed,
@@ -912,6 +910,22 @@ impl App {
 
     pub fn background_running(&self) -> bool {
         self.running_tasks != 0
+    }
+
+    pub(super) fn waiting_for_answer(&self) -> bool {
+        self.ask.as_ref().is_some_and(|dialog| dialog.asked.open())
+    }
+
+    pub(super) fn reset_screen(&mut self) {
+        self.drawn = Drawn::default();
+        self.images.clear();
+        self.covered.clear();
+        self.repaint = false;
+        self.seen = None;
+        self.dialog_seen = None;
+        self.jump_badge = None;
+        self.open_url_at = None;
+        self.selection = None;
     }
 
     pub fn tick(&mut self) {
@@ -2178,7 +2192,7 @@ impl App {
                 self.cost += cost;
                 self.context = u.input + u.cache_read + u.cache_write + u.output;
             }
-            AgentEvent::Configured(_) | AgentEvent::Grants(_) | AgentEvent::ConfigurationError(_) => (),
+            AgentEvent::Conversation(_) => (),
             AgentEvent::Quota(quota) => self.quota = Some(quota),
             AgentEvent::BackgroundReady => {
                 if self.busy.is_none() {
@@ -2234,6 +2248,7 @@ impl App {
                 }
             }
             AgentEvent::TurnEnd(end) => {
+                self.ask = None;
                 self.busy = None;
                 self.cancelling = false;
                 if end == End::Cancelled {
@@ -2252,6 +2267,7 @@ impl App {
                 }
             }
             AgentEvent::Fatal(msg) => {
+                self.ask = None;
                 self.busy = None;
                 self.push(Entry::Note(
                     NoteKind::Error,

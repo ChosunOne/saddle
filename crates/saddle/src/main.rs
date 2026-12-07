@@ -357,7 +357,7 @@ fn run_agent(
             .canonicalize()
             .map(|abs| paths::find_workspace(&abs))
             .unwrap_or_else(|_| dir.to_path_buf());
-        gate_workspace(&paths, &workspace, one.session)?
+        gate_workspace_with_picker(&paths, &workspace, one.session, managed.is_none())?
     };
     let session = picked.as_deref().unwrap_or(one.session);
     let managed_store = if let Some(launch) = &managed {
@@ -384,11 +384,11 @@ fn run_agent(
     };
     let auth = auth::AuthStore::load(&paths.auth_store())?;
     let mut reported = provider::Reported::stored(&paths.reported_windows());
-    let interactive = managed.is_none()
-        && prompt.is_none()
-        && !args.json
-        && io::stdin().is_terminal()
-        && io::stdout().is_terminal();
+    let interactive = managed.is_some()
+        || (prompt.is_none()
+            && !args.json
+            && io::stdin().is_terminal()
+            && io::stdout().is_terminal());
     let mut notes = created;
     let provider_name = args
         .provider
@@ -539,22 +539,28 @@ fn run_agent(
             .transpose()?;
         let conversation = agent.ensure_saved()?;
         let mcp_notes = start_direct_mcp(&mut session);
-        let items = if let Some(saved) = saved {
+        if let Some(saved) = &saved {
             saved.restore(&mut session);
             session.mcp.restore(&saved.declared);
-            saved.items
-        } else {
-            Vec::new()
-        };
+        }
         agent.refresh_tools(session.declared_tools());
-        session.conversation = Some(conversation.clone());
-        let mut notes = header.notes;
-        notes.push(format!("{} · {}", header.provider, header.model));
-        notes.extend(mcp_notes);
-        return launch.run(agent, session, conversation, notes, items);
+        session.conversation = Some(conversation);
+        let mut header = header;
+        header.notes.extend(mcp_notes);
+        header
+            .notes
+            .push("ctrl+] returns to the session switcher without stopping work".into());
+        return launch.run(agent, session, header, paths, start, saved);
     }
     if interactive {
-        tui::run(agent, session, header, paths, start, latest)?;
+        tui::run(
+            agent,
+            session,
+            header,
+            paths,
+            start,
+            tui::Startup::Standalone { resume: latest },
+        )?;
         return Ok(ExitCode::SUCCESS);
     }
     for note in &mcp_notes {
@@ -890,6 +896,15 @@ fn theme_command(
 }
 
 fn gate_workspace(paths: &paths::Paths, workspace: &Path, id: &str) -> Result<Option<String>> {
+    gate_workspace_with_picker(paths, workspace, id, true)
+}
+
+fn gate_workspace_with_picker(
+    paths: &paths::Paths,
+    workspace: &Path,
+    id: &str,
+    picker: bool,
+) -> Result<Option<String>> {
     let user = UserConfig::load(&paths.user_config())?;
     if user.allow_sensitive {
         return Ok(None);
@@ -951,7 +966,7 @@ fn gate_workspace(paths: &paths::Paths, workspace: &Path, id: &str) -> Result<Op
     message.push_str(
         "  or set `allow-sensitive = true` in config.toml if this machine's home holds no secrets",
     );
-    if !reusable.is_empty() && io::stdin().is_terminal() {
+    if picker && !reusable.is_empty() && io::stdin().is_terminal() {
         return pick_allowed(&reusable, workspace);
     }
     bail!("{message}")

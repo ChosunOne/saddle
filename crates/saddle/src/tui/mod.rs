@@ -2,7 +2,7 @@ use crate::compact::Event as CompactEvent;
 use crate::compact::Settings;
 use crate::config::Overrides;
 use crate::context;
-use crate::diagnostics;
+use crate::manager::runner::Observer;
 use crate::plugins::HostFailure;
 use crate::plugins::services::ModelUsage;
 use crate::plugins::services::panel::PanelView;
@@ -38,7 +38,7 @@ use std::process;
 use std::process::Command as ProcessCommand;
 use std::rc::Rc;
 use std::sync::Mutex;
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 mod app;
 mod ask;
 mod browser;
@@ -66,7 +66,7 @@ mod tree;
 use std::fmt::Write as _;
 use std::io::{Write as _, stdout};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -79,7 +79,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
-    EnterAlternateScreen, enable_raw_mode, supports_keyboard_enhancement,
+    EnterAlternateScreen, disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement,
 };
 
 pub(crate) use app::AgentEvent;
@@ -89,7 +89,7 @@ use login::{CUSTOM_LABEL, Choice, Draft, Listed, Login, LoginRequest, Pick};
 use notify::Focus;
 use permissions::{Kind, Permissions, Row};
 
-use crate::agent::{Agent, Compacted, End, Steer, Ui, call_detail};
+use crate::agent::{Agent, Compacted, End, Resumed, Steer, Ui, call_detail};
 use crate::auth::AuthStore;
 use crate::cancel;
 use crate::compact::Reason;
@@ -129,7 +129,6 @@ pub(crate) enum Command {
     OpenWorker(String),
     WorkerBack,
     Profile(String),
-    ManagedProfile(Option<String>),
     Delete(String),
     Effort(Effort),
     Shell { command: String, share: bool },
@@ -147,14 +146,28 @@ pub enum Start {
     LogIn(String),
 }
 
-pub fn run(
+pub(crate) enum Startup {
+    Standalone {
+        resume: Option<String>,
+    },
+    Managed {
+        resumed: Option<Box<Resumed>>,
+        observer: Observer,
+    },
+}
+
+pub(crate) fn run(
     agent: Agent,
     session: Session,
     header: Header,
     paths: Paths,
     start: Start,
-    resume: Option<String>,
+    startup: Startup,
 ) -> Result<()> {
+    let (resume, resumed, mut observer) = match startup {
+        Startup::Standalone { resume } => (resume, None, None),
+        Startup::Managed { resumed, observer } => (None, resumed, Some(observer)),
+    };
     let skills = session.skills.clone();
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (ev_tx, ev_rx) = mpsc::channel();
@@ -163,16 +176,13 @@ pub fn run(
     let team = session.team.steering();
     let worker = thread::Builder::new()
         .name("saddle-agent".into())
-        .spawn(move || work(agent, session, cmd_rx, ev_tx, false))
+        .spawn(move || work(agent, session, cmd_rx, ev_tx))
         .context("starting the agent thread")?;
 
     let store = store::Store::open(&paths.session_db(), header.workspace.clone())?;
     let mut app = App::new(header);
     app.skills = skills;
     app.protocol = image::detect(app.header.images.as_deref(), &|k| env::var(k).ok());
-    if app.protocol != image::Protocol::Text {
-        image::set_cell_px(terminal::cell_px());
-    }
     match theme_from_config(&paths, &app.header.theme) {
         Ok(theme) => app.theme = theme,
         Err(e) => app.note(NoteKind::Error, &format!("{e:#}")),
@@ -186,7 +196,11 @@ pub fn run(
         steering,
         team,
     };
-    if let Some(path) = resume {
+    if let Some(saved) = resumed {
+        if let Some(action) = app.agent(AgentEvent::Resumed(*saved)) {
+            control.perform(&mut app, action);
+        }
+    } else if let Some(path) = resume {
         control.send(&mut app, Command::Resume(path));
     }
     let mut ready = false;
@@ -207,23 +221,44 @@ pub fn run(
     if ready && let Err(e) = control.refresh_usage(&mut app) {
         app.note(NoteKind::Error, &format!("{e:#}"));
     }
-    let ui_result = {
-        let mut screen = Screen::enter(app.header.mouse)?;
-        event_loop(&mut screen, &mut app, &control, &ev_rx)
-    };
+    let mut worker_closed = false;
+    let mut ui_result = event_loop(
+        &mut app,
+        &control,
+        &ev_rx,
+        observer.as_mut(),
+        &mut worker_closed,
+    );
 
-    if app.busy.is_some() {
+    if observer.is_some() || app.busy.is_some() {
         cancel::request();
+    }
+    if let Some(dialog) = app.ask.take() {
+        dialog.asked.answer(QuestionOutcome::Dismissed);
     }
     let _ = control.commands.send(Command::Quit);
     drop(control);
     let deadline = Instant::now() + SHUTDOWN;
-    loop {
+    while !worker_closed {
         let left = deadline.saturating_duration_since(Instant::now());
         let timed_out = left.is_zero()
             || match ev_rx.recv_timeout(left) {
-                Ok(AgentEvent::Closed) | Err(RecvTimeoutError::Disconnected) => break,
-                Ok(_) => false,
+                Ok(AgentEvent::Closed) | Err(RecvTimeoutError::Disconnected) => {
+                    worker_closed = true;
+                    false
+                }
+                Ok(AgentEvent::Ask(asked)) => {
+                    asked.answer(QuestionOutcome::Dismissed);
+                    false
+                }
+                Ok(ev) => {
+                    if let Some(observer) = observer.as_mut()
+                        && ui_result.is_ok()
+                    {
+                        ui_result = observe_event(observer, &ev);
+                    }
+                    false
+                }
                 Err(RecvTimeoutError::Timeout) => true,
             };
         if timed_out {
@@ -265,7 +300,6 @@ pub(crate) fn work(
     mut session: Session,
     commands: Receiver<Command>,
     events: Sender<AgentEvent>,
-    managed: bool,
 ) -> Result<()> {
     let mut ui = ChannelUi(events.clone());
     session.questions = Some(Box::new(ChannelQuestions {
@@ -276,6 +310,8 @@ pub(crate) fn work(
     let mut completion_requested = false;
     let tick = IDLE_TICK;
     let mut last_activity = Instant::now();
+    let mut conversation = agent.saved_id().map(str::to_owned);
+    let _ = events.send(AgentEvent::Conversation(conversation.clone()));
     loop {
         if let Err(error) = tasks::notices(&mut session, false).map(|notes| {
             for note in notes {
@@ -311,6 +347,7 @@ pub(crate) fn work(
                     fatal = Some(msg);
                     break;
                 }
+                report_conversation(&agent, &mut conversation, &events);
                 if agent.background_ready(&session) && !completion_requested {
                     let _ = events.send(AgentEvent::BackgroundReady);
                     completion_requested = true;
@@ -327,6 +364,7 @@ pub(crate) fn work(
                             break;
                         }
                     }
+                    report_conversation(&agent, &mut conversation, &events);
                     last_activity = Instant::now();
                 }
                 continue;
@@ -336,15 +374,14 @@ pub(crate) fn work(
         if matches!(&command, Command::Prompt { .. }) {
             completion_requested = false;
         }
-        let report_config =
-            managed && matches!(&command, Command::ManagedProfile(_) | Command::Reload);
+        let mut turn_end = None;
         match command {
             Command::BackgroundTurn => match agent.background_turn(&mut session, &mut ui) {
                 Ok(end) => {
                     if end.is_some() {
                         completion_requested = false;
                     }
-                    let _ = events.send(AgentEvent::TurnEnd(end.unwrap_or(End::Answered)));
+                    turn_end = Some(end.unwrap_or(End::Answered));
                 }
                 Err(error) => {
                     let msg = format!("{error:#}");
@@ -371,7 +408,7 @@ pub(crate) fn work(
                             fatal = Some(msg);
                             break;
                         }
-                        let _ = events.send(AgentEvent::TurnEnd(end));
+                        turn_end = Some(end);
                     }
                     Err(e) => {
                         let msg = format!("{e:#}");
@@ -414,18 +451,6 @@ pub(crate) fn work(
                     }
                 }
             }
-            Command::ManagedProfile(name) => match session.switch_profile(name.as_deref()) {
-                Ok(()) => agent.refresh_extensions(&session, &mut ui),
-                Err(error) if error.is::<HostFailure>() => {
-                    fatal = Some(format!("{error:#}"));
-                    break;
-                }
-                Err(error) => {
-                    let _ = events.send(AgentEvent::ConfigurationError(format!(
-                        "profile unchanged: {error:#}"
-                    )));
-                }
-            },
             Command::SetMaxSteps(n) => agent.set_max_steps(n),
             Command::SetWindow(window) => agent.set_window(window),
             Command::SetPrice(price) => agent.set_price(price),
@@ -509,7 +534,7 @@ pub(crate) fn work(
             Command::Shell { command, share } => {
                 match agent.shell(&mut session, &command, share, &mut ui) {
                     Ok(end) => {
-                        let _ = events.send(AgentEvent::TurnEnd(end));
+                        turn_end = Some(end);
                     }
                     Err(e) => {
                         let msg = format!("{e:#}");
@@ -528,7 +553,7 @@ pub(crate) fn work(
                             Compacted::Cancelled => End::Cancelled,
                             Compacted::Failed => End::Failed,
                         };
-                        let _ = events.send(AgentEvent::TurnEnd(end));
+                        turn_end = Some(end);
                     }
                     Err(e) => {
                         let msg = format!("{e:#}");
@@ -717,18 +742,27 @@ pub(crate) fn work(
             }
             Command::Quit => break,
         }
-        if report_config {
-            let _ = events.send(AgentEvent::Grants(diagnostics::report(&session)));
-            let _ = events.send(AgentEvent::Configured(session.setup.profile.clone()));
+        report_conversation(&agent, &mut conversation, &events);
+        if let Some(end) = turn_end {
+            let _ = events.send(AgentEvent::TurnEnd(end));
         }
         last_activity = Instant::now();
     }
+    report_conversation(&agent, &mut conversation, &events);
     let closed = session.close();
     let _ = events.send(AgentEvent::Closed);
     closed?;
     match fatal {
         Some(msg) => Err(anyhow!(msg)),
         None => Ok(()),
+    }
+}
+
+fn report_conversation(agent: &Agent, current: &mut Option<String>, events: &Sender<AgentEvent>) {
+    let id = agent.saved_id();
+    if id != current.as_deref() {
+        *current = id.map(str::to_owned);
+        let _ = events.send(AgentEvent::Conversation(current.clone()));
     }
 }
 
@@ -1074,35 +1108,115 @@ fn keep_raw_mode() {
     }
 }
 
+const UI_POLL: Duration = Duration::from_millis(30);
+
+fn observe_event(observer: &mut Observer, event: &AgentEvent) -> Result<()> {
+    match event {
+        AgentEvent::Text(text) => observer.text(text),
+        AgentEvent::Steered(text) => observe_prompt(observer, text),
+        AgentEvent::Conversation(id) => observer.conversation(id.clone()),
+        AgentEvent::TurnEnd(end) => {
+            observer.text("\n")?;
+            observer.finished(end)
+        }
+        AgentEvent::Fatal(_) => {
+            observer.text("\n[session stopped]\n")?;
+            observer.finished(&End::Failed)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn observe_prompt(observer: &mut Observer, text: &str) -> Result<()> {
+    observer.text("\n> ")?;
+    observer.text(text)?;
+    observer.text("\n")
+}
+
+fn perform_action(
+    control: &Controller,
+    app: &mut App,
+    action: Action,
+    observer: Option<&mut Observer>,
+) -> Result<()> {
+    if let Some(observer) = observer {
+        match &action {
+            Action::Send(text) => observe_prompt(observer, text)?,
+            Action::Skill { name, .. } => observe_prompt(observer, &format!("/{name}"))?,
+            _ => {}
+        }
+        control.perform(app, action);
+        observer.state(app.busy.is_some(), app.waiting_for_answer())?;
+    } else {
+        control.perform(app, action);
+    }
+    Ok(())
+}
+
 fn event_loop(
-    screen: &mut Screen,
     app: &mut App,
     control: &Controller,
     events: &Receiver<AgentEvent>,
+    mut observer: Option<&mut Observer>,
+    worker_closed: &mut bool,
 ) -> Result<()> {
+    let managed = observer.is_some();
+    let mut screen = None::<Screen>;
     let mut dirty = true;
     let mut last_tick = Instant::now();
     let mut last_mode_check = Instant::now();
     let mut focus = Focus::Unknown;
     loop {
-        if last_mode_check.elapsed() >= Duration::from_millis(MODE_CHECK) {
-            last_mode_check = Instant::now();
-            keep_raw_mode();
-        }
-        if app.repaint {
-            app.repaint = false;
-            if app.protocol == image::Protocol::Iterm2 {
-                screen.terminal.clear()?;
+        let attachment = match observer.as_deref() {
+            Some(observer) => observer.terminal(),
+            None if screen.is_none() => Some(true),
+            None => None,
+        };
+        if let Some(attached) = attachment {
+            if let Some(old) = screen.take() {
+                old.abandon();
+            }
+            focus = Focus::Unknown;
+            if attached && !observer.as_deref().is_some_and(Observer::stopping) {
+                screen = Some(Screen::enter(app, managed)?);
+                last_mode_check = Instant::now();
+                app.reset_screen();
                 dirty = true;
             }
         }
-        if dirty {
-            screen.terminal.draw(|f| render::draw(f, app))?;
-            flush_frame(&screen.frame, app);
-            dirty = false;
+        if observer.as_deref().is_some_and(Observer::stopping) {
+            return Ok(());
         }
-        if event::poll(Duration::from_millis(30))? {
-            loop {
+        if observer.as_deref().is_some_and(Observer::resized) && screen.is_some() {
+            refresh_managed_cells(app);
+            dirty = true;
+        }
+        let input_ready = if let Some(screen) = &mut screen {
+            if last_mode_check.elapsed() >= Duration::from_millis(MODE_CHECK) {
+                last_mode_check = Instant::now();
+                keep_raw_mode();
+            }
+            if app.repaint {
+                app.repaint = false;
+                if app.protocol == image::Protocol::Iterm2 {
+                    screen.terminal.clear()?;
+                    dirty = true;
+                }
+            }
+            if dirty {
+                screen.terminal.draw(|f| render::draw(f, app))?;
+                flush_frame(&screen.frame, app);
+                dirty = false;
+            }
+            event::poll(UI_POLL)?
+        } else {
+            false
+        };
+        if input_ready && let Some(screen) = &mut screen {
+            for _ in 0..64 {
+                if observer.as_deref().is_some_and(Observer::stopping) {
+                    return Ok(());
+                }
                 let action = match event::read()? {
                     Event::Key(key) => app.key(key),
                     Event::Paste(text) => {
@@ -1118,7 +1232,12 @@ fn event_loop(
                         focus = Focus::Out;
                         None
                     }
-                    _ => None,
+                    Event::Resize(_, _) => {
+                        if managed {
+                            refresh_managed_cells(app);
+                        }
+                        None
+                    }
                 };
                 match action {
                     Some(Action::Copy(text, what)) => match copy_to_clipboard(&text) {
@@ -1128,43 +1247,72 @@ fn event_loop(
                         }
                         Err(e) => app.note(NoteKind::Error, &format!("could not copy: {e}")),
                     },
-                    Some(Action::EditPrompt) => {
-                        edit_prompt(&mut screen.terminal, app, &control.paths)?
-                    }
+                    Some(Action::EditPrompt) => edit_prompt(screen, app, &control.paths)?,
                     Some(Action::Apply(Change::EditConfig)) => {
                         let path = control.paths.user_config();
-                        edit_file(&mut screen.terminal, &path, app)?;
+                        edit_file(screen, &path, app)?;
                         control.after_config_edit(app);
                     }
                     Some(Action::Apply(Change::EditPolicy)) => {
                         let path = control.paths.user_config();
-                        edit_file(&mut screen.terminal, &path, app)?;
+                        edit_file(screen, &path, app)?;
                         control.after_policy_edit(app);
                     }
-                    Some(action) => control.perform(app, action),
+                    Some(action) => {
+                        perform_action(control, app, action, observer.as_deref_mut())?;
+                    }
                     None => {}
                 }
                 dirty = true;
-                if !event::poll(Duration::ZERO)? {
+                if app.quit || !event::poll(Duration::ZERO)? {
                     break;
                 }
             }
         }
-        while let Ok(ev) = events.try_recv() {
+        if app.quit || observer.as_deref().is_some_and(Observer::stopping) {
+            return Ok(());
+        }
+        let first_event = if screen.is_none() {
+            match events.recv_timeout(UI_POLL) {
+                Ok(event) => Some(event),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        } else {
+            None
+        };
+        for ev in first_event.into_iter().chain(events.try_iter()).take(256) {
+            if matches!(ev, AgentEvent::Closed) {
+                *worker_closed = true;
+                if managed {
+                    return Ok(());
+                }
+            }
+            if observer.as_deref().is_some_and(Observer::stopping) {
+                return Ok(());
+            }
             let turn_ended = matches!(ev, AgentEvent::TurnEnd(_));
+            let is_ask = matches!(ev, AgentEvent::Ask(_));
             let outcome = match &ev {
                 AgentEvent::TurnEnd(end) => notify::ended(*end),
                 AgentEvent::Fatal(_) => Some("the session stopped"),
                 _ => None,
             };
+            if let Some(observer) = observer.as_deref_mut() {
+                observe_event(observer, &ev)?;
+            }
             if let Some(action) = app.agent(ev) {
-                control.perform(app, action);
+                perform_action(control, app, action, observer.as_deref_mut())?;
+            }
+            if is_ask && let Some(observer) = observer.as_deref_mut() {
+                observer.state(app.busy.is_some(), app.waiting_for_answer())?;
             }
             if turn_ended && let Err(e) = control.refresh_usage(app) {
                 app.note(NoteKind::Error, &format!("{e:#}"));
             }
             if let Some(outcome) = outcome
                 && app.busy.is_none()
+                && screen.is_some()
             {
                 announce(app, focus, outcome);
             }
@@ -1174,7 +1322,7 @@ fn event_loop(
             let views = control.team.views();
             if views != app.team {
                 if let Some(action) = app.agent(AgentEvent::Workers(views)) {
-                    control.perform(app, action);
+                    perform_action(control, app, action, observer.as_deref_mut())?;
                 }
                 dirty = true;
             }
@@ -1193,6 +1341,7 @@ fn event_loop(
         }
         let watching = app.overview.is_some() || app.worker.is_some();
         let working = app.busy.is_some()
+            || app.ask.is_some()
             || app.background_running()
             || (watching
                 && app
@@ -1206,8 +1355,8 @@ fn event_loop(
             last_tick = Instant::now();
             dirty = true;
         }
-        if app.quit {
-            return Ok(());
+        if let Some(observer) = observer.as_deref_mut() {
+            observer.state(app.busy.is_some(), app.waiting_for_answer())?;
         }
     }
 }
@@ -2555,9 +2704,10 @@ type ScreenTerminal = Terminal<CrosstermBackend<FrameBuffer>>;
 struct Screen {
     terminal: ScreenTerminal,
     frame: FrameBuffer,
+    managed: bool,
 }
 
-fn edit_prompt(terminal: &mut ScreenTerminal, app: &mut App, paths: &Paths) -> Result<()> {
+fn edit_prompt(screen: &mut Screen, app: &mut App, paths: &Paths) -> Result<()> {
     fs::create_dir_all(&paths.state)?;
     let path = paths.state.join(format!("prompt-{}.md", process::id()));
     let mut file = OpenOptions::new()
@@ -2568,7 +2718,7 @@ fn edit_prompt(terminal: &mut ScreenTerminal, app: &mut App, paths: &Paths) -> R
         .open(&path)?;
     file.write_all(app.editor.text().as_bytes())?;
     drop(file);
-    let edited = edit_file(terminal, &path, app);
+    let edited = edit_file(screen, &path, app);
     let text = fs::read_to_string(&path);
     let _ = fs::remove_file(&path);
     edited?;
@@ -2578,9 +2728,8 @@ fn edit_prompt(terminal: &mut ScreenTerminal, app: &mut App, paths: &Paths) -> R
     Ok(())
 }
 
-fn edit_file(terminal: &mut ScreenTerminal, path: &Path, app: &mut App) -> Result<()> {
-    leave_modes();
-    ratatui::restore();
+fn edit_file(screen: &mut Screen, path: &Path, app: &mut App) -> Result<()> {
+    restore_screen();
     let editor = env::var("VISUAL")
         .or_else(|_| env::var("EDITOR"))
         .ok()
@@ -2589,10 +2738,8 @@ fn edit_file(terminal: &mut ScreenTerminal, path: &Path, app: &mut App) -> Resul
     let mut words = editor.split_whitespace();
     let program = words.next().unwrap_or("vi").to_owned();
     let status = ProcessCommand::new(&program).args(words).arg(path).status();
-    enable_raw_mode()?;
-    execute!(stdout(), EnterAlternateScreen)?;
-    enter_modes(app.header.mouse)?;
-    terminal.clear()?;
+    screen.enter_modes(app.header.mouse)?;
+    screen.terminal.clear()?;
     app.drawn.stale = true;
     status.with_context(|| format!("running {program}"))?;
     Ok(())
@@ -2624,55 +2771,100 @@ fn clipboard_sequence(text: &str, tmux: bool) -> String {
     notify::passthrough(&format!("\x1b]52;c;{payload}\x07"), tmux)
 }
 
-fn enter_modes(mouse: bool) -> Result<()> {
-    let mut out = stdout();
-    execute!(out, EnableBracketedPaste, EnableFocusChange)?;
-    if mouse {
-        execute!(out, EnableMouseCapture)?;
-    }
-    if matches!(supports_keyboard_enhancement(), Ok(true)) {
-        execute!(
-            out,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        )?;
-    }
-    Ok(())
-}
+const SCREEN_INACTIVE: u8 = 0;
+const SCREEN_BASIC: u8 = 1;
+const SCREEN_ENHANCED: u8 = 2;
+static SCREEN_MODE: AtomicU8 = AtomicU8::new(SCREEN_INACTIVE);
+static SCREEN_PANIC_HOOK: Once = Once::new();
 
-fn leave_modes() {
+fn restore_screen() {
+    let mode = SCREEN_MODE.swap(SCREEN_INACTIVE, Ordering::AcqRel);
+    if mode == SCREEN_INACTIVE {
+        return;
+    }
     let mut out = stdout();
-    let _ = execute!(out, PopKeyboardEnhancementFlags);
+    if mode == SCREEN_ENHANCED {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
     let _ = execute!(
         out,
         DisableBracketedPaste,
         DisableMouseCapture,
         DisableFocusChange
     );
+    ratatui::restore();
+}
+
+fn refresh_managed_cells(app: &App) {
+    if app.protocol == image::Protocol::Text {
+        return;
+    }
+    let cell = crossterm_terminal::window_size().ok().and_then(|size| {
+        let width = size.width.checked_div(size.columns)?;
+        let height = size.height.checked_div(size.rows)?;
+        (width > 0 && height > 0).then_some((width, height))
+    });
+    image::set_cell_px(cell.unwrap_or(terminal::ASSUMED_CELL));
 }
 
 impl Screen {
-    fn enter(mouse: bool) -> Result<Self> {
-        enable_raw_mode().context("starting the terminal UI")?;
-        execute!(stdout(), EnterAlternateScreen).context("starting the terminal UI")?;
+    fn enter(app: &App, managed: bool) -> Result<Self> {
+        SCREEN_PANIC_HOOK.call_once(|| {
+            let previous = panic::take_hook();
+            panic::set_hook(Box::new(move |info| {
+                restore_screen();
+                previous(info);
+            }));
+        });
+        if managed {
+            disable_raw_mode().context("resetting the terminal UI")?;
+            refresh_managed_cells(app);
+        } else if app.protocol != image::Protocol::Text {
+            image::set_cell_px(terminal::cell_px());
+        }
         let frame = FrameBuffer::default();
         let terminal = Terminal::new(CrosstermBackend::new(frame.clone()))
             .context("starting the terminal UI")?;
+        let mut screen = Self {
+            terminal,
+            frame,
+            managed,
+        };
+        screen.enter_modes(app.header.mouse)?;
+        screen.terminal.clear()?;
+        Ok(screen)
+    }
+
+    fn enter_modes(&mut self, mouse: bool) -> Result<()> {
+        SCREEN_MODE.store(SCREEN_BASIC, Ordering::Release);
+        enable_raw_mode().context("starting the terminal UI")?;
+        let mut out = stdout();
+        execute!(out, EnterAlternateScreen).context("starting the terminal UI")?;
         terminal::discard_pending();
-        enter_modes(mouse)?;
-        let previous = panic::take_hook();
-        panic::set_hook(Box::new(move |info| {
-            leave_modes();
-            ratatui::restore();
-            previous(info);
-        }));
-        Ok(Self { terminal, frame })
+        execute!(out, EnableBracketedPaste, EnableFocusChange)?;
+        if mouse {
+            execute!(out, EnableMouseCapture)?;
+        } else if self.managed {
+            execute!(out, DisableMouseCapture)?;
+        }
+        if !self.managed && matches!(supports_keyboard_enhancement(), Ok(true)) {
+            execute!(
+                out,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
+            SCREEN_MODE.store(SCREEN_ENHANCED, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn abandon(self) {
+        SCREEN_MODE.store(SCREEN_INACTIVE, Ordering::Release);
     }
 }
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        leave_modes();
-        ratatui::restore();
+        restore_screen();
     }
 }
 

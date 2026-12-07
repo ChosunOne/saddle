@@ -1,5 +1,5 @@
-use super::{Action, Answer, Phase, Question, Request, Response, Row, Spec, View, call};
-use crate::config::{NONE_PROFILE, UserConfig};
+use super::attach::run as run_attached;
+use super::{Phase, Request, Response, Row, Spec, View, call};
 use crate::paths::Paths;
 use anyhow::{Context, Result, bail, ensure};
 use ratatui::backend::CrosstermBackend;
@@ -24,30 +24,6 @@ use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const REFRESH: Duration = Duration::from_millis(500);
-const HELP: &str = "Dashboard\n\
-    ↑/↓ or Tab: switch sessions · i: toggle attention inbox\n\
-    PgUp/PgDn: scroll · Home/End: top/bottom · t: toggle question/transcript\n\
-    p: queue prompt · s: steer the current turn · n: start · a: answer\n\
-    /: enter a command · q or Ctrl-C: detach (workers keep running)\n\
-    \n\
-    Commands (type / to open the command editor)\n\
-    start NAME                 Start in the dashboard's workspace\n\
-    start-with PROFILE NAME    Start with an explicit profile\n\
-    resume                     Resume the selected worker\n\
-    interrupt                  Interrupt its current turn\n\
-    stop                       Stop the selected worker\n\
-    profiles                   List configured profiles and default\n\
-    profile NAME               Select a profile (empty: configured default)\n\
-    permissions                Show the selected worker’s effective grants\n\
-    reload                     Reload the selected worker\n\
-    answer NUMBER [NOTE]       Choose a numbered answer, optionally with a note\n\
-    other TEXT                 Submit a typed answer, if allowed\n\
-    dismiss                    Dismiss the question, without answering it\n\
-    detach                     Leave the dashboard\n\
-    help                       Show this page\n\
-    \n\
-    In the editor: Enter submits, Esc cancels, Shift+Enter inserts a newline.\n\
-    Esc closes this page.";
 
 struct ScreenGuard;
 
@@ -70,54 +46,40 @@ impl Drop for ScreenGuard {
 pub(super) fn run(paths: &Paths, workspace: &Path) -> Result<()> {
     ensure!(
         stdin().is_terminal() && stdout().is_terminal(),
-        "the manager dashboard needs a terminal on stdin and stdout"
+        "the session switcher needs a terminal on stdin and stdout"
     );
-    let mut dashboard = Dashboard::default();
-    dashboard.refresh(paths);
-    let _screen = ScreenGuard::enter().context("entering the manager dashboard")?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
-    let mut refreshed = Instant::now();
+    let mut switcher = Switcher::default();
     loop {
-        if refreshed.elapsed() >= REFRESH {
-            dashboard.refresh(paths);
-            refreshed = Instant::now();
-        }
-        terminal.draw(|frame| dashboard.draw(frame))?;
-        if event::poll(REFRESH.saturating_sub(refreshed.elapsed()))? {
-            match event::read()? {
-                Event::Key(key) if key.kind != KeyEventKind::Release => {
-                    if dashboard.key(paths, workspace, key) {
-                        return Ok(());
-                    }
-                }
-                Event::Paste(text) => {
-                    if let Some(editor) = &mut dashboard.editor {
-                        let text = text.replace("\r\n", "\n").replace('\r', "\n");
-                        editor.insert(
-                            text.chars()
-                                .filter(|c| !c.is_control() || *c == '\n' || *c == '\t'),
-                        );
-                    }
-                }
-                _ => {}
-            }
+        let Some(id) = switcher.run(paths, workspace)? else {
+            return Ok(());
+        };
+        if let Err(error) = run_attached(paths, id) {
+            switcher.status = format!("could not attach: {error:#}");
         }
     }
 }
 
 #[derive(Default)]
-struct Dashboard {
+struct Switcher {
     rows: Vec<Row>,
     selected: Option<String>,
     view: Option<View>,
     inbox: bool,
-    transcript: bool,
     scroll: usize,
     page_height: usize,
-    overlay: Option<String>,
-    editor: Option<Editor>,
+    command: Option<CommandLine>,
     status: String,
     connection_error: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Intent {
+    Stay,
+    Quit,
+    Refresh,
+    Preview,
+    Open,
+    Submit,
 }
 
 fn needs_attention(phase: &Phase) -> bool {
@@ -148,18 +110,71 @@ fn phase_label(phase: &Phase) -> &'static str {
     }
 }
 
-impl Dashboard {
+impl Switcher {
+    fn run(&mut self, paths: &Paths, workspace: &Path) -> Result<Option<String>> {
+        self.refresh(paths);
+        let _screen = ScreenGuard::enter().context("entering the session switcher")?;
+        let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+        let mut refreshed = Instant::now();
+        loop {
+            if refreshed.elapsed() >= REFRESH {
+                self.refresh(paths);
+                refreshed = Instant::now();
+            }
+            terminal.draw(|frame| self.draw(frame))?;
+            if !event::poll(REFRESH.saturating_sub(refreshed.elapsed()))? {
+                continue;
+            }
+            match event::read()? {
+                Event::Key(key) => match self.key(key) {
+                    Intent::Stay => {}
+                    Intent::Quit => return Ok(None),
+                    Intent::Refresh => {
+                        self.refresh(paths);
+                        refreshed = Instant::now();
+                    }
+                    Intent::Preview => {
+                        self.connection_error =
+                            self.fetch_view(paths).err().map(|e| format!("{e:#}"));
+                    }
+                    Intent::Open => match self.open(paths) {
+                        Ok(id) => return Ok(Some(id)),
+                        Err(error) => self.status = format!("{error:#}"),
+                    },
+                    Intent::Submit => match self.submit(paths, workspace) {
+                        Ok(()) => {
+                            self.command = None;
+                            self.refresh(paths);
+                            refreshed = Instant::now();
+                        }
+                        Err(error) => self.status = format!("{error:#}"),
+                    },
+                },
+                Event::Paste(text) => {
+                    if let Some(command) = &mut self.command {
+                        command.paste(&text);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn visible(&self) -> impl Iterator<Item = &Row> {
         self.rows
             .iter()
             .filter(|row| !self.inbox || needs_attention(&row.phase))
     }
 
+    fn selected_row(&self) -> Option<&Row> {
+        self.visible()
+            .find(|row| Some(&row.id) == self.selected.as_ref())
+    }
+
     fn select(&mut self, id: Option<String>) {
         if id != self.selected {
             self.selected = id;
             self.view = None;
-            self.transcript = false;
             self.scroll = 0;
         }
     }
@@ -169,9 +184,14 @@ impl Dashboard {
     }
 
     fn fetch(&mut self, paths: &Paths) -> Result<()> {
-        let Response::List(mut rows) = call(paths, Request::List)? else {
+        let Response::List(rows) = call(paths, Request::List)? else {
             bail!("unexpected response to session list request");
         };
+        self.update_rows(rows);
+        self.fetch_view(paths)
+    }
+
+    fn update_rows(&mut self, mut rows: Vec<Row>) {
         rows.sort_by(|a, b| {
             (&a.spec.project, &a.spec.workspace, &a.spec.name).cmp(&(
                 &b.spec.project,
@@ -180,53 +200,33 @@ impl Dashboard {
             ))
         });
         self.rows = rows;
-        if self.editor.is_none()
-            && !self
-                .visible()
-                .any(|row| Some(&row.id) == self.selected.as_ref())
-        {
+        self.keep_selection();
+    }
+
+    fn keep_selection(&mut self) {
+        if self.selected_row().is_none() {
             let first = self.visible().next().map(|row| row.id.clone());
             self.select(first);
         }
-        self.fetch_view(paths)
     }
 
     fn fetch_view(&mut self, paths: &Paths) -> Result<()> {
-        let question_before = self.question().map(|q| q.id);
-        let result = (|| {
-            let Some(id) = &self.selected else {
-                return Ok(None);
-            };
-            let Response::View(view) = call(paths, Request::View { id: id.clone() })? else {
-                bail!("unexpected response to session view request");
-            };
-            ensure!(
-                view.row.id == *id,
-                "received a view for a different session"
-            );
-            Ok(Some(*view))
-        })();
-        match result {
-            Ok(view) => self.view = view,
-            Err(error) => {
-                self.view = None;
-                return Err(error);
-            }
-        }
-        if question_before != self.question().map(|q| q.id) {
-            self.transcript = false;
-            if self.overlay.is_none() {
-                self.scroll = if self.question().is_some() {
-                    usize::MAX
-                } else {
-                    0
-                };
-            }
-        }
+        self.view = None;
+        let Some(id) = &self.selected else {
+            return Ok(());
+        };
+        let Response::View(view) = call(paths, Request::View { id: id.clone() })? else {
+            bail!("unexpected response to session view request");
+        };
+        ensure!(
+            view.row.id == *id,
+            "received a view for a different session"
+        );
+        self.view = Some(*view);
         Ok(())
     }
 
-    fn cycle(&mut self, paths: &Paths, forward: bool) {
+    fn cycle(&mut self, forward: bool) {
         let rows: Vec<&Row> = self.visible().collect();
         if rows.is_empty() {
             return;
@@ -241,351 +241,127 @@ impl Dashboard {
             (None, false) => rows.len() - 1,
         };
         self.select(Some(rows[next].id.clone()));
-        self.connection_error = self.fetch_view(paths).err().map(|e| format!("{e:#}"));
     }
 
-    fn question(&self) -> Option<&Question> {
-        self.view.as_ref()?.question.as_ref()
-    }
-
-    fn edit(&mut self, mode: Mode, initial: &str) {
-        self.editor = Some(Editor {
-            mode,
-            text: initial.chars().collect(),
-            cursor: initial.chars().count(),
-            target: self.selected.clone(),
-            question: self.question().map(|q| q.id),
-        });
-        self.status.clear();
-    }
-
-    fn key(&mut self, paths: &Paths, workspace: &Path, key: KeyEvent) -> bool {
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            return true;
+    fn key(&mut self, key: KeyEvent) -> Intent {
+        if key.kind == KeyEventKind::Release {
+            return Intent::Stay;
         }
-        if let Some(mut editor) = self.editor.take() {
-            if key.code == KeyCode::Esc {
-                self.status = "Draft discarded".into();
-                self.refresh(paths);
-                return false;
-            }
-            if key.code == KeyCode::PageUp {
-                self.scroll = self.scroll.saturating_add(self.page_height.max(1));
-            } else if key.code == KeyCode::PageDown {
-                self.scroll = self.scroll.saturating_sub(self.page_height.max(1));
-            } else if key.code == KeyCode::Enter && !key.modifiers.contains(KeyModifiers::SHIFT) {
-                if key.kind == KeyEventKind::Press {
-                    match self.submit(paths, workspace, &editor) {
-                        Ok(true) => return true,
-                        Ok(false) => {
-                            self.refresh(paths);
-                            return false;
-                        }
-                        Err(error) => self.status = format!("{error:#}"),
-                    }
-                }
-            } else {
-                editor.key(key);
-            }
-            self.editor = Some(editor);
-            return false;
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return Intent::Quit;
         }
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
-            return false;
+            return Intent::Stay;
+        }
+        if let Some(command) = &mut self.command {
+            match key.code {
+                KeyCode::Esc => {
+                    self.command = None;
+                    self.status.clear();
+                }
+                KeyCode::Enter if key.kind == KeyEventKind::Press => return Intent::Submit,
+                _ => command.key(key.code),
+            }
+            return Intent::Stay;
         }
         match key.code {
-            KeyCode::Char('q') => return true,
+            KeyCode::Char('q') => return Intent::Quit,
+            KeyCode::Enter if key.kind == KeyEventKind::Press && self.selected.is_some() => {
+                self.status.clear();
+                return Intent::Open;
+            }
             KeyCode::PageUp => self.scroll = self.scroll.saturating_add(self.page_height.max(1)),
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(self.page_height.max(1)),
             KeyCode::Home => self.scroll = usize::MAX,
             KeyCode::End => self.scroll = 0,
-            KeyCode::Esc if self.overlay.take().is_some() => {
-                self.scroll = if self.question().is_some() && !self.transcript {
-                    usize::MAX
-                } else {
-                    0
-                };
+            KeyCode::Down | KeyCode::Tab => {
+                self.cycle(true);
+                return Intent::Preview;
             }
-            KeyCode::Char('?') => self.show(HELP.into()),
-            _ if self.overlay.is_some() => {}
-            KeyCode::Down | KeyCode::Tab => self.cycle(paths, true),
-            KeyCode::Up | KeyCode::BackTab => self.cycle(paths, false),
-            KeyCode::Char('i') => {
+            KeyCode::Up | KeyCode::BackTab => {
+                self.cycle(false);
+                return Intent::Preview;
+            }
+            KeyCode::Char('i') if key.kind == KeyEventKind::Press => {
                 self.inbox = !self.inbox;
-                self.refresh(paths);
+                self.keep_selection();
+                return Intent::Refresh;
             }
-            KeyCode::Char('t') if self.question().is_some() => {
-                self.transcript = !self.transcript;
-                self.scroll = if self.transcript { 0 } else { usize::MAX };
-            }
-            KeyCode::Char('p') if self.selected.is_some() => self.edit(Mode::Prompt, ""),
-            KeyCode::Char('s') if self.selected.is_some() => self.edit(Mode::Steer, ""),
-            KeyCode::Char('a') if self.question().is_some() => self.edit(Mode::Command, "answer "),
-            KeyCode::Char('n') => self.edit(Mode::Command, "start "),
-            KeyCode::Char('/') => self.edit(Mode::Command, ""),
+            KeyCode::Char('n') if key.kind == KeyEventKind::Press => self.edit("start "),
+            KeyCode::Char('/') if key.kind == KeyEventKind::Press => self.edit(""),
             _ => {}
         }
-        false
+        Intent::Stay
     }
 
-    fn show(&mut self, text: String) {
-        self.overlay = Some(text);
-        self.scroll = usize::MAX;
+    fn edit(&mut self, initial: &str) {
+        self.command = Some(CommandLine::new(initial, self.selected.clone()));
+        self.status.clear();
     }
 
-    fn submit(&mut self, paths: &Paths, workspace: &Path, editor: &Editor) -> Result<bool> {
-        let text: String = editor.text.iter().collect();
-        let request = match editor.mode {
-            Mode::Prompt | Mode::Steer => {
-                ensure!(!text.trim().is_empty(), "enter a message first");
-                let (action, status) = match editor.mode {
-                    Mode::Prompt => (Action::Prompt(text), "Prompt sent to worker queue"),
-                    _ => (Action::Steer(text), "Steer sent"),
-                };
-                expect_ok(
-                    paths,
-                    Request::Act {
-                        id: editor.target()?,
-                        action,
-                    },
-                )?;
-                self.status = status.into();
-                return Ok(false);
-            }
-            Mode::Command => {
-                let (command, arg) = split_word(text.trim());
-                match command {
-                    "detach" if arg.is_empty() => return Ok(true),
-                    "help" if arg.is_empty() => {
-                        self.show(HELP.into());
-                        return Ok(false);
-                    }
-                    "profiles" if arg.is_empty() => {
-                        let config = UserConfig::load(&paths.user_config())?;
-                        let default = config.profile.as_deref().unwrap_or(NONE_PROFILE);
-                        let profiles: Vec<&str> =
-                            config.profiles.keys().map(String::as_str).collect();
-                        let mut text = format!("Configured default: {default}\n\nProfiles:\n");
-                        if profiles.is_empty() {
-                            text.push_str("(none configured)\n");
-                        } else {
-                            text.push_str(&profiles.join("\n"));
-                        }
-                        text.push_str("\n\nUse /profile NAME to select one, or /profile without a name to restore the configured default.\nEsc closes this page.");
-                        self.show(text);
-                        return Ok(false);
-                    }
-                    "permissions" if arg.is_empty() => {
-                        let view = self
-                            .view
-                            .as_ref()
-                            .context("select a session with a loaded view first")?;
-                        ensure!(
-                            self.connection_error.is_none(),
-                            "wait for the session view to reconnect"
-                        );
-                        let grants = view
-                            .grants
-                            .as_deref()
-                            .unwrap_or("No grants summary is available.");
-                        self.show(format!(
-                            "Effective grants • {}\n\n{}\n\nEsc closes this page.",
-                            safe_inline(&view.row.spec.name),
-                            grants
-                        ));
-                        return Ok(false);
-                    }
-                    "start" | "start-with" => {
-                        let (profile, name) = if command == "start-with" {
-                            let (profile, name) = split_word(arg);
-                            ensure!(!profile.is_empty(), "usage: start-with PROFILE NAME");
-                            (Some(profile.to_owned()), name)
-                        } else {
-                            (None, arg)
-                        };
-                        ensure!(
-                            !name.is_empty() && !name.chars().any(char::is_control),
-                            "enter a session name on one line"
-                        );
-                        let spec = Spec {
-                            name: name.to_owned(),
-                            workspace: workspace.canonicalize()?,
-                            profile,
-                            project: None,
-                            conversation: None,
-                        };
-                        let Response::Started(id) = call(paths, Request::Start { spec })? else {
-                            bail!("unexpected response to start request");
-                        };
-                        self.inbox = false;
-                        self.select(Some(id));
-                        self.status = "Start requested".into();
-                        return Ok(false);
-                    }
-                    "resume" if arg.is_empty() => Request::Resume {
-                        id: editor.target()?,
-                    },
-                    command => {
-                        let action = match command {
-                            "interrupt" if arg.is_empty() => Action::Interrupt,
-                            "stop" if arg.is_empty() => Action::Stop,
-                            "reload" if arg.is_empty() => Action::Reload,
-                            "profile" => {
-                                let name = if arg.is_empty() || arg == NONE_PROFILE {
-                                    None
-                                } else {
-                                    UserConfig::load(&paths.user_config())?
-                                        .profile_in_force(Some(arg))?
-                                };
-                                Action::Profile(name)
-                            }
-                            "answer" | "other" | "dismiss" => {
-                                ensure!(
-                                    self.connection_error.is_none(),
-                                    "wait for the session view to reconnect before answering"
-                                );
-                                let question = self.question().filter(|q| Some(q.id) == editor.question)
-                                    .context("the question changed or closed; reopen the editor to answer")?;
-                                Action::Answer {
-                                    id: question.id,
-                                    answer: parse_answer(question, command, arg)?,
-                                }
-                            }
-                            _ => bail!("unrecognized command or arguments; type help for commands"),
-                        };
-                        Request::Act {
-                            id: editor.target()?,
-                            action,
-                        }
-                    }
-                }
-            }
-        };
-        if matches!(request, Request::Resume { .. }) {
-            match call(paths, request)? {
-                Response::Started(id) => {
-                    self.inbox = false;
-                    self.select(Some(id));
-                }
-                Response::Ok => {}
-                _ => bail!("unexpected response to resume request"),
-            }
+    fn open(&mut self, paths: &Paths) -> Result<String> {
+        self.fetch_view(paths)?;
+        let row = &self.view.as_ref().context("select a session first")?.row;
+        if row.phase.live() {
+            Ok(row.id.clone())
         } else {
-            expect_ok(paths, request)?;
-        }
-        self.status = "Request sent".into();
-        Ok(false)
-    }
-}
-
-fn expect_ok(paths: &Paths, request: Request) -> Result<()> {
-    ensure!(
-        matches!(call(paths, request)?, Response::Ok),
-        "unexpected response to worker action"
-    );
-    Ok(())
-}
-
-fn split_word(text: &str) -> (&str, &str) {
-    text.split_once(char::is_whitespace)
-        .map_or((text, ""), |(word, rest)| (word, rest.trim_start()))
-}
-
-fn parse_answer(question: &Question, command: &str, arg: &str) -> Result<Answer> {
-    match command {
-        "answer" => {
-            let (index, note) = split_word(arg);
-            let index = index
-                .parse::<usize>()
-                .ok()
-                .and_then(|n| n.checked_sub(1))
-                .filter(|&i| i < question.choices.len())
-                .with_context(|| {
-                    format!("enter a choice number from 1 to {}", question.choices.len())
-                })?;
-            ensure!(
-                note.is_empty() || question.allow_note,
-                "this question does not allow notes"
-            );
-            Ok(Answer::Choice {
-                index,
-                note: note.to_owned(),
-            })
-        }
-        "other" => {
-            ensure!(
-                question.allow_other,
-                "this question does not allow a typed answer"
-            );
-            ensure!(!arg.is_empty(), "enter your answer after other");
-            Ok(Answer::Typed(arg.to_owned()))
-        }
-        "dismiss" if arg.is_empty() => Ok(Answer::Dismiss),
-        _ => bail!("usage: dismiss"),
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Mode {
-    Prompt,
-    Steer,
-    Command,
-}
-
-struct Editor {
-    mode: Mode,
-    text: Vec<char>,
-    cursor: usize,
-    target: Option<String>,
-    question: Option<u64>,
-}
-
-impl Editor {
-    fn target(&self) -> Result<String> {
-        self.target.clone().context("select a session first")
-    }
-
-    fn insert(&mut self, chars: impl Iterator<Item = char>) {
-        let chars: Vec<char> = chars.collect();
-        let count = chars.len();
-        self.text.splice(self.cursor..self.cursor, chars);
-        self.cursor += count;
-    }
-
-    fn key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Char(ch)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                self.text.insert(self.cursor, ch);
-                self.cursor += 1;
-            }
-            KeyCode::Enter => {
-                self.text.insert(self.cursor, '\n');
-                self.cursor += 1;
-            }
-            KeyCode::Backspace if self.cursor > 0 => {
-                self.cursor -= 1;
-                self.text.remove(self.cursor);
-            }
-            KeyCode::Delete if self.cursor < self.text.len() => {
-                self.text.remove(self.cursor);
-            }
-            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
-            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.text.len()),
-            KeyCode::Home => self.cursor = 0,
-            KeyCode::End => self.cursor = self.text.len(),
-            _ => {}
+            resume(paths, row.id.clone())
         }
     }
-}
 
-impl Dashboard {
+    fn submit(&mut self, paths: &Paths, workspace: &Path) -> Result<()> {
+        let command = self.command.as_ref().context("enter a command first")?;
+        let text: String = command.text.iter().collect();
+        let (verb, arg) = split_word(text.trim());
+        match verb {
+            "start" | "start-with" => {
+                let (profile, name) = if verb == "start-with" {
+                    let (profile, name) = split_word(arg);
+                    ensure!(!profile.is_empty(), "usage: start-with PROFILE NAME");
+                    (Some(profile.to_owned()), name)
+                } else {
+                    (None, arg)
+                };
+                ensure!(
+                    !name.is_empty() && !name.chars().any(char::is_control),
+                    "enter a session name on one line"
+                );
+                let spec = Spec {
+                    name: name.to_owned(),
+                    workspace: workspace.canonicalize()?,
+                    profile,
+                    project: None,
+                    conversation: None,
+                };
+                let Response::Started(id) = call(paths, Request::Start { spec })? else {
+                    bail!("unexpected response to start request");
+                };
+                self.inbox = false;
+                self.select(Some(id));
+                self.status = "start requested".into();
+            }
+            "resume" if arg.is_empty() => {
+                let id = resume(paths, command.target()?)?;
+                self.inbox = false;
+                self.select(Some(id));
+                self.status = "resume requested".into();
+            }
+            "stop" if arg.is_empty() => {
+                let id = command.target()?;
+                ensure!(
+                    matches!(call(paths, Request::Stop { id })?, Response::Ok),
+                    "unexpected response to stop request"
+                );
+                self.status = "stop requested".into();
+            }
+            _ => bail!("use start NAME, start-with PROFILE NAME, resume, or stop"),
+        }
+        Ok(())
+    }
+
     fn draw(&mut self, frame: &mut Frame<'_>) {
         let [header, main, input, status] = Layout::vertical([
             Constraint::Length(2),
@@ -601,7 +377,7 @@ impl Dashboard {
             .count();
         frame.render_widget(
             Paragraph::new(format!(
-                "Saddle manager   •   {} session(s)   •   {count} need attention",
+                "Saddle sessions   •   {} session(s)   •   {count} need attention",
                 self.rows.len()
             ))
             .style(Style::default().add_modifier(Modifier::BOLD)),
@@ -614,21 +390,15 @@ impl Dashboard {
         self.draw_sessions(frame, sessions);
         self.draw_body(frame, body);
 
-        if let Some(editor) = &self.editor {
-            let prompt = match editor.mode {
-                Mode::Prompt => "Prompt • Enter queues · Esc cancels",
-                Mode::Steer => "Steer • Enter sends · Esc cancels",
-                Mode::Command => "Command • Enter executes · Esc cancels",
-            };
-            let widget = Paragraph::new(vec![Line::from(prompt), editor.line(input.width)]);
+        if let Some(command) = &self.command {
+            let widget = Paragraph::new(vec![
+                Line::from("start NAME · start-with PROFILE NAME · resume · stop · Esc cancels"),
+                command.line(input.width),
+            ]);
             frame.render_widget(widget, input);
         } else {
-            let hints = if self.overlay.is_some() {
-                "PgUp/PgDn scroll · Esc close · q detach"
-            } else {
-                "↑↓ switch · i inbox · p prompt · s steer · n start · a answer · / command · ? help · q detach"
-            };
-            frame.render_widget(Paragraph::new(hints).wrap(Wrap { trim: false }), input);
+            let hints = "↑↓ switch · Enter open · i attention · n start · / command · q quit\nPgUp/PgDn scroll preview · Home/End top/bottom · Ctrl+] back from session";
+            frame.render_widget(Paragraph::new(hints), input);
         }
         let text = match (&self.connection_error, self.status.is_empty()) {
             (Some(error), true) => format!("Daemon: {error}"),
@@ -705,13 +475,13 @@ impl Dashboard {
     }
 
     fn draw_body(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        let row = self.view.as_ref().map(|view| &view.row).or_else(|| {
-            self.rows
-                .iter()
-                .find(|row| Some(&row.id) == self.selected.as_ref())
-        });
+        let row = self
+            .view
+            .as_ref()
+            .map(|view| &view.row)
+            .or_else(|| self.selected_row());
         let title = row.map_or_else(
-            || "Details".into(),
+            || "Preview".into(),
             |row| {
                 format!(
                     "{} [{}]",
@@ -724,28 +494,23 @@ impl Dashboard {
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let [metadata, body] = Layout::vertical([
-            Constraint::Length(u16::from(self.overlay.is_none() && row.is_some()) * 2),
+            Constraint::Length(if row.is_some() { 2 } else { 0 }),
             Constraint::Min(0),
         ])
         .areas(inner);
         if let Some(row) = row {
-            let profile = row
-                .spec
-                .profile
-                .as_deref()
-                .unwrap_or("(configured default)");
             let project = row
                 .spec
                 .project
                 .as_deref()
-                .map(|p| format!(" • {p}"))
+                .map(|p| format!(" • {}", safe_inline(p)))
                 .unwrap_or_default();
             let meta = format!(
-                "Launch profile: {profile}{project}  •  ID: {}\n{}",
-                row.id,
-                row.spec.workspace.display()
+                "ID: {}{project}\n{}",
+                safe_inline(&row.id),
+                safe_inline(&row.spec.workspace.to_string_lossy())
             );
-            frame.render_widget(Paragraph::new(safe_text(&meta)), metadata);
+            frame.render_widget(Paragraph::new(meta), metadata);
         }
         let height = usize::from(body.height);
         let width = usize::from(body.width);
@@ -753,19 +518,14 @@ impl Dashboard {
         if height == 0 || width == 0 {
             return;
         }
-        let lines = if let Some(text) = &self.overlay {
-            wrap_lines([text.as_str()], width)
-        } else if let Some(question) = self.question().filter(|_| !self.transcript) {
-            let text = question_text(question);
-            wrap_lines([text.as_str()], width)
-        } else if let Some(view) = &self.view {
+        let lines = if let Some(view) = &self.view {
             if view.lines.is_empty() {
-                vec!["No transcript yet. Press p to queue a prompt.".into()]
+                vec!["No preview yet. Press Enter to open the session.".into()]
             } else {
                 wrap_lines(view.lines.iter().map(String::as_str), width)
             }
         } else if self.selected.is_some() {
-            vec!["Waiting for the selected session's view…".into()]
+            vec!["Waiting for the selected session's preview…".into()]
         } else {
             vec!["Select a session, or press n to start one.".into()]
         };
@@ -786,13 +546,76 @@ impl Dashboard {
     }
 }
 
-impl Editor {
+fn resume(paths: &Paths, id: String) -> Result<String> {
+    let Response::Started(id) = call(paths, Request::Resume { id })? else {
+        bail!("unexpected response to resume request");
+    };
+    Ok(id)
+}
+
+fn split_word(text: &str) -> (&str, &str) {
+    text.split_once(char::is_whitespace)
+        .map_or((text, ""), |(word, rest)| (word, rest.trim_start()))
+}
+
+struct CommandLine {
+    text: Vec<char>,
+    cursor: usize,
+    target: Option<String>,
+}
+
+impl CommandLine {
+    fn new(initial: &str, target: Option<String>) -> Self {
+        let text: Vec<char> = initial.chars().collect();
+        Self {
+            cursor: text.len(),
+            text,
+            target,
+        }
+    }
+
+    fn target(&self) -> Result<String> {
+        self.target.clone().context("select a session first")
+    }
+
+    fn paste(&mut self, text: &str) {
+        let chars: Vec<char> = text
+            .chars()
+            .filter_map(|ch| match ch {
+                '\n' | '\r' | '\t' => Some(' '),
+                ch if ch.is_control() => None,
+                ch => Some(ch),
+            })
+            .collect();
+        let count = chars.len();
+        self.text.splice(self.cursor..self.cursor, chars);
+        self.cursor += count;
+    }
+
+    fn key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char(ch) if !ch.is_control() => {
+                self.text.insert(self.cursor, ch);
+                self.cursor += 1;
+            }
+            KeyCode::Backspace if self.cursor > 0 => {
+                self.cursor -= 1;
+                self.text.remove(self.cursor);
+            }
+            KeyCode::Delete if self.cursor < self.text.len() => {
+                self.text.remove(self.cursor);
+            }
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.text.len()),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.text.len(),
+            _ => {}
+        }
+    }
+
     fn line(&self, width: u16) -> Line<'static> {
         let width = usize::from(width.saturating_sub(2));
-        let mut before: String = self.text[..self.cursor]
-            .iter()
-            .map(|&c| editor_char(c))
-            .collect();
+        let mut before: String = self.text[..self.cursor].iter().copied().collect();
         let mut before_width = before.width();
         if before_width >= width {
             let cut = before.char_indices().find_map(|(byte, ch)| {
@@ -804,18 +627,13 @@ impl Editor {
             });
             before = cut.map(|cut| before[cut..].to_owned()).unwrap_or_default();
         }
-        let cursor = self
-            .text
-            .get(self.cursor)
-            .copied()
-            .map(editor_char)
-            .unwrap_or(' ');
+        let cursor = self.text.get(self.cursor).copied().unwrap_or(' ');
         let after: String = self
             .text
             .iter()
             .skip(self.cursor.saturating_add(1))
             .take(width)
-            .map(|&c| editor_char(c))
+            .copied()
             .collect();
         Line::from(vec![
             Span::styled("› ", Style::default().add_modifier(Modifier::BOLD)),
@@ -827,47 +645,6 @@ impl Editor {
             Span::raw(after),
         ])
     }
-}
-
-fn editor_char(ch: char) -> char {
-    match ch {
-        '\n' => '↵',
-        '\t' => '⇥',
-        ch if ch.is_control() => '�',
-        ch => ch,
-    }
-}
-
-fn question_text(question: &Question) -> String {
-    let mut lines = vec![
-        "ATTENTION • Question pending".into(),
-        question.text.clone(),
-        String::new(),
-    ];
-    for (index, choice) in question.choices.iter().enumerate() {
-        let marker = if choice.recommended {
-            " (recommended)"
-        } else {
-            ""
-        };
-        lines.push(format!("{}. {}{marker}", index + 1, choice.label));
-        if !choice.description.is_empty() {
-            lines.push(format!("   {}", choice.description));
-        }
-        if !choice.preview.is_empty() {
-            lines.push(format!("   {}", choice.preview));
-        }
-    }
-    lines.push(String::new());
-    if !question.choices.is_empty() {
-        let note = if question.allow_note { " [note]" } else { "" };
-        lines.push(format!("a: /answer NUMBER{note}"));
-    }
-    if question.allow_other {
-        lines.push("/other TEXT: submit a typed answer".into());
-    }
-    lines.push("/dismiss: dismiss • t: transcript • PgUp/PgDn: scroll".into());
-    lines.join("\n")
 }
 
 fn safe_inline(text: &str) -> String {
@@ -915,55 +692,110 @@ fn wrap_lines<'a>(lines: impl IntoIterator<Item = &'a str>, width: usize) -> Vec
 
 #[cfg(test)]
 mod tests {
-    use super::{Editor, Mode, parse_answer, wrap_lines};
-    use crate::manager::{Answer, Choice, Question};
-    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use super::{CommandLine, Intent, Phase, Row, Spec, Switcher, wrap_lines};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-    #[test]
-    fn pasted_text_advances_cursor_and_is_editable() {
-        let mut editor = Editor {
-            mode: Mode::Prompt,
-            text: vec!['a', 'z'],
-            cursor: 1,
-            target: None,
-            question: None,
-        };
-        editor.insert("é\n界".chars());
-        editor.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
-        assert_eq!(editor.cursor, 3);
-        assert_eq!(editor.text.iter().collect::<String>(), "aé\nz");
+    fn row(id: &str, project: Option<&str>, workspace: &str, name: &str, phase: Phase) -> Row {
+        Row {
+            id: id.into(),
+            spec: Spec {
+                name: name.into(),
+                project: project.map(str::to_owned),
+                workspace: workspace.into(),
+                profile: None,
+                conversation: None,
+            },
+            phase,
+        }
+    }
+
+    fn press(switcher: &mut Switcher, code: KeyCode) -> Intent {
+        switcher.key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
     #[test]
-    fn answer_numbers_are_one_based_and_respect_question_permissions() {
-        let question = Question {
-            id: 5,
-            text: "Pick".into(),
-            choices: vec![Choice {
-                label: "One".into(),
-                description: String::new(),
-                preview: String::new(),
-                recommended: false,
-            }],
-            allow_note: false,
-            allow_other: false,
-        };
-        assert!(
-            matches!(parse_answer(&question, "answer", "1").unwrap(), Answer::Choice { index: 0, note } if note.is_empty())
+    fn sessions_sort_by_project_then_workspace_then_name() {
+        let mut switcher = Switcher::default();
+        switcher.update_rows(vec![
+            row("4", Some("demo"), "/z", "aaa", Phase::Idle),
+            row("2", Some("demo"), "/a", "aaa", Phase::Idle),
+            row("1", None, "/z", "zzz", Phase::Idle),
+            row("3", Some("demo"), "/a", "zzz", Phase::Idle),
+        ]);
+        assert_eq!(
+            switcher
+                .visible()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["1", "2", "3", "4"]
         );
-        for (command, arg) in [
-            ("answer", "0"),
-            ("answer", "2"),
-            ("answer", "1 a note"),
-            ("other", "yes"),
-            ("dismiss", "yes"),
-        ] {
-            assert!(parse_answer(&question, command, arg).is_err());
-        }
-        assert!(matches!(
-            parse_answer(&question, "dismiss", "").unwrap(),
-            Answer::Dismiss
-        ));
+        assert_eq!(switcher.selected.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn attention_only_cycles_through_attention_previews() {
+        let mut switcher = Switcher::default();
+        switcher.update_rows(vec![
+            row("idle", None, "/a", "a", Phase::Idle),
+            row("waiting", None, "/a", "b", Phase::Waiting),
+            row("failed", None, "/a", "c", Phase::Failed),
+            row("stopped", None, "/a", "d", Phase::Stopped),
+        ]);
+        assert_eq!(press(&mut switcher, KeyCode::Char('i')), Intent::Refresh);
+        assert_eq!(switcher.selected.as_deref(), Some("waiting"));
+        assert_eq!(press(&mut switcher, KeyCode::Down), Intent::Preview);
+        assert_eq!(switcher.selected.as_deref(), Some("failed"));
+        assert_eq!(press(&mut switcher, KeyCode::Down), Intent::Preview);
+        assert_eq!(switcher.selected.as_deref(), Some("waiting"));
+        assert_eq!(press(&mut switcher, KeyCode::Char('i')), Intent::Refresh);
+        assert_eq!(switcher.selected.as_deref(), Some("waiting"));
+    }
+
+    #[test]
+    fn enter_opens_a_selection_unless_editing_a_command() {
+        let mut switcher = Switcher::default();
+        assert_eq!(press(&mut switcher, KeyCode::Enter), Intent::Stay);
+        switcher.update_rows(vec![row("stopped", None, "/a", "example", Phase::Stopped)]);
+        assert_eq!(press(&mut switcher, KeyCode::Enter), Intent::Open);
+        let repeat =
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert_eq!(switcher.key(repeat), Intent::Stay);
+        press(&mut switcher, KeyCode::Char('n'));
+        let command = switcher.command.as_ref().unwrap();
+        assert_eq!(command.text.iter().collect::<String>(), "start ");
+        assert_eq!(press(&mut switcher, KeyCode::Enter), Intent::Submit);
+        press(&mut switcher, KeyCode::Esc);
+        assert_eq!(press(&mut switcher, KeyCode::Enter), Intent::Open);
+    }
+
+    #[test]
+    fn a_management_command_keeps_its_target_when_attention_changes() {
+        let mut switcher = Switcher::default();
+        switcher.update_rows(vec![
+            row("first", None, "/a", "a", Phase::Waiting),
+            row("second", None, "/a", "b", Phase::Failed),
+        ]);
+        press(&mut switcher, KeyCode::Char('i'));
+        press(&mut switcher, KeyCode::Char('/'));
+        switcher.update_rows(vec![
+            row("first", None, "/a", "a", Phase::Running),
+            row("second", None, "/a", "b", Phase::Failed),
+        ]);
+        assert_eq!(switcher.selected.as_deref(), Some("second"));
+        assert_eq!(
+            switcher.command.as_ref().unwrap().target().unwrap(),
+            "first"
+        );
+    }
+
+    #[test]
+    fn pasted_command_stays_on_one_line_and_is_editable() {
+        let mut command = CommandLine::new("az", None);
+        command.key(KeyCode::Left);
+        command.paste("é\n界\x1b");
+        command.key(KeyCode::Backspace);
+        assert_eq!(command.cursor, 3);
+        assert_eq!(command.text.iter().collect::<String>(), "aé z");
     }
 
     #[test]
