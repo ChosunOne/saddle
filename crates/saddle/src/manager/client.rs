@@ -86,6 +86,7 @@ struct Switcher {
     scroll: usize,
     page_height: usize,
     command: Option<CommandLine>,
+    delete: Option<(String, String)>,
     browser: Option<WorkspaceBrowser>,
     status: String,
     connection_error: Option<String>,
@@ -101,6 +102,7 @@ enum Intent {
     BrowseWorkspaces,
     ChooseWorkspace,
     Submit,
+    Delete(String),
 }
 
 enum SidebarEntry<'a> {
@@ -190,6 +192,16 @@ impl Switcher {
                         if let Err(error) = self.choose_workspace() {
                             self.status = format!("{error:#}");
                         }
+                    }
+                    Intent::Delete(id) => {
+                        self.status = match call(paths, Request::Delete { id }) {
+                            Ok(Response::Ok) => "session removed; saved transcripts kept".into(),
+                            Ok(_) => "unexpected response to session delete request".into(),
+                            Err(error) => format!("{error:#}"),
+                        };
+                        self.refresh(paths);
+                        catalog_at = Instant::now();
+                        preview_at = catalog_at;
                     }
                     Intent::Submit => match self.submit(paths, workspace) {
                         Ok(()) => {
@@ -366,6 +378,16 @@ impl Switcher {
         {
             return Intent::Stay;
         }
+        if let Some((id, _)) = self.delete.take() {
+            return if key.kind == KeyEventKind::Press
+                && key.modifiers.is_empty()
+                && key.code == KeyCode::Char('y')
+            {
+                Intent::Delete(id)
+            } else {
+                Intent::Stay
+            };
+        }
         if let Some(command) = &mut self.command {
             match key.code {
                 KeyCode::Esc => {
@@ -419,6 +441,16 @@ impl Switcher {
             KeyCode::Char('/') if key.kind == KeyEventKind::Press => self.edit(Editor::Command),
             KeyCode::Char('r') if key.kind == KeyEventKind::Press => {
                 self.edit_session(SessionEdit::Rename);
+            }
+            KeyCode::Char('d') if key.kind == KeyEventKind::Press => {
+                if let Some(row) = self.selected_row() {
+                    if row.phase.live() {
+                        self.status = "stop the session first: press / and enter stop".into();
+                    } else {
+                        self.delete = Some((row.id.clone(), safe_inline(&row.spec.name)));
+                        self.status.clear();
+                    }
+                }
             }
             KeyCode::Char('g') if key.kind == KeyEventKind::Press => {
                 self.edit_session(SessionEdit::Group);
@@ -645,13 +677,21 @@ impl Switcher {
             };
             let widget = Paragraph::new(vec![Line::from(hint), command.line(input.width)]);
             frame.render_widget(widget, input);
+        } else if let Some((_, name)) = &self.delete {
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::raw(format!("Remove managed session {name}?")),
+                    Line::raw("y confirms · Esc cancels · saved transcripts are kept"),
+                ]),
+                input,
+            );
         } else if self.browser.is_some() {
             frame.render_widget(
                 Paragraph::new("↑↓ select · → descend · ← or Backspace parent · Enter use selected directory\nEnter on .. goes to parent · Home select current · p type path · Esc cancel"),
                 input,
             );
         } else {
-            let hints = "↑↓ switch · Enter open · t transcripts · r rename · g group · i inbox\nn start · / cmd · q quit · PgUp/PgDn scroll · Home/End jump · Ctrl+] detach";
+            let hints = "↑↓ switch · Enter open · t transcripts · r rename · g group · d delete · i inbox\nn start · / cmd · q quit · PgUp/PgDn scroll · Home/End jump · Ctrl+] detach";
             frame.render_widget(Paragraph::new(hints), input);
         }
         let text = match (&self.connection_error, self.status.is_empty()) {
@@ -1405,6 +1445,27 @@ mod tests {
         ]);
         assert_eq!(switcher.visible().next().unwrap().id, "other");
         assert_eq!(switcher.selected.as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn delete_requires_confirmation_and_targets_the_original_selection() {
+        let mut switcher = Switcher::default();
+        switcher.update_rows(vec![row("a", None, "/a", "A", Phase::Idle)]);
+        assert_eq!(press(&mut switcher, KeyCode::Char('d')), Intent::Stay);
+        assert!(switcher.delete.is_none());
+        switcher.update_rows(vec![
+            row("a", None, "/a", "A", Phase::Stopped),
+            row("b", None, "/a", "B", Phase::Stopped),
+        ]);
+        press(&mut switcher, KeyCode::Char('d'));
+        press(&mut switcher, KeyCode::Esc);
+        assert_eq!(press(&mut switcher, KeyCode::Char('y')), Intent::Stay);
+        press(&mut switcher, KeyCode::Char('d'));
+        switcher.update_rows(vec![row("b", None, "/a", "B", Phase::Stopped)]);
+        assert_eq!(
+            press(&mut switcher, KeyCode::Char('y')),
+            Intent::Delete("a".into())
+        );
     }
 
     #[test]

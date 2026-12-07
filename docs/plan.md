@@ -5625,6 +5625,12 @@ briefly for a competing writer, then tells the person to retry instead of borrow
 five-second busy timeout. On success the picker removes that one row from its current snapshot;
 on failure it leaves the row in place. Reopening the picker reads the workspace's saved list.
 
+**D250.** The manager switcher removes a selected stopped session with `d` then `y`;
+`manage delete ID` is the explicit command-line equivalent. The daemon refuses to remove a live
+runner or one still stopping. It persists the removal from the catalog, or restores the entry
+if persistence fails. The operation touches only the manager catalog: saved transcripts remain
+available in their workspace and can be brought under management again.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

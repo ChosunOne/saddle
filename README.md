@@ -78,7 +78,11 @@ In the switcher, press `r` to rename the selected session and `g` to move it to 
 an existing group name to join it, or a new name to create one; leave it blank to ungroup.
 `i` filters for sessions needing attention and `q` leaves the switcher without stopping sessions.
 Names and groups are saved in the manager's catalog, separate from `/name` inside a conversation.
-Groups do not share permissions or isolate writes; use separate worktrees for parallel edits.
+Groups do not share permissions or isolate writes; use separate worktrees for parallel edits. To remove a
+stopped session from the switcher, press `d`, then `y`, or run `saddle manage delete ID`.
+This removes only the manager entry; saved conversations are still available via `/transcripts`
+in the original workspace. Stop a running session first (`/` then `stop` in the switcher, or
+`saddle manage stop ID`).
 
 `saddle manage attach ID` opens a running session directly. Use `manage rename ID NAME`,
 `manage group ID GROUP`, or `manage group ID --clear` to organize sessions from the command line.

@@ -80,6 +80,10 @@ pub enum Cmd {
     Stop {
         id: String,
     },
+    #[command(about = "Remove a stopped session from the switcher without deleting transcripts")]
+    Delete {
+        id: String,
+    },
     Shutdown,
 }
 
@@ -183,6 +187,9 @@ enum Request {
         id: String,
     },
     Stop {
+        id: String,
+    },
+    Delete {
         id: String,
     },
     Attach {
@@ -437,6 +444,7 @@ pub fn cli(
         Some(Cmd::Group { id, project, .. }) => Request::Group { id, project },
         Some(Cmd::Resume { id }) => Request::Resume { id },
         Some(Cmd::Stop { id }) => Request::Stop { id },
+        Some(Cmd::Delete { id }) => Request::Delete { id },
         Some(Cmd::Attach { id }) => {
             attach::run(paths, id, false)?;
             return Ok(ExitCode::SUCCESS);
@@ -632,6 +640,24 @@ impl Manager {
         Ok(Response::Ok)
     }
 
+    fn delete_entry(&mut self, id: &str) -> Result<Response> {
+        let id = self.id(id)?;
+        let entry = self.entries.get(&id).context("unknown managed session")?;
+        ensure!(
+            entry.live.is_none() && !entry.row.phase.live(),
+            "stop this session and wait for it to exit before deleting it"
+        );
+        let entry = self
+            .entries
+            .remove(&id)
+            .context("unknown managed session")?;
+        if let Err(error) = self.persist() {
+            self.entries.insert(id, entry);
+            return Err(error);
+        }
+        Ok(Response::Ok)
+    }
+
     fn launch(&mut self, id: &str, allow_missing_conversation: bool) -> Result<()> {
         ensure!(!self.shutting_down, "the manager is shutting down");
         ensure!(
@@ -795,6 +821,7 @@ impl Manager {
                 stop(entry);
                 Ok(Response::Ok)
             }
+            Request::Delete { id } => self.delete_entry(&id),
             Request::Attach { .. } => bail!("missing terminal connection"),
             Request::Shutdown => {
                 self.shutting_down = true;
@@ -1075,11 +1102,12 @@ mod tests {
 
     use tempfile::tempdir;
 
+    use crate::provider::Item;
     use crate::team::Beat;
 
     use super::{
-        Entry, FRAME, Manager, Phase, Request, Row, RunnerSetup, Spec, Store, TAIL, read_frame,
-        write_frame,
+        Entry, FRAME, Manager, Phase, Request, Response, Row, RunnerSetup, Spec, Store, TAIL,
+        read_frame, write_frame,
     };
 
     #[test]
@@ -1298,6 +1326,55 @@ mod tests {
             .unwrap();
         let manager = Manager::load(dir.path().to_path_buf(), events).unwrap();
         assert_eq!(manager.entries["ab123"].row.spec.project, None);
+    }
+
+    #[test]
+    fn deleting_a_stopped_entry_persists_without_touching_its_transcript() {
+        let dir = tempdir().unwrap();
+        let (events, _input) = mpsc::sync_channel(1);
+        let mut manager = Manager::load(dir.path().to_path_buf(), events.clone()).unwrap();
+        let workspace = dir.path().join("worktree");
+        let store = Store::open(&dir.path().join("sessions.db"), workspace.clone()).unwrap();
+        let conversation = store.begin("test", "model").unwrap();
+        let prompt = Item::User("keep this transcript".into());
+        store.append(&conversation, &prompt).unwrap();
+        for (id, phase) in [("remove-me", Phase::Stopping), ("keep-me", Phase::Stopped)] {
+            manager.entries.insert(
+                id.into(),
+                Entry::new(Row {
+                    id: id.into(),
+                    spec: Spec {
+                        workspace: workspace.clone(),
+                        name: id.into(),
+                        project: None,
+                        profile: None,
+                        conversation: Some(conversation.clone()),
+                    },
+                    phase,
+                }),
+            );
+        }
+        manager.persist().unwrap();
+        assert!(
+            manager
+                .request(Request::Delete {
+                    id: "remove".into()
+                })
+                .is_err()
+        );
+        manager.entries.get_mut("remove-me").unwrap().row.phase = Phase::Stopped;
+        assert!(matches!(
+            manager
+                .request(Request::Delete {
+                    id: "remove".into()
+                })
+                .unwrap(),
+            Response::Ok
+        ));
+        let reopened = Manager::load(dir.path().to_path_buf(), events).unwrap();
+        assert!(reopened.id("remove").is_err());
+        assert!(reopened.id("keep").is_ok());
+        assert_eq!(store.load(&conversation).unwrap().items, [prompt]);
     }
 
     #[test]
