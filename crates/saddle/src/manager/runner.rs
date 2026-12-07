@@ -10,8 +10,24 @@ use anyhow::Result;
 
 use super::{LINE_BYTES, Phase, RunnerCommand, RunnerEvent, read_frame, write_frame};
 use crate::agent::{ATTACHED, End, shared_shell};
-use crate::provider::{Item, Part};
+use crate::provider::{Item, Part, reasoning_text};
 use crate::term::clean_text;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    Text,
+    Reasoning,
+}
+
+fn stream_prefix(previous: Option<Stream>, next: Stream) -> &'static str {
+    match (previous, next) {
+        (Some(old), new) if old == new => "",
+        (Some(Stream::Reasoning), Stream::Text) => "\n",
+        (Some(Stream::Text), Stream::Reasoning) => "\n[thinking]\n",
+        (None, Stream::Reasoning) => "[thinking]\n",
+        _ => "",
+    }
+}
 
 #[derive(Default)]
 struct Control {
@@ -26,6 +42,7 @@ pub(crate) struct Observer {
     seen: AtomicU64,
     phase: Phase,
     pending: String,
+    kind: Option<Stream>,
 }
 
 impl Observer {
@@ -63,6 +80,7 @@ impl Observer {
             seen: AtomicU64::new(0),
             phase: Phase::Starting,
             pending: String::new(),
+            kind: None,
         })
     }
 
@@ -111,14 +129,48 @@ impl Observer {
     }
 
     pub(crate) fn text(&mut self, text: &str) -> Result<()> {
+        self.stream_text(Stream::Text, text)
+    }
+
+    pub(crate) fn reasoning(&mut self, text: &str) -> Result<()> {
+        self.stream_text(Stream::Reasoning, text)
+    }
+
+    pub(crate) fn boundary(&mut self) -> Result<()> {
+        if self.kind.take().is_some() {
+            self.write("\n")?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prompt(&mut self, text: &str) -> Result<()> {
+        self.boundary()?;
+        self.write("> ")?;
+        self.write(text)?;
+        self.write("\n")
+    }
+
+    fn stream_text(&mut self, kind: Stream, text: &str) -> Result<()> {
+        if !text.is_empty() {
+            self.write(stream_prefix(self.kind, kind))?;
+            self.kind = Some(kind);
+            self.write(text)?;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, text: &str) -> Result<()> {
         let text = clean_text(text);
-        for chunk in text.split_inclusive('\n') {
-            let left = LINE_BYTES.saturating_sub(self.pending.len());
-            self.pending
-                .push_str(&chunk[..chunk.floor_char_boundary(left.min(chunk.len()))]);
-            if chunk.ends_with('\n') || self.pending.len() >= LINE_BYTES.saturating_sub(4) {
+        let mut remaining = text.as_ref();
+        while !remaining.is_empty() {
+            let left = LINE_BYTES - self.pending.len();
+            let split = remaining.floor_char_boundary(left.min(remaining.len()));
+            let (chunk, rest) = remaining.split_at(split);
+            self.pending.push_str(chunk);
+            if !rest.is_empty() || self.pending.len() >= LINE_BYTES - 3 {
                 self.flush()?;
             }
+            remaining = rest;
         }
         Ok(())
     }
@@ -132,6 +184,7 @@ impl Observer {
     }
 
     pub(crate) fn finished(&mut self, end: &End) -> Result<()> {
+        self.boundary()?;
         self.flush()?;
         self.phase(match end {
             End::Cancelled => Phase::TurnInterrupted,
@@ -148,17 +201,17 @@ impl Observer {
                     let text = text
                         .split_once(ATTACHED)
                         .map_or(text.as_str(), |(prompt, _)| prompt);
-                    self.text("> ")?;
-                    self.text(text)?;
-                    self.text("\n")?;
+                    self.prompt(text)?;
                 }
                 Item::Assistant(parts) => {
                     for part in parts {
                         if let Part::Text(text) = part {
                             self.text(text)?;
+                        } else if let Some(text) = reasoning_text(part) {
+                            self.reasoning(&text)?;
                         }
                     }
-                    self.flush()?;
+                    self.boundary()?;
                 }
                 _ => (),
             }
@@ -167,6 +220,27 @@ impl Observer {
     }
 
     pub(crate) fn conversation(&mut self, id: Option<String>) -> Result<()> {
+        self.boundary()?;
+        self.flush()?;
         self.event(RunnerEvent::Conversation(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Stream, stream_prefix};
+
+    #[test]
+    fn reasoning_is_labelled_once_per_block_and_separated_from_the_answer() {
+        assert_eq!(stream_prefix(None, Stream::Reasoning), "[thinking]\n");
+        assert_eq!(
+            stream_prefix(Some(Stream::Reasoning), Stream::Reasoning),
+            ""
+        );
+        assert_eq!(stream_prefix(Some(Stream::Reasoning), Stream::Text), "\n");
+        assert_eq!(
+            stream_prefix(Some(Stream::Text), Stream::Reasoning),
+            "\n[thinking]\n"
+        );
     }
 }

@@ -1113,12 +1113,11 @@ const UI_POLL: Duration = Duration::from_millis(30);
 fn observe_event(observer: &mut Observer, event: &AgentEvent) -> Result<()> {
     match event {
         AgentEvent::Text(text) => observer.text(text),
+        AgentEvent::Reasoning(text) => observer.reasoning(text),
+        AgentEvent::Call { .. } => observer.boundary(),
         AgentEvent::Steered(text) => observe_prompt(observer, text),
         AgentEvent::Conversation(id) => observer.conversation(id.clone()),
-        AgentEvent::TurnEnd(end) => {
-            observer.text("\n")?;
-            observer.finished(end)
-        }
+        AgentEvent::TurnEnd(end) => observer.finished(end),
         AgentEvent::Fatal(_) => {
             observer.text("\n[session stopped]\n")?;
             observer.finished(&End::Failed)
@@ -1128,9 +1127,7 @@ fn observe_event(observer: &mut Observer, event: &AgentEvent) -> Result<()> {
 }
 
 fn observe_prompt(observer: &mut Observer, text: &str) -> Result<()> {
-    observer.text("\n> ")?;
-    observer.text(text)?;
-    observer.text("\n")
+    observer.prompt(text)
 }
 
 fn perform_action(

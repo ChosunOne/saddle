@@ -444,6 +444,7 @@ struct Entry {
     row: Row,
     live: Option<Live>,
     lines: VecDeque<String>,
+    partial: bool,
 }
 
 impl Entry {
@@ -452,10 +453,35 @@ impl Entry {
             row,
             live: None,
             lines: VecDeque::new(),
+            partial: false,
         }
     }
 
+    fn stream(&mut self, text: &str) {
+        for chunk in text.split_inclusive('\n') {
+            let line = chunk.strip_suffix('\n').unwrap_or(chunk);
+            if !self.partial {
+                self.output(String::new());
+            }
+            if let Some(last) = self.lines.back_mut() {
+                let room = LINE_BYTES.saturating_sub(last.len());
+                let split = line.floor_char_boundary(room.min(line.len()));
+                last.push_str(&line[..split]);
+                if split < line.len() {
+                    self.output(line[split..].to_owned());
+                }
+            }
+            self.partial = !chunk.ends_with('\n');
+        }
+    }
+
+    fn clear_preview(&mut self) {
+        self.lines.clear();
+        self.partial = false;
+    }
+
     fn output(&mut self, mut text: String) {
+        self.partial = false;
         if text.len() > LINE_BYTES {
             text.truncate(text.floor_char_boundary(LINE_BYTES));
             text.push('…');
@@ -564,7 +590,7 @@ impl Manager {
             .context("unknown managed session")?;
         ensure!(entry.live.is_none(), "this session already has a runner");
         entry.row.phase = Phase::Starting;
-        entry.lines.clear();
+        entry.clear_preview();
         self.persist()?;
         if let Err(error) = self.spawn(id) {
             let entry = self
@@ -731,7 +757,7 @@ impl Manager {
                 if entry.row.spec.conversation != id {
                     entry.row.spec.conversation = id;
                     if entry.row.phase == Phase::Idle {
-                        entry.lines.clear();
+                        entry.clear_preview();
                     }
                     self.persist()?;
                 }
@@ -741,7 +767,7 @@ impl Manager {
             }
             Some(RunnerEvent::Phase(Phase::Stopped)) => entry.row.phase = Phase::Stopped,
             Some(RunnerEvent::Phase(_)) => (),
-            Some(RunnerEvent::Output(text)) => entry.output(text),
+            Some(RunnerEvent::Output(text)) => entry.stream(&text),
             Some(RunnerEvent::Closed) => entry.row.phase = Phase::Stopped,
             Some(RunnerEvent::Fatal(error)) => {
                 entry.row.phase = Phase::Failed;
@@ -966,7 +992,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{Entry, FRAME, Manager, Phase, Request, Row, Spec, read_frame, write_frame};
+    use super::{Entry, FRAME, Manager, Phase, Request, Row, Spec, TAIL, read_frame, write_frame};
 
     #[test]
     fn frames_keep_request_boundaries_and_reject_oversized_or_partial_messages() {
@@ -985,6 +1011,35 @@ mod tests {
         assert!(read_frame::<Request>(&mut input).unwrap().is_none());
         assert!(read_frame::<Request>(&mut Cursor::new(b"\"List\"")).is_err());
         assert!(read_frame::<Request>(&mut Cursor::new(vec![b'a'; FRAME + 1])).is_err());
+    }
+
+    #[test]
+    fn the_preview_updates_an_unfinished_reasoning_line_before_an_answer_arrives() {
+        let mut entry = Entry::new(Row {
+            id: "session".into(),
+            spec: Spec {
+                workspace: "/workspace".into(),
+                name: "test".into(),
+                project: None,
+                profile: None,
+                conversation: None,
+            },
+            phase: Phase::Running,
+        });
+        entry.stream("[thinking]\nconsider");
+        assert_eq!(entry.snapshot().lines, ["[thinking]", "consider"]);
+        entry.stream("ing options");
+        assert_eq!(
+            entry.snapshot().lines,
+            ["[thinking]", "considering options"]
+        );
+        entry.stream("\nHere is the answer.\n");
+        assert_eq!(
+            entry.snapshot().lines,
+            ["[thinking]", "considering options", "Here is the answer."]
+        );
+        entry.stream(&"x\n".repeat(TAIL + 1));
+        assert_eq!(entry.snapshot().lines.len(), TAIL);
     }
 
     #[test]

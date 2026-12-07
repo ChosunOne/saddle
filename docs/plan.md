@@ -5551,6 +5551,12 @@ directories for the person; it does not start sessions or change the destination
 Enter or Right on that row goes up without choosing a workspace. Left and Backspace still go up
 from any row, and the current directory is still highlighted when the browser opens.
 
+**D241.** The selected managed session's preview follows its streamed reasoning prose and
+answer text in order, like the worker overview. Consecutive reasoning deltas continue one
+clearly labelled block rather than appearing as separate rows per delta. The bounded preview
+updates before a turn ends and never includes opaque provider reasoning payloads. It remains
+read-only and does not replace the full session transcript.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |
