@@ -138,20 +138,20 @@ impl Observer {
     }
 
     pub(crate) fn call(&mut self, name: &str, detail: &str, timeout: Option<u64>) -> Result<()> {
-        self.beat(Beat::Call {
-            name: preview_text(name),
-            detail: preview_text(detail),
+        self.beat(Beat::call(
+            preview_text(name),
+            preview_text(detail),
             timeout,
-        })
+        ))
     }
 
     pub(crate) fn result(&mut self, ok: bool, content: &str, diff: Option<&str>) -> Result<()> {
-        self.beat(Beat::Result {
+        self.beat(Beat::result(
             ok,
-            content: preview_text(content),
-            diff: diff.map(preview_text),
-            images: Vec::new(),
-        })
+            preview_text(content),
+            diff.map(preview_text),
+            Vec::new(),
+        ))
     }
 
     pub(crate) fn spend(&mut self, input: u64, output: u64, cost: f64) -> Result<()> {

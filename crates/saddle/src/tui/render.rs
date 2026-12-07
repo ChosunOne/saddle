@@ -22,7 +22,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::{
     Activity, App, COPY_NOTE, CompactState, CompactionView, Confirm, CopyLines, Entry, NoteKind,
-    Placed, Seen, Selection, Source,
+    Placed, Seen, Selection, Source, Spent,
 };
 use super::ask::{AskDialog, Stage as AskStage, Surface as AskSurface};
 use super::login::{Login, MODEL_ROWS, Purpose, Stage, matching};
@@ -3979,13 +3979,13 @@ impl TranscriptPreview {
         area: Rect,
         theme: &Theme,
         scroll: &mut usize,
-        options: (bool, bool),
+        options: (bool, bool, usize),
     ) {
-        let (thinking, expand) = options;
+        let (thinking, expand, spinner) = options;
         let view = View {
             expand,
             thinking,
-            spinner: 0,
+            spinner,
             activity: false,
             room: (area.width.max(1), image::MAX_ROWS),
             images: false,
@@ -4037,6 +4037,8 @@ impl WorkerTranscript {
 
 fn worker_entries(worker: &Render) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
+    let now = Instant::now();
+    let wall_now = SystemTime::now();
     for beat in &worker.beats {
         match beat {
             Beat::Prompt(text) => out.push(Entry::User(text.clone())),
@@ -4052,6 +4054,7 @@ fn worker_entries(worker: &Render) -> Vec<Entry> {
                 name,
                 detail,
                 timeout,
+                started,
             } => out.push(Entry::Tool {
                 id: String::new(),
                 tasks: Vec::new(),
@@ -4060,7 +4063,11 @@ fn worker_entries(worker: &Render) -> Vec<Entry> {
                 result: None,
                 diff: None,
                 timeout: *timeout,
-                spent: None,
+                spent: started
+                    .and_then(|started| {
+                        now.checked_sub(wall_now.duration_since(started).unwrap_or_default())
+                    })
+                    .map(Spent::Running),
                 live_output: String::new(),
             }),
             Beat::Result {
@@ -4068,6 +4075,7 @@ fn worker_entries(worker: &Render) -> Vec<Entry> {
                 content,
                 diff,
                 images,
+                ended,
             } => {
                 for image in images {
                     out.push(Entry::Image(image.clone()));
@@ -4078,10 +4086,20 @@ fn worker_entries(worker: &Render) -> Vec<Entry> {
                     .find(|entry| matches!(entry, Entry::Tool { result: None, .. }))
                 {
                     Some(Entry::Tool {
-                        result, diff: held, ..
+                        result,
+                        diff: held,
+                        spent,
+                        ..
                     }) => {
                         *result = Some((*ok, content.clone()));
                         *held = diff.clone();
+                        if let Some(Spent::Running(started)) = *spent {
+                            let elapsed = now.saturating_duration_since(started);
+                            let since_end = ended
+                                .and_then(|ended| wall_now.duration_since(ended).ok())
+                                .unwrap_or_default();
+                            *spent = Some(Spent::Took(elapsed.saturating_sub(since_end)));
+                        }
                     }
                     _ => out.push(Entry::Note(NoteKind::Info, content.clone())),
                 }
@@ -4450,6 +4468,46 @@ mod tests {
     }
 
     #[test]
+    fn managed_tool_spinner_advances_without_new_beats_and_timer_freezes_on_result() {
+        let started = SystemTime::now() - Duration::from_secs(5);
+        let call = Beat::Call {
+            name: "bash".into(),
+            detail: "sleep 5".into(),
+            timeout: None,
+            started: Some(started),
+        };
+        let mut preview = TranscriptPreview::new(vec![call.clone()]);
+        let mut terminal = Terminal::new(TestBackend::new(72, 10)).unwrap();
+        let mut scroll = 0;
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 72, 10);
+        terminal
+            .draw(|frame| preview.draw(frame, area, &theme, &mut scroll, (true, false, 0)))
+            .unwrap();
+        assert!(screen(&terminal).contains("⠋ $ sleep 5 · 5."));
+        terminal
+            .draw(|frame| preview.draw(frame, area, &theme, &mut scroll, (true, false, 1)))
+            .unwrap();
+        assert!(screen(&terminal).contains("⠙ $ sleep 5"));
+        preview.update(vec![
+            call,
+            Beat::Result {
+                ok: true,
+                content: "".into(),
+                diff: None,
+                images: Vec::new(),
+                ended: Some(started + Duration::from_secs(3)),
+            },
+        ]);
+        terminal
+            .draw(|frame| preview.draw(frame, area, &theme, &mut scroll, (true, false, 2)))
+            .unwrap();
+        let finished = screen(&terminal);
+        assert!(finished.contains("$ sleep 5 · 3.0s"), "{finished}");
+        assert!(!finished.contains('⠹'), "{finished}");
+    }
+
+    #[test]
     fn managed_and_worker_previews_render_the_same_transcript_cells() {
         let mut app = bare_app();
         app.protocol = image::Protocol::Text;
@@ -4461,12 +4519,14 @@ mod tests {
                 name: "read".into(),
                 detail: "README.md".into(),
                 timeout: None,
+                started: None,
             },
             Beat::Result {
                 ok: true,
                 content: "Found the instructions".into(),
                 diff: None,
                 images: Vec::new(),
+                ended: None,
             },
             Beat::Text("**Done**".into()),
         ];
@@ -4483,7 +4543,9 @@ mod tests {
             .unwrap();
         let mut preview = TranscriptPreview::new(beats);
         managed
-            .draw(|frame| preview.draw(frame, area, &app.theme, &mut 0, (true, app.expand_tools)))
+            .draw(|frame| {
+                preview.draw(frame, area, &app.theme, &mut 0, (true, app.expand_tools, 0))
+            })
             .unwrap();
         assert_eq!(worker.backend().buffer(), managed.backend().buffer());
         assert!(screen(&managed).contains("Reading the files"));
@@ -5447,6 +5509,7 @@ mod tests {
             name: "bash".into(),
             detail: "sleep 9".into(),
             timeout: None,
+            started: None,
         }];
         app.agent(AgentEvent::Workers(vec![worker]));
         app.worker = Some("runtime".into());
@@ -6686,12 +6749,14 @@ mod tests {
                         name: "bash".into(),
                         detail: "grep -n reload src".into(),
                         timeout: None,
+                        started: None,
                     },
                     Beat::Result {
                         ok: true,
                         content: "src/lib.rs:17: fn reload".into(),
                         diff: None,
                         images: Vec::new(),
+                        ended: None,
                     },
                 ],
                 ..Render::default()

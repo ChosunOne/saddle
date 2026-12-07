@@ -5564,6 +5564,14 @@ and bounded before crossing the manager transport. The switcher renders text onl
 its configured theme and transcript visibility settings. It does not ship image payloads,
 opaque provider items, or a second transcript formatter.
 
+**D243.** The switcher refreshes the selected live transcript independently of the catalog.
+The preview polls on an 80 ms display cadence even while its session is idle, so a new turn
+can appear without input. The catalog still refreshes every half second, and the faster polling
+is suspended while browsing directories, viewing a stopped session, or recovering a connection.
+Both transcript views use the same spinner glyphs and elapsed-time formatter. A running shell
+or named binary call carries its start time in the shared preview event, and its result freezes
+the timer at completion. Animation and elapsed time advance even when no new output arrives.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

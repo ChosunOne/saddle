@@ -6,7 +6,7 @@ use crate::team::Beat;
 use crate::term::clean;
 use crate::tui::render::TranscriptPreview;
 use crate::tui::theme::Theme;
-use crate::tui::theme_selected;
+use crate::tui::{TICK, theme_selected};
 use anyhow::{Context, Result, bail, ensure};
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::Show;
@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-const REFRESH: Duration = Duration::from_millis(500);
+const CATALOG_REFRESH: Duration = Duration::from_millis(500);
 
 struct ScreenGuard;
 
@@ -81,6 +81,7 @@ struct Switcher {
     transcript: Option<TranscriptPreview>,
     theme: Theme,
     preview_options: (bool, bool),
+    spinner: usize,
     inbox: bool,
     scroll: usize,
     page_height: usize,
@@ -140,14 +141,25 @@ impl Switcher {
         self.refresh(paths);
         let _screen = ScreenGuard::enter().context("entering the session switcher")?;
         let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
-        let mut refreshed = Instant::now();
+        let mut catalog_at = Instant::now();
+        let mut preview_at = catalog_at;
+        let animation_started = catalog_at;
         loop {
-            if refreshed.elapsed() >= REFRESH {
+            if catalog_at.elapsed() >= CATALOG_REFRESH {
                 self.refresh(paths);
-                refreshed = Instant::now();
+                catalog_at = Instant::now();
+                preview_at = catalog_at;
+            } else if self.watches_preview() && preview_at.elapsed() >= TICK {
+                self.refresh_preview(paths);
+                preview_at = Instant::now();
             }
+            self.spinner = (animation_started.elapsed().as_millis() / TICK.as_millis()) as usize;
             terminal.draw(|frame| self.draw(frame))?;
-            if !event::poll(REFRESH.saturating_sub(refreshed.elapsed()))? {
+            let mut wait = CATALOG_REFRESH.saturating_sub(catalog_at.elapsed());
+            if self.watches_preview() {
+                wait = wait.min(TICK.saturating_sub(preview_at.elapsed()));
+            }
+            if !event::poll(wait)? {
                 continue;
             }
             match event::read()? {
@@ -156,11 +168,12 @@ impl Switcher {
                     Intent::Quit => return Ok(None),
                     Intent::Refresh => {
                         self.refresh(paths);
-                        refreshed = Instant::now();
+                        catalog_at = Instant::now();
+                        preview_at = catalog_at;
                     }
                     Intent::Preview => {
-                        self.connection_error =
-                            self.fetch_view(paths).err().map(|e| format!("{e:#}"));
+                        self.refresh_preview(paths);
+                        preview_at = Instant::now();
                     }
                     Intent::Open => match self.open(paths) {
                         Ok(id) => return Ok(Some(id)),
@@ -183,7 +196,8 @@ impl Switcher {
                             self.command = None;
                             self.browser = None;
                             self.refresh(paths);
-                            refreshed = Instant::now();
+                            catalog_at = Instant::now();
+                            preview_at = catalog_at;
                         }
                         Err(error) => self.status = format!("{error:#}"),
                     },
@@ -234,6 +248,21 @@ impl Switcher {
 
     fn refresh(&mut self, paths: &Paths) {
         self.connection_error = self.fetch(paths).err().map(|e| format!("{e:#}"));
+    }
+
+    fn watches_preview(&self) -> bool {
+        self.browser.is_none()
+            && self.connection_error.is_none()
+            && self
+                .view
+                .as_ref()
+                .map(|view| &view.row)
+                .or_else(|| self.selected_row())
+                .is_some_and(|row| row.phase.live())
+    }
+
+    fn refresh_preview(&mut self, paths: &Paths) {
+        self.connection_error = self.fetch_view(paths).err().map(|e| format!("{e:#}"));
     }
 
     fn fetch(&mut self, paths: &Paths) -> Result<()> {
@@ -748,7 +777,7 @@ impl Switcher {
                 body,
                 &self.theme,
                 &mut self.scroll,
-                self.preview_options,
+                (self.preview_options.0, self.preview_options.1, self.spinner),
             );
         } else {
             let empty = if self.view.is_some() {

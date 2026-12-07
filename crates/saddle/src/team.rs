@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const RENDER_BEATS: usize = 2000;
 
@@ -201,12 +201,16 @@ pub enum Beat {
         name: String,
         detail: String,
         timeout: Option<u64>,
+        #[serde(default)]
+        started: Option<SystemTime>,
     },
     Result {
         ok: bool,
         content: String,
         diff: Option<String>,
         images: Vec<Image>,
+        #[serde(default)]
+        ended: Option<SystemTime>,
     },
     Note(String),
     Spend {
@@ -214,6 +218,33 @@ pub enum Beat {
         output: u64,
         cost: f64,
     },
+}
+
+impl Beat {
+    pub(crate) fn call(name: String, detail: String, timeout: Option<u64>) -> Self {
+        let started = matches!(name.as_str(), "bash" | "run_binary").then(SystemTime::now);
+        Self::Call {
+            name,
+            detail,
+            timeout,
+            started,
+        }
+    }
+
+    pub(crate) fn result(
+        ok: bool,
+        content: String,
+        diff: Option<String>,
+        images: Vec<Image>,
+    ) -> Self {
+        Self::Result {
+            ok,
+            content,
+            diff,
+            images,
+            ended: Some(SystemTime::now()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1333,23 +1364,23 @@ impl Ui for WorkerUi {
     fn call(&mut self, call: &ToolCall) {
         let detail = agent::call_detail(call);
         set(&self.view, |render| {
-            render.push(Beat::Call {
-                name: call.name.clone(),
+            render.push(Beat::call(
+                call.name.clone(),
                 detail,
-                timeout: timeout::requested(call),
-            })
+                timeout::requested(call),
+            ))
         });
     }
 
     fn result(&mut self, out: &ToolOutput) {
         let visible = out.visible_content().to_owned();
         set(&self.view, |render| {
-            render.push(Beat::Result {
-                ok: out.ok,
-                content: visible,
-                diff: out.diff.clone(),
-                images: out.images.clone(),
-            })
+            render.push(Beat::result(
+                out.ok,
+                visible,
+                out.diff.clone(),
+                out.images.clone(),
+            ))
         });
     }
 

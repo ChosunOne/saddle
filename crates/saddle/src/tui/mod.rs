@@ -138,7 +138,7 @@ pub(crate) enum Command {
 
 const SHUTDOWN: Duration = Duration::from_secs(3);
 const IDLE_TICK: Duration = Duration::from_millis(500);
-const TICK: Duration = Duration::from_millis(80);
+pub(crate) const TICK: Duration = Duration::from_millis(80);
 
 pub enum Start {
     Ready,
