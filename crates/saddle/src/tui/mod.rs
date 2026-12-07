@@ -708,11 +708,11 @@ pub(crate) fn work(
                 }));
             }
             Command::Delete(id) => {
-                let status = match agent.delete_session(&id) {
-                    Ok(()) => "deleted that conversation".into(),
-                    Err(e) => format!("could not delete: {e:#}"),
+                let (status, deleted) = match agent.delete_session(&id) {
+                    Ok(()) => ("deleted that conversation".into(), Some(id)),
+                    Err(e) => (format!("could not delete: {e:#}"), None),
                 };
-                let _ = events.send(AgentEvent::TranscriptEdited(status));
+                let _ = events.send(AgentEvent::TranscriptDeleted(status, deleted));
             }
             Command::RenameSession(id, name) => {
                 let status = match agent.rename_session(&id, &name) {
@@ -720,7 +720,7 @@ pub(crate) fn work(
                     Ok(()) => "renamed that conversation".into(),
                     Err(e) => format!("could not rename: {e:#}"),
                 };
-                let _ = events.send(AgentEvent::TranscriptEdited(status));
+                let _ = events.send(AgentEvent::TranscriptRenamed(status));
             }
             Command::Clone => match agent.fork(None) {
                 Ok(saved) => {
@@ -1580,6 +1580,18 @@ impl Controller {
             }
             Action::RenameSession(id, name) => {
                 self.send(app, Command::RenameSession(id, name));
+                Ok(())
+            }
+            Action::FinishTranscriptDelete(status, deleted) => {
+                if let Some(picker) = &mut app.resume {
+                    if let Some(id) = deleted {
+                        picker.remove(&id);
+                    }
+                    picker.pending = false;
+                    picker.status = Some(status);
+                } else {
+                    app.note(NoteKind::Info, &status);
+                }
                 Ok(())
             }
             Action::RefreshTranscripts(status) => {

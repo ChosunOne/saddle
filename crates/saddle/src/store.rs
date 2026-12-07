@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{process, thread};
 
 use anyhow::{Context, Result, bail};
+use rusqlite::Result as SqlResult;
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -106,7 +107,19 @@ pub struct CompletedCall {
     pub ok: bool,
 }
 
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
+const FIRST_AUDIT_SQL: &str =
+    "SELECT body FROM nodes WHERE session = ?1 AND kind = ?2 ORDER BY id LIMIT 1";
+const LIST_SQL: &str = "SELECT id, updated, model, from_session, name, worker,
+                    (SELECT COUNT(*) FROM nodes n
+                      WHERE n.session = s.id AND n.kind = 'item'
+                        AND json_extract(n.body, '$.user') IS NOT NULL),
+                    (SELECT COUNT(*) FROM nodes n WHERE n.session = s.id AND n.kind = 'item')
+               FROM sessions s
+              WHERE workspace = ?1
+              ORDER BY updated DESC, id DESC";
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const DELETE_BUSY_TIMEOUT: Duration = Duration::from_millis(100);
 
 fn saved_usage(body: &Value) -> Usage {
     Usage::deserialize(&body["usage"]).unwrap_or_default()
@@ -182,7 +195,7 @@ impl Store {
             fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         Self::migrate(&conn, path)?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -261,6 +274,11 @@ impl Store {
         if found < 3 {
             tx.execute_batch("ALTER TABLE sessions ADD COLUMN worker INTEGER NOT NULL DEFAULT 0")?;
         }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS nodes_parent ON nodes(parent);
+             CREATE INDEX IF NOT EXISTS nodes_session_kind ON nodes(session, kind, id);
+             CREATE INDEX IF NOT EXISTS sessions_workspace_updated ON sessions(workspace, updated DESC, id DESC);",
+        )?;
         tx.pragma_update(None, "user_version", VERSION)?;
         tx.commit()?;
         Ok(())
@@ -470,11 +488,7 @@ impl Store {
     pub fn audit_of(&self, session: &str) -> Result<Option<String>> {
         let body: Option<String> = self
             .conn
-            .query_row(
-                "SELECT body FROM nodes WHERE session = ?1 AND kind = ?2 ORDER BY id LIMIT 1",
-                params![session, kind::TURN],
-                |r| r.get(0),
-            )
+            .query_row(FIRST_AUDIT_SQL, params![session, kind::TURN], |r| r.get(0))
             .optional()?;
         let Some(body) = body else {
             return Ok(None);
@@ -810,16 +824,7 @@ impl Store {
     }
 
     pub fn list(&self) -> Result<Vec<Summary>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, updated, model, from_session, name, worker,
-                    (SELECT COUNT(*) FROM nodes n
-                      WHERE n.session = s.id AND n.kind = 'item'
-                        AND json_extract(n.body, '$.user') IS NOT NULL),
-                    (SELECT COUNT(*) FROM nodes n WHERE n.session = s.id AND n.kind = 'item')
-               FROM sessions s
-              WHERE workspace = ?1
-              ORDER BY updated DESC, id DESC",
-        )?;
+        let mut stmt = self.conn.prepare(LIST_SQL)?;
         let rows = stmt.query_map(params![self.workspace.to_string_lossy()], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -1059,11 +1064,27 @@ impl Store {
 
     pub fn delete(&self, session: &str) -> Result<()> {
         let _lease = self.prepare_writer(session)?;
-        let tx = self.conn.unchecked_transaction()?;
+        self.conn.busy_timeout(DELETE_BUSY_TIMEOUT)?;
+        let result = self.delete_owned(session);
+        self.conn.busy_timeout(BUSY_TIMEOUT)?;
+        match result {
+            Err(e)
+                if matches!(
+                    e.sqlite_error_code(),
+                    Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                Err(e).context("the transcript database is busy; try again")
+            }
+            result => Ok(result?),
+        }
+    }
+
+    fn delete_owned(&self, session: &str) -> SqlResult<()> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM nodes WHERE session = ?1", params![session])?;
         tx.execute("DELETE FROM sessions WHERE id = ?1", params![session])?;
-        tx.commit()?;
-        Ok(())
+        tx.commit()
     }
 
     pub fn latest(&self) -> Result<Option<Summary>> {
@@ -1326,6 +1347,8 @@ fn import_one(conn: &Connection, path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::params_from_iter;
+
     use super::*;
     use crate::goal::GoalStep;
     use crate::provider::{Api, Provenance, ToolCall};
@@ -2366,6 +2389,83 @@ mod tests {
             .unwrap();
         assert_eq!(orphans, 0);
         assert_eq!(s.load(&a).unwrap().items, [Item::User("keep me".into())]);
+    }
+
+    #[test]
+    fn upgrade_indexes_deletion_listing_and_audit_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sessions.db");
+        let store = Store::open(&db, "/ws".into()).unwrap();
+        let id = store.begin("p", "m").unwrap();
+        store.append(&id, &Item::User("first".into())).unwrap();
+        store.append(&id, &Item::User("second".into())).unwrap();
+        let fork = store.fork(&id, None).unwrap();
+        store
+            .conn
+            .execute_batch("DROP INDEX nodes_parent; DROP INDEX nodes_session_kind; DROP INDEX sessions_workspace_updated; PRAGMA user_version = 3")
+            .unwrap();
+        drop(store);
+
+        let store = Store::open(&db, "/ws".into()).unwrap();
+        let explain = |sql: &str, args: &[&str]| {
+            store
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(params_from_iter(args), |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<SqlResult<Vec<_>>>()
+                .unwrap()
+        };
+        let deletion = explain("DELETE FROM nodes WHERE session = ?1", &[&id]);
+        assert!(
+            deletion
+                .iter()
+                .any(|step| step.contains("USING COVERING INDEX nodes_parent")),
+            "{deletion:?}"
+        );
+        let list = explain(LIST_SQL, &["/ws"]);
+        for index in ["sessions_workspace_updated", "nodes_session_kind"] {
+            assert!(list.iter().any(|step| step.contains(index)), "{list:?}");
+        }
+        assert!(
+            !list.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{list:?}"
+        );
+        let audit = explain(FIRST_AUDIT_SQL, &[&id, kind::TURN]);
+        assert!(
+            audit.iter().any(|step| step.contains("nodes_session_kind")),
+            "{audit:?}"
+        );
+        store.delete(&id).unwrap();
+        assert!(!store.has_conversation(&id).unwrap());
+        assert_eq!(
+            store.load(&fork).unwrap().items,
+            [Item::User("first".into()), Item::User("second".into())]
+        );
+    }
+
+    #[test]
+    fn a_busy_delete_reports_contention_and_leaves_the_transcript_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sessions.db");
+        let store = Store::open(&db, "/ws".into()).unwrap();
+        let id = store.begin("p", "m").unwrap();
+        let writer = Connection::open(&db).unwrap();
+        let tx = Transaction::new_unchecked(&writer, TransactionBehavior::Immediate).unwrap();
+        let error = store.delete(&id).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the transcript database is busy; try again"
+        );
+        let timeout: i64 = store
+            .conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, BUSY_TIMEOUT.as_millis() as i64);
+        assert!(store.has_conversation(&id).unwrap());
+        drop(tx);
+        store.delete(&id).unwrap();
     }
 
     #[test]

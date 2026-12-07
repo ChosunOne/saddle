@@ -5612,6 +5612,19 @@ ordinary TUI to show this same picker. Transcript edits do not rename or remove 
 A stopped entry whose saved conversation was deleted reopens with an empty conversation; an
 explicit `manage start --conversation` still requires the named conversation to exist.
 
+**D249.** Transcript deletion keeps the workspace and writer checks and atomically deletes the
+selected conversation and its nodes. Schema 4 indexes `nodes.parent` so SQLite's foreign-key
+checks do not scan the entire node table for every deleted node. It also indexes sessions by
+workspace and newest-first order, and nodes by session, kind and id for item counts and the first
+audit marker. Keep the separate session-and-id index for reading all node kinds in order and for
+the session foreign key. Primary keys already cover lookups by id, metadata key, and the plugin
+KV's workspace/plugin/key (including workspace/plugin quota scans). The read-only transcript SQL
+snapshots are built and used once per query, not persisted; do not build speculative indexes for
+them on each call. The delete transaction waits
+briefly for a competing writer, then tells the person to retry instead of borrowing the ordinary
+five-second busy timeout. On success the picker removes that one row from its current snapshot;
+on failure it leaves the row in place. Reopening the picker reads the workspace's saved list.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

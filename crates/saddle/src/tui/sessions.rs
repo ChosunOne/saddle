@@ -68,6 +68,23 @@ impl SessionPicker {
         self.selected = found.unwrap_or_else(|| index.min(self.matches.len().saturating_sub(1)));
     }
 
+    pub fn remove(&mut self, id: &str) {
+        let Some(removed) = self.sessions.iter().position(|s| s.id == id) else {
+            return;
+        };
+        if self.matches[..self.selected].contains(&removed) {
+            self.selected = self.selected.saturating_sub(1);
+        }
+        self.sessions.remove(removed);
+        self.matches.retain(|&i| i != removed);
+        for i in &mut self.matches {
+            if *i > removed {
+                *i -= 1;
+            }
+        }
+        self.selected = self.selected.min(self.matches.len().saturating_sub(1));
+    }
+
     fn refilter(&mut self) {
         let needle = self.filter.trim().to_lowercase();
         self.matches.clear();
@@ -275,6 +292,25 @@ mod tests {
         assert_eq!(age(ago(7200), now), "2h ago");
         assert_eq!(age(ago(3 * 86_400), now), "3d ago");
         assert_eq!(age(SystemTime::UNIX_EPOCH, now), "1970-01-01");
+    }
+
+    #[test]
+    fn removing_one_transcript_preserves_the_filter_and_selects_a_neighbor() {
+        let mut picker = SessionPicker::new(vec![
+            summary("not shown"),
+            summary("match a"),
+            summary("match b"),
+            summary("match c"),
+        ]);
+        picker.paste("match");
+        picker.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        picker.remove("id-not shown");
+        assert_eq!(picker.current().unwrap().id, "id-match b");
+        picker.remove("id-match b");
+        assert_eq!(picker.current().unwrap().id, "id-match c");
+        picker.remove("id-match c");
+        assert_eq!(picker.current().unwrap().id, "id-match a");
+        assert_eq!(picker.filter(), "match");
     }
 
     #[test]

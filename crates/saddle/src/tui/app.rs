@@ -106,7 +106,8 @@ pub enum AgentEvent {
     SignedIn(u64, Result<(), String>),
     Listed,
     Resumed(Resumed),
-    TranscriptEdited(String),
+    TranscriptRenamed(String),
+    TranscriptDeleted(String, Option<String>),
     Tree(Vec<Point>),
     Attached(Vec<Image>),
     Compaction(CompactEvent),
@@ -161,6 +162,7 @@ pub enum Action {
     DeleteSession(String),
     RenameSession(String, String),
     RefreshTranscripts(String),
+    FinishTranscriptDelete(String, Option<String>),
     Effort(Effort),
     Copy(String, &'static str),
     OpenUrl(String),
@@ -2198,7 +2200,10 @@ impl App {
                 self.context = u.input + u.cache_read + u.cache_write + u.output;
             }
             AgentEvent::Conversation(_) => (),
-            AgentEvent::TranscriptEdited(status) => return Some(Action::RefreshTranscripts(status)),
+            AgentEvent::TranscriptRenamed(status) => return Some(Action::RefreshTranscripts(status)),
+            AgentEvent::TranscriptDeleted(status, deleted) => {
+                return Some(Action::FinishTranscriptDelete(status, deleted));
+            }
             AgentEvent::Quota(quota) => self.quota = Some(quota),
             AgentEvent::BackgroundReady => {
                 if self.busy.is_none() {
