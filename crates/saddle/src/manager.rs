@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 #[cfg(not(target_os = "linux"))]
 use std::env;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -24,9 +24,11 @@ use crate::AgentArgs;
 use crate::agent::{Agent, Resumed};
 use crate::paths::{Paths, find_workspace};
 use crate::session::{Session, session_id};
+use crate::team::{Beat, Render};
 use crate::term::clean;
 use crate::tui::{self, Header, Start, Startup};
 use crate::{OneRun, allow, config, defaults, run_agent};
+use runner::preview_text;
 
 mod attach;
 mod client;
@@ -37,7 +39,7 @@ use runner::Observer;
 
 const FRAME: usize = 512 * 1024;
 const LINE_BYTES: usize = 4096;
-const TAIL: usize = 64;
+const TAIL: usize = 24;
 const LIVE_LIMIT: usize = 64;
 const TICK: Duration = Duration::from_millis(40);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -121,6 +123,8 @@ struct Row {
 struct View {
     row: Row,
     lines: Vec<String>,
+    #[serde(default)]
+    beats: Vec<Beat>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -179,7 +183,7 @@ enum RunnerEvent {
     Conversation(Option<String>),
     Closed,
     Phase(Phase),
-    Output(String),
+    Preview(Beat),
     Fatal(String),
 }
 
@@ -410,8 +414,18 @@ pub fn cli(
             if let Some(conversation) = view.row.spec.conversation.as_deref() {
                 println!("conversation: {}", clean(conversation));
             }
-            for line in view.lines {
-                println!("{}", clean(&line));
+            if view.beats.is_empty() {
+                for line in view.lines {
+                    println!("{}", clean(&line));
+                }
+            } else {
+                let preview = Render {
+                    beats: view.beats,
+                    ..Render::default()
+                };
+                for line in preview.recent_lines(TAIL * 3) {
+                    println!("{}", clean(&line));
+                }
             }
         }
         Response::Started(id) => println!("{id}"),
@@ -443,8 +457,7 @@ struct Live {
 struct Entry {
     row: Row,
     live: Option<Live>,
-    lines: VecDeque<String>,
-    partial: bool,
+    preview: Render,
 }
 
 impl Entry {
@@ -452,50 +465,40 @@ impl Entry {
         Self {
             row,
             live: None,
-            lines: VecDeque::new(),
-            partial: false,
+            preview: Render::default(),
         }
     }
 
-    fn stream(&mut self, text: &str) {
-        for chunk in text.split_inclusive('\n') {
-            let line = chunk.strip_suffix('\n').unwrap_or(chunk);
-            if !self.partial {
-                self.output(String::new());
-            }
-            if let Some(last) = self.lines.back_mut() {
-                let room = LINE_BYTES.saturating_sub(last.len());
-                let split = line.floor_char_boundary(room.min(line.len()));
-                last.push_str(&line[..split]);
-                if split < line.len() {
-                    self.output(line[split..].to_owned());
-                }
-            }
-            self.partial = !chunk.ends_with('\n');
+    fn beat(&mut self, beat: Beat) {
+        match beat {
+            Beat::Text(text) => self.preview.stream(&text, false),
+            Beat::Thinking(text) => self.preview.stream(&text, true),
+            beat => self.preview.push(beat),
         }
+        match self.preview.beats.last_mut() {
+            Some(Beat::Text(text) | Beat::Thinking(text)) if text.len() > LINE_BYTES => {
+                let cut = text.ceil_char_boundary(text.len() - LINE_BYTES + '…'.len_utf8());
+                text.replace_range(..cut, "…");
+            }
+            _ => {}
+        }
+        let excess = self.preview.beats.len().saturating_sub(TAIL);
+        self.preview.beats.drain(..excess);
     }
 
     fn clear_preview(&mut self) {
-        self.lines.clear();
-        self.partial = false;
+        self.preview.beats.clear();
     }
 
-    fn output(&mut self, mut text: String) {
-        self.partial = false;
-        if text.len() > LINE_BYTES {
-            text.truncate(text.floor_char_boundary(LINE_BYTES));
-            text.push('…');
-        }
-        if self.lines.len() == TAIL {
-            self.lines.pop_front();
-        }
-        self.lines.push_back(text);
+    fn output(&mut self, text: String) {
+        self.beat(Beat::Note(preview_text(&text)));
     }
 
     fn snapshot(&self) -> View {
         View {
             row: self.row.clone(),
-            lines: self.lines.iter().cloned().collect(),
+            lines: Vec::new(),
+            beats: self.preview.beats.clone(),
         }
     }
 }
@@ -767,7 +770,7 @@ impl Manager {
             }
             Some(RunnerEvent::Phase(Phase::Stopped)) => entry.row.phase = Phase::Stopped,
             Some(RunnerEvent::Phase(_)) => (),
-            Some(RunnerEvent::Output(text)) => entry.stream(&text),
+            Some(RunnerEvent::Preview(beat)) => entry.beat(beat),
             Some(RunnerEvent::Closed) => entry.row.phase = Phase::Stopped,
             Some(RunnerEvent::Fatal(error)) => {
                 entry.row.phase = Phase::Failed;
@@ -992,6 +995,8 @@ mod tests {
 
     use tempfile::tempdir;
 
+    use crate::team::Beat;
+
     use super::{Entry, FRAME, Manager, Phase, Request, Row, Spec, TAIL, read_frame, write_frame};
 
     #[test]
@@ -1026,20 +1031,21 @@ mod tests {
             },
             phase: Phase::Running,
         });
-        entry.stream("[thinking]\nconsider");
-        assert_eq!(entry.snapshot().lines, ["[thinking]", "consider"]);
-        entry.stream("ing options");
+        entry.beat(Beat::Thinking("consider".into()));
+        assert_eq!(entry.snapshot().beats, [Beat::Thinking("consider".into())]);
+        entry.beat(Beat::Thinking("ing options".into()));
+        entry.beat(Beat::Text("Here is the answer.".into()));
         assert_eq!(
-            entry.snapshot().lines,
-            ["[thinking]", "considering options"]
+            entry.snapshot().beats,
+            [
+                Beat::Thinking("considering options".into()),
+                Beat::Text("Here is the answer.".into()),
+            ]
         );
-        entry.stream("\nHere is the answer.\n");
-        assert_eq!(
-            entry.snapshot().lines,
-            ["[thinking]", "considering options", "Here is the answer."]
-        );
-        entry.stream(&"x\n".repeat(TAIL + 1));
-        assert_eq!(entry.snapshot().lines.len(), TAIL);
+        for _ in 0..=TAIL {
+            entry.beat(Beat::Note("x".into()));
+        }
+        assert_eq!(entry.snapshot().beats.len(), TAIL);
     }
 
     #[test]
@@ -1091,7 +1097,7 @@ mod tests {
         );
         let entry = &manager.entries["ab123"];
         assert_eq!(entry.row.phase, Phase::Running);
-        assert_eq!(entry.lines[0], "live preview");
+        assert_eq!(entry.preview.beats, [Beat::Note("live preview".into())]);
 
         let mut manager = Manager::load(dir.path().to_path_buf(), events.clone()).unwrap();
         let spec = &manager.entries["ab123"].row.spec;
@@ -1135,7 +1141,7 @@ mod tests {
         let running = &reopened.entries["a0"];
         assert_eq!(running.row.phase, Phase::Interrupted);
         assert_eq!(running.row.spec.conversation.as_deref(), Some("saved-a0"));
-        assert!(running.live.is_none() && running.lines.is_empty());
+        assert!(running.live.is_none() && running.preview.beats.is_empty());
         assert_eq!(reopened.entries["b0"].row.phase, Phase::Stopped);
     }
 }

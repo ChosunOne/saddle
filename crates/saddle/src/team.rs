@@ -14,6 +14,7 @@ use saddle_limits as budgets;
 use saddle_policy::audit::sha256_hex;
 use saddle_policy::{Kind, Request};
 use saddle_wit::saddle::host::workers::Operation;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
@@ -191,7 +192,7 @@ impl Steering {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Beat {
     Prompt(String),
     Text(String),
@@ -228,7 +229,7 @@ pub struct Render {
 }
 
 impl Render {
-    fn push(&mut self, beat: Beat) {
+    pub(crate) fn push(&mut self, beat: Beat) {
         self.beats.push(beat);
         let over = self.beats.len().saturating_sub(RENDER_BEATS);
         if over > 0 {
@@ -236,7 +237,7 @@ impl Render {
         }
     }
 
-    fn stream(&mut self, text: &str, thinking: bool) {
+    pub(crate) fn stream(&mut self, text: &str, thinking: bool) {
         match (self.beats.last_mut(), thinking) {
             (Some(Beat::Thinking(held)), true) | (Some(Beat::Text(held)), false) => {
                 held.push_str(text);
@@ -246,7 +247,7 @@ impl Render {
         }
     }
 
-    fn recent_lines(&self, limit: usize) -> Vec<Cow<'_, str>> {
+    pub(crate) fn recent_lines(&self, limit: usize) -> Vec<Cow<'_, str>> {
         let mut out = Vec::with_capacity(limit);
         for beat in self.beats.iter().rev() {
             let room = limit - out.len();

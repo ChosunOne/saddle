@@ -1,6 +1,12 @@
 use super::attach::run as run_attached;
 use super::{Phase, Request, Response, Row, Spec, View, call, label};
+use crate::config::UserConfig;
 use crate::paths::{Paths, find_workspace, home_dir};
+use crate::team::Beat;
+use crate::term::clean;
+use crate::tui::render::TranscriptPreview;
+use crate::tui::theme::Theme;
+use crate::tui::theme_selected;
 use anyhow::{Context, Result, bail, ensure};
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::Show;
@@ -19,7 +25,6 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::fs::read_dir;
 use std::io::{IsTerminal, stdin, stdout};
-use std::mem::take;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -49,7 +54,15 @@ pub(super) fn run(paths: &Paths, workspace: &Path) -> Result<()> {
         stdin().is_terminal() && stdout().is_terminal(),
         "the session switcher needs a terminal on stdin and stdout"
     );
-    let mut switcher = Switcher::default();
+    let user = UserConfig::load(&paths.user_config())?;
+    let mut switcher = Switcher {
+        theme: theme_selected(&user).unwrap_or_default(),
+        preview_options: (
+            user.ui.show_reasoning.unwrap_or(true),
+            user.ui.expand_tools.unwrap_or(false),
+        ),
+        ..Switcher::default()
+    };
     loop {
         let Some(id) = switcher.run(paths, workspace)? else {
             return Ok(());
@@ -65,6 +78,9 @@ struct Switcher {
     rows: Vec<Row>,
     selected: Option<String>,
     view: Option<View>,
+    transcript: Option<TranscriptPreview>,
+    theme: Theme,
+    preview_options: (bool, bool),
     inbox: bool,
     scroll: usize,
     page_height: usize,
@@ -211,6 +227,7 @@ impl Switcher {
         if id != self.selected {
             self.selected = id;
             self.view = None;
+            self.transcript = None;
             self.scroll = 0;
         }
     }
@@ -247,7 +264,7 @@ impl Switcher {
     }
 
     fn fetch_view(&mut self, paths: &Paths) -> Result<()> {
-        self.view = None;
+        let previous = self.view.take();
         let Some(id) = &self.selected else {
             return Ok(());
         };
@@ -258,6 +275,26 @@ impl Switcher {
             view.row.id == *id,
             "received a view for a different session"
         );
+        if !previous
+            .is_some_and(|previous| previous.beats == view.beats && previous.lines == view.lines)
+        {
+            let beats = if view.beats.is_empty() {
+                if view.lines.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Beat::Text(clean(&view.lines.join("\n")))]
+                }
+            } else {
+                view.beats.clone()
+            };
+            if beats.is_empty() {
+                self.transcript = None;
+            } else if let Some(transcript) = &mut self.transcript {
+                transcript.update(beats);
+            } else {
+                self.transcript = Some(TranscriptPreview::new(beats));
+            }
+        }
         self.view = Some(*view);
         Ok(())
     }
@@ -705,31 +742,24 @@ impl Switcher {
         if height == 0 || width == 0 {
             return;
         }
-        let lines = if let Some(view) = &self.view {
-            if view.lines.is_empty() {
-                vec!["No preview yet. Press Enter to open the session.".into()]
-            } else {
-                wrap_lines(view.lines.iter().map(String::as_str), width)
-            }
-        } else if self.selected.is_some() {
-            vec!["Waiting for the selected session's preview…".into()]
+        if let Some(transcript) = self.transcript.as_mut().filter(|_| self.view.is_some()) {
+            transcript.draw(
+                frame,
+                body,
+                &self.theme,
+                &mut self.scroll,
+                self.preview_options,
+            );
         } else {
-            vec!["Select a session, or press n to start one.".into()]
-        };
-        let max_scroll = lines.len().saturating_sub(height);
-        self.scroll = self.scroll.min(max_scroll);
-        let start = max_scroll - self.scroll;
-        frame.render_widget(
-            Paragraph::new(
-                lines
-                    .into_iter()
-                    .skip(start)
-                    .take(height)
-                    .map(Line::from)
-                    .collect::<Vec<_>>(),
-            ),
-            body,
-        );
+            let empty = if self.view.is_some() {
+                "No preview yet. Press Enter to open the session."
+            } else if self.selected.is_some() {
+                "Waiting for the selected session's preview…"
+            } else {
+                "Select a session, or press n to start one."
+            };
+            frame.render_widget(Paragraph::new(empty), body);
+        }
     }
 }
 
@@ -1023,41 +1053,11 @@ fn safe_text(text: &str) -> String {
         .join("\n")
 }
 
-fn wrap_lines<'a>(lines: impl IntoIterator<Item = &'a str>, width: usize) -> Vec<String> {
-    let mut wrapped = Vec::new();
-    for line in lines.into_iter().flat_map(|text| text.split('\n')) {
-        let mut cols = 0;
-        let mut buf = String::new();
-        for ch in line.trim_end_matches('\r').chars() {
-            let mut ch = if ch == '\t' {
-                ' '
-            } else if ch.is_control() {
-                '�'
-            } else {
-                ch
-            };
-            let mut cells = ch.width().unwrap_or(0);
-            if cells > width {
-                ch = '�';
-                cells = 1;
-            }
-            if cols + cells > width {
-                wrapped.push(take(&mut buf));
-                cols = 0;
-            }
-            cols += cells;
-            buf.push(ch);
-        }
-        wrapped.push(buf);
-    }
-    wrapped
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         CommandLine, Editor, Intent, Phase, Request, Row, SidebarEntry, Spec, Switcher,
-        WorkspaceBrowser, resolve_workspace, wrap_lines,
+        WorkspaceBrowser, resolve_workspace,
     };
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use std::fs::{create_dir, write};
@@ -1368,10 +1368,5 @@ mod tests {
         command.key(KeyCode::Backspace);
         assert_eq!(command.cursor, 3);
         assert_eq!(command.text.iter().collect::<String>(), "aé z");
-    }
-
-    #[test]
-    fn wraps_wide_text_and_removes_control_bytes() {
-        assert_eq!(wrap_lines(["a界!\r\n\x1b42"], 3), ["a界", "!", "�42"]);
     }
 }

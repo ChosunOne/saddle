@@ -3937,30 +3937,102 @@ fn draw_worker_transcript(frame: &mut Frame<'_>, index: usize, app: &mut App, bo
     let layout = app
         .worker_transcript
         .get_or_insert_with(|| WorkerTranscript::new(worker));
-    refresh_transcript(
-        &layout.entries,
-        &mut layout.cache,
-        &mut layout.theme,
+    let drawn = layout.draw(
+        frame,
+        body,
         view,
         &app.theme,
         app.now,
-    );
-    let total = transcript_len(&layout.cache);
-    let height = usize::from(body.height);
-    let viewport =
-        transcript_viewport(&mut app.worker_scroll, &mut app.worker_total, total, height);
-    let rows = transcript_rows(&layout.entries, &layout.cache, Vec::new(), viewport.clone());
-    let drawn = draw_transcript_rows(
-        frame,
-        body,
-        rows,
-        viewport.start,
-        app.worker_scroll,
+        (&mut app.worker_scroll, &mut app.worker_total),
         selection,
-        &app.theme,
     );
-    app.worker_height = height;
+    app.worker_height = usize::from(body.height);
     drawn.apply(app);
+}
+
+pub(crate) struct TranscriptPreview {
+    layout: WorkerTranscript,
+    total: usize,
+}
+
+impl TranscriptPreview {
+    pub(crate) fn new(beats: Vec<Beat>) -> Self {
+        let worker = Render {
+            beats,
+            ..Render::default()
+        };
+        Self {
+            layout: WorkerTranscript::new(&worker),
+            total: 0,
+        }
+    }
+
+    pub(crate) fn update(&mut self, beats: Vec<Beat>) {
+        let total = self.total;
+        *self = Self::new(beats);
+        self.total = total;
+    }
+
+    pub(crate) fn draw(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        theme: &Theme,
+        scroll: &mut usize,
+        options: (bool, bool),
+    ) {
+        let (thinking, expand) = options;
+        let view = View {
+            expand,
+            thinking,
+            spinner: 0,
+            activity: false,
+            room: (area.width.max(1), image::MAX_ROWS),
+            images: false,
+            scale: 1.0,
+        };
+        self.layout.draw(
+            frame,
+            area,
+            view,
+            theme,
+            Instant::now(),
+            (scroll, &mut self.total),
+            None,
+        );
+    }
+}
+
+impl WorkerTranscript {
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        view: View,
+        theme: &Theme,
+        now: Instant,
+        position: (&mut usize, &mut usize),
+        selection: Option<Selection>,
+    ) -> DrawnTranscript {
+        refresh_transcript(
+            &self.entries,
+            &mut self.cache,
+            &mut self.theme,
+            view,
+            theme,
+            now,
+        );
+        let (scroll, previous) = position;
+        let viewport = transcript_viewport(
+            scroll,
+            previous,
+            transcript_len(&self.cache),
+            usize::from(area.height),
+        );
+        let rows = transcript_rows(&self.entries, &self.cache, Vec::new(), viewport.clone());
+        draw_transcript_rows(frame, area, rows, viewport.start, *scroll, selection, theme)
+    }
 }
 
 fn worker_entries(worker: &Render) -> Vec<Entry> {
@@ -4086,7 +4158,7 @@ fn transcript_viewport(
     height: usize,
 ) -> Range<usize> {
     if *scroll > 0 && total > *previous {
-        *scroll += total - *previous;
+        *scroll = scroll.saturating_add(total - *previous);
     }
     *scroll = (*scroll).min(total.saturating_sub(height));
     *previous = total;
@@ -4375,6 +4447,46 @@ mod tests {
         let seen = app.seen.as_ref().unwrap();
         assert!(seen.pictures.is_empty());
         assert!(seen.lines.iter().any(|row| row.contains("$x^2$")));
+    }
+
+    #[test]
+    fn managed_and_worker_previews_render_the_same_transcript_cells() {
+        let mut app = bare_app();
+        app.protocol = image::Protocol::Text;
+        app.show_thinking = true;
+        let beats = vec![
+            Beat::Prompt("Check the **workspace**".into()),
+            Beat::Thinking("Reading *the files*".into()),
+            Beat::Call {
+                name: "read".into(),
+                detail: "README.md".into(),
+                timeout: None,
+            },
+            Beat::Result {
+                ok: true,
+                content: "Found the instructions".into(),
+                diff: None,
+                images: Vec::new(),
+            },
+            Beat::Text("**Done**".into()),
+        ];
+        app.team.push(Render {
+            name: "worker".into(),
+            beats: beats.clone(),
+            ..Render::default()
+        });
+        let mut worker = Terminal::new(TestBackend::new(72, 20)).unwrap();
+        let mut managed = Terminal::new(TestBackend::new(72, 20)).unwrap();
+        let area = Rect::new(0, 0, 72, 20);
+        worker
+            .draw(|frame| draw_worker_transcript(frame, 0, &mut app, area))
+            .unwrap();
+        let mut preview = TranscriptPreview::new(beats);
+        managed
+            .draw(|frame| preview.draw(frame, area, &app.theme, &mut 0, (true, app.expand_tools)))
+            .unwrap();
+        assert_eq!(worker.backend().buffer(), managed.backend().buffer());
+        assert!(screen(&managed).contains("Reading the files"));
     }
 
     #[test]

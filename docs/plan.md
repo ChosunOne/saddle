@@ -5557,6 +5557,13 @@ clearly labelled block rather than appearing as separate rows per delta. The bou
 updates before a turn ends and never includes opaque provider reasoning payloads. It remains
 read-only and does not replace the full session transcript.
 
+**D242.** The managed-session preview and the subagent overview use the same transcript
+renderer and typed display events for prompts, reasoning, answers, tool calls and results,
+notes, and usage. This supersedes D241's plain-text formatting. Preview events are sanitized
+and bounded before crossing the manager transport. The switcher renders text only and uses
+its configured theme and transcript visibility settings. It does not ship image payloads,
+opaque provider items, or a second transcript formatter.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

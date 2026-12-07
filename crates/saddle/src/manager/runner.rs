@@ -1,5 +1,4 @@
 use std::io::BufReader;
-use std::mem::take;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,21 +10,16 @@ use anyhow::Result;
 use super::{LINE_BYTES, Phase, RunnerCommand, RunnerEvent, read_frame, write_frame};
 use crate::agent::{ATTACHED, End, shared_shell};
 use crate::provider::{Item, Part, reasoning_text};
+use crate::team::Beat;
 use crate::term::clean_text;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Stream {
-    Text,
-    Reasoning,
-}
-
-fn stream_prefix(previous: Option<Stream>, next: Stream) -> &'static str {
-    match (previous, next) {
-        (Some(old), new) if old == new => "",
-        (Some(Stream::Reasoning), Stream::Text) => "\n",
-        (Some(Stream::Text), Stream::Reasoning) => "\n[thinking]\n",
-        (None, Stream::Reasoning) => "[thinking]\n",
-        _ => "",
+pub(super) fn preview_text(text: &str) -> String {
+    let text = clean_text(text);
+    let end = text.floor_char_boundary(text.len().min(LINE_BYTES));
+    if end == text.len() {
+        text.into_owned()
+    } else {
+        format!("{}…", &text[..end])
     }
 }
 
@@ -41,8 +35,6 @@ pub(crate) struct Observer {
     control: Arc<Control>,
     seen: AtomicU64,
     phase: Phase,
-    pending: String,
-    kind: Option<Stream>,
 }
 
 impl Observer {
@@ -79,8 +71,6 @@ impl Observer {
             control,
             seen: AtomicU64::new(0),
             phase: Phase::Starting,
-            pending: String::new(),
-            kind: None,
         })
     }
 
@@ -113,7 +103,6 @@ impl Observer {
     }
 
     pub(crate) fn state(&mut self, busy: bool, waiting: bool) -> Result<()> {
-        self.flush()?;
         if waiting {
             self.phase(Phase::Waiting)
         } else if busy {
@@ -128,64 +117,52 @@ impl Observer {
         }
     }
 
+    fn beat(&mut self, beat: Beat) -> Result<()> {
+        self.event(RunnerEvent::Preview(beat))
+    }
+
     pub(crate) fn text(&mut self, text: &str) -> Result<()> {
-        self.stream_text(Stream::Text, text)
+        self.beat(Beat::Text(preview_text(text)))
     }
 
     pub(crate) fn reasoning(&mut self, text: &str) -> Result<()> {
-        self.stream_text(Stream::Reasoning, text)
-    }
-
-    pub(crate) fn boundary(&mut self) -> Result<()> {
-        if self.kind.take().is_some() {
-            self.write("\n")?;
-        }
-        Ok(())
+        self.beat(Beat::Thinking(preview_text(text)))
     }
 
     pub(crate) fn prompt(&mut self, text: &str) -> Result<()> {
-        self.boundary()?;
-        self.write("> ")?;
-        self.write(text)?;
-        self.write("\n")
+        self.beat(Beat::Prompt(preview_text(text)))
     }
 
-    fn stream_text(&mut self, kind: Stream, text: &str) -> Result<()> {
-        if !text.is_empty() {
-            self.write(stream_prefix(self.kind, kind))?;
-            self.kind = Some(kind);
-            self.write(text)?;
-        }
-        Ok(())
+    pub(crate) fn note(&mut self, text: &str) -> Result<()> {
+        self.beat(Beat::Note(preview_text(text)))
     }
 
-    fn write(&mut self, text: &str) -> Result<()> {
-        let text = clean_text(text);
-        let mut remaining = text.as_ref();
-        while !remaining.is_empty() {
-            let left = LINE_BYTES - self.pending.len();
-            let split = remaining.floor_char_boundary(left.min(remaining.len()));
-            let (chunk, rest) = remaining.split_at(split);
-            self.pending.push_str(chunk);
-            if !rest.is_empty() || self.pending.len() >= LINE_BYTES - 3 {
-                self.flush()?;
-            }
-            remaining = rest;
-        }
-        Ok(())
+    pub(crate) fn call(&mut self, name: &str, detail: &str, timeout: Option<u64>) -> Result<()> {
+        self.beat(Beat::Call {
+            name: preview_text(name),
+            detail: preview_text(detail),
+            timeout,
+        })
     }
 
-    fn flush(&mut self) -> Result<()> {
-        if !self.pending.is_empty() {
-            let text = take(&mut self.pending);
-            self.event(RunnerEvent::Output(text))?;
-        }
-        Ok(())
+    pub(crate) fn result(&mut self, ok: bool, content: &str, diff: Option<&str>) -> Result<()> {
+        self.beat(Beat::Result {
+            ok,
+            content: preview_text(content),
+            diff: diff.map(preview_text),
+            images: Vec::new(),
+        })
+    }
+
+    pub(crate) fn spend(&mut self, input: u64, output: u64, cost: f64) -> Result<()> {
+        self.beat(Beat::Spend {
+            input,
+            output,
+            cost,
+        })
     }
 
     pub(crate) fn finished(&mut self, end: &End) -> Result<()> {
-        self.boundary()?;
-        self.flush()?;
         self.phase(match end {
             End::Cancelled => Phase::TurnInterrupted,
             End::Failed => Phase::TurnFailed,
@@ -211,36 +188,14 @@ impl Observer {
                             self.reasoning(&text)?;
                         }
                     }
-                    self.boundary()?;
                 }
                 _ => (),
             }
         }
-        self.flush()
+        Ok(())
     }
 
     pub(crate) fn conversation(&mut self, id: Option<String>) -> Result<()> {
-        self.boundary()?;
-        self.flush()?;
         self.event(RunnerEvent::Conversation(id))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Stream, stream_prefix};
-
-    #[test]
-    fn reasoning_is_labelled_once_per_block_and_separated_from_the_answer() {
-        assert_eq!(stream_prefix(None, Stream::Reasoning), "[thinking]\n");
-        assert_eq!(
-            stream_prefix(Some(Stream::Reasoning), Stream::Reasoning),
-            ""
-        );
-        assert_eq!(stream_prefix(Some(Stream::Reasoning), Stream::Text), "\n");
-        assert_eq!(
-            stream_prefix(Some(Stream::Text), Stream::Reasoning),
-            "\n[thinking]\n"
-        );
     }
 }

@@ -53,7 +53,7 @@ mod math;
 pub mod notify;
 pub mod palette;
 mod permissions;
-mod render;
+pub(crate) mod render;
 mod sessions;
 mod settings;
 pub mod status;
@@ -1114,12 +1114,22 @@ fn observe_event(observer: &mut Observer, event: &AgentEvent) -> Result<()> {
     match event {
         AgentEvent::Text(text) => observer.text(text),
         AgentEvent::Reasoning(text) => observer.reasoning(text),
-        AgentEvent::Call { .. } => observer.boundary(),
+        AgentEvent::Call {
+            name,
+            detail,
+            timeout,
+            ..
+        } => observer.call(name, detail, *timeout),
+        AgentEvent::Result {
+            ok, content, diff, ..
+        } => observer.result(*ok, content, diff.as_deref()),
+        AgentEvent::Note(text) => observer.note(text),
+        AgentEvent::Reply { usage, cost } => observer.spend(usage.input, usage.output, *cost),
         AgentEvent::Steered(text) => observe_prompt(observer, text),
         AgentEvent::Conversation(id) => observer.conversation(id.clone()),
         AgentEvent::TurnEnd(end) => observer.finished(end),
         AgentEvent::Fatal(_) => {
-            observer.text("\n[session stopped]\n")?;
+            observer.note("session stopped")?;
             observer.finished(&End::Failed)
         }
         _ => Ok(()),

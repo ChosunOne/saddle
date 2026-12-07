@@ -64,9 +64,10 @@ saddle -C ~/src/web manage start "Review UI" --project Platform
 saddle manage
 ```
 
-Use ↑/↓ or Tab to browse sessions. The selected preview shows reasoning and answer text as
-they stream. Press **Enter** to open the selected session in the normal Saddle interface. **Ctrl+]** returns to the switcher without stopping
-work or discarding your draft. Prompts, questions, and `/permissions` work in the session itself.
+Use ↑/↓ or Tab to browse sessions. The selected preview uses the same transcript renderer as
+the subagent overview, including live reasoning and tool calls. Press **Enter** to open the
+selected session in the normal Saddle interface. **Ctrl+]** returns to the switcher without
+stopping work or discarding your draft. Prompts, questions, and `/permissions` work in the session itself.
 In the switcher, press `r` to rename the selected session and `g` to move it to a group. Type
 an existing group name to join it, or a new name to create one; leave it blank to ungroup.
 `i` filters for sessions needing attention and `q` leaves the switcher without stopping sessions.
