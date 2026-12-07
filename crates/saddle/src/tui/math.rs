@@ -640,7 +640,8 @@ fn command(name: &str, chars: &[char], i: &mut usize, out: &mut Emitted) -> bool
             true
         }
         "begin" => environment(chars, i, out),
-        "left" | "right" => {
+        "left" | "right" | "big" | "bigl" | "bigr" | "bigm" | "Big" | "Bigl" | "Bigr" | "Bigm"
+        | "bigg" | "biggl" | "biggr" | "biggm" | "Bigg" | "Biggl" | "Biggr" | "Biggm" => {
             let Some(delimiter) = delimiter(chars, i) else {
                 return false;
             };
@@ -920,6 +921,10 @@ fn symbol(name: &str) -> Option<&'static str> {
         "lesssim" => "lt.tilde",
         "gtrless" => "gt.lt",
         "lessgtr" => "lt.gt",
+        "prec" => "prec",
+        "succ" => "succ",
+        "preceq" => "prec.eq",
+        "succeq" => "succ.eq",
         "nless" => "lt.not",
         "ngtr" => "gt.not",
         "nleq" => "lt.eq.not",
@@ -1306,6 +1311,7 @@ mod tests {
             r"\{ x \in \mathbb{R} : x > 0 \}",
             r"r^\top \delta > b-r^\top h_q",
             r"k \epsilon^2 \gtrsim \log n",
+            r"\mathcal{L} = -\sum_{(a \succ b)} \log \sigma\big(r_\theta(x_a) - r_\theta(x_b)\big)",
         ] {
             assert!(
                 render(formula, &room()).is_some(),
