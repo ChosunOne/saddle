@@ -63,12 +63,15 @@ saddle manage
 Use ↑/↓ or Tab to browse sessions and their previews, then **Enter** to open the selected
 session in the normal Saddle interface. **Ctrl+]** returns to the switcher without stopping
 work or discarding your draft. Prompts, questions, and `/permissions` work in the session itself.
-In the switcher, `i` filters for sessions needing attention, `?` shows help, and `q` leaves
-the manager without stopping sessions. Project labels do not share permissions or isolate writes;
-use separate worktrees for parallel edits.
+In the switcher, press `r` to rename the selected session and `g` to move it to a group. Type
+an existing group name to join it, or a new name to create one; leave it blank to ungroup.
+`i` filters for sessions needing attention and `q` leaves the switcher without stopping sessions.
+Names and groups are saved in the manager's catalog, separate from `/name` inside a conversation.
+Groups do not share permissions or isolate writes; use separate worktrees for parallel edits.
 
-`saddle manage attach ID` opens a running session directly. `list` and `show ID` work without a
-terminal UI. `stop ID` stops a session, `resume ID` reopens its saved conversation, and `shutdown`
+`saddle manage attach ID` opens a running session directly. Use `manage rename ID NAME`,
+`manage group ID GROUP`, or `manage group ID --clear` to organize sessions from the command line.
+`list` and `show ID` work without a terminal UI. `stop ID` stops a session, `resume ID` reopens its saved conversation, and `shutdown`
 stops all managed sessions without deleting conversations. To bring an existing conversation
 under management, use `manage start NAME --conversation CONVERSATION_ID` in the original
 workspace. Close any other writer to that conversation first.

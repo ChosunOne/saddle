@@ -5522,6 +5522,13 @@ their existing piped I/O and policy. The manager drains output while detached an
 attachment rather than stalling the session. The switcher never turns preview text into terminal
 controls. Normal standalone Saddle remains independent of the manager.
 
+**D236.** The switcher can rename a managed session and move it between named groups while it
+is running or stopped. Groups are sections derived from the sessions' existing project labels;
+assigning a new label creates a section, and removing its last member removes the section.
+Both edits persist in the catalog and keep the selected session's identity. They do not rename
+the saved conversation (`/name` still does that), move a checkout, change a grant, or restart a
+runner. They use the same authenticated manager interface from the switcher and command line.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

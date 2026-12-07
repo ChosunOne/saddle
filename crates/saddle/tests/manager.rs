@@ -254,9 +254,25 @@ api-key-env = "SADDLE_MANAGER_TEST_KEY"
         "detach must leave both workers running"
     );
 
+    test.run(&two, &["rename", id_one, "release check"]);
+    test.run(&two, &["group", id_one, "ship work"]);
+    test.run(&two, &["group", id_two, "--clear"]);
+    let updated = test.run(&two, &["list"]);
+    assert!(
+        updated.contains(&format!("{id_one}  Idle  ship work  release check")),
+        "{updated}"
+    );
+    assert!(
+        updated.contains(&format!("{id_two}  Idle  -  second")),
+        "{updated}"
+    );
+
     test.shutdown();
     let stopped = test.run(&two, &["list"]);
-    assert!(stopped.contains(&format!("{id_one}  Stopped")), "{stopped}");
+    assert!(
+        stopped.contains(&format!("{id_one}  Stopped  ship work  release check")),
+        "{stopped}"
+    );
     assert!(stopped.contains(&format!("{id_two}  Stopped")), "{stopped}");
     assert_eq!(test.run(&two, &["resume", id_one]).trim(), id_one);
     test.wait_idle(&two, id_one);

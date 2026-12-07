@@ -55,6 +55,19 @@ pub enum Cmd {
     Show {
         id: String,
     },
+    #[command(about = "Rename a session in the switcher")]
+    Rename {
+        id: String,
+        name: String,
+    },
+    #[command(about = "Move a session to a named group, or ungroup it with --clear")]
+    Group {
+        id: String,
+        #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+        project: Option<String>,
+        #[arg(long)]
+        clear: bool,
+    },
     Attach {
         id: String,
     },
@@ -137,6 +150,8 @@ enum Request {
     Ping,
     List,
     View { id: String },
+    Rename { id: String, name: String },
+    Group { id: String, project: Option<String> },
     Start { spec: Spec },
     Resume { id: String },
     Stop { id: String },
@@ -349,7 +364,7 @@ pub fn cli(
 ) -> Result<ExitCode> {
     ensure!(
         profile.is_none() || matches!(command, Some(Cmd::Start { .. })),
-        "pass `--profile` with `manage start`, or switch the selected runner from the dashboard"
+        "pass `--profile` with `manage start`, or use `/profile` inside an open session"
     );
     if !matches!(command, Some(Cmd::Shutdown | Cmd::Stop { .. })) {
         start_daemon(paths)?;
@@ -374,6 +389,8 @@ pub fn cli(
             },
         },
         Some(Cmd::Show { id }) => Request::View { id },
+        Some(Cmd::Rename { id, name }) => Request::Rename { id, name },
+        Some(Cmd::Group { id, project, .. }) => Request::Group { id, project },
         Some(Cmd::Resume { id }) => Request::Resume { id },
         Some(Cmd::Stop { id }) => Request::Stop { id },
         Some(Cmd::Attach { id }) => {
@@ -457,6 +474,15 @@ impl Entry {
     }
 }
 
+fn label(text: &str, field: &str) -> Result<String> {
+    let trimmed = text.trim();
+    ensure!(
+        !trimmed.is_empty() && trimmed.len() <= 120 && !text.chars().any(char::is_control),
+        "use a single-line {field} of 1–120 bytes"
+    );
+    Ok(trimmed.to_owned())
+}
+
 struct Manager {
     dir: PathBuf,
     entries: BTreeMap<String, Entry>,
@@ -507,6 +533,23 @@ impl Manager {
             .context("no managed session matches that id")?;
         ensure!(matches.next().is_none(), "that session id is ambiguous");
         Ok(found.clone())
+    }
+
+    fn edit_labels(&mut self, id: &str, edit: impl FnOnce(&mut Spec)) -> Result<Response> {
+        let id = self.id(id)?;
+        let entry = self
+            .entries
+            .get_mut(&id)
+            .context("unknown managed session")?;
+        let before = entry.row.spec.clone();
+        edit(&mut entry.row.spec);
+        if let Err(error) = self.persist() {
+            if let Some(entry) = self.entries.get_mut(&id) {
+                entry.row.spec = before;
+            }
+            return Err(error);
+        }
+        Ok(Response::Ok)
     }
 
     fn launch(&mut self, id: &str) -> Result<()> {
@@ -609,20 +652,29 @@ impl Manager {
             Request::View { id } => Ok(Response::View(Box::new(
                 self.entries[&self.id(&id)?].snapshot(),
             ))),
+            Request::Rename { id, name } => {
+                let name = label(&name, "session name")?;
+                self.edit_labels(&id, |spec| spec.name = name)
+            }
+            Request::Group { id, project } => {
+                let project = project
+                    .as_deref()
+                    .map(|name| label(name, "group name"))
+                    .transpose()?;
+                self.edit_labels(&id, |spec| spec.project = project)
+            }
             Request::Start { mut spec } => {
                 ensure!(!self.shutting_down, "the manager is shutting down");
                 ensure!(
                     self.entries.values().filter(|e| e.live.is_some()).count() < LIVE_LIMIT,
                     "stop a session before starting another ({LIVE_LIMIT} live sessions)"
                 );
-                ensure!(
-                    !spec.name.trim().is_empty() && spec.name.len() <= 120,
-                    "use a session name of 1–120 bytes"
-                );
-                ensure!(
-                    spec.project.as_ref().is_none_or(|p| p.len() <= 120),
-                    "project name is too long"
-                );
+                spec.name = label(&spec.name, "session name")?;
+                spec.project = spec
+                    .project
+                    .as_deref()
+                    .map(|name| label(name, "group name"))
+                    .transpose()?;
                 ensure!(
                     spec.workspace.is_absolute() && spec.workspace.is_dir(),
                     "workspace must be an existing absolute directory"
@@ -933,6 +985,74 @@ mod tests {
         assert!(read_frame::<Request>(&mut input).unwrap().is_none());
         assert!(read_frame::<Request>(&mut Cursor::new(b"\"List\"")).is_err());
         assert!(read_frame::<Request>(&mut Cursor::new(vec![b'a'; FRAME + 1])).is_err());
+    }
+
+    #[test]
+    fn editing_labels_preserves_session_identity_and_persists() {
+        let dir = tempdir().unwrap();
+        let (events, _input) = mpsc::sync_channel(1);
+        let mut manager = Manager::load(dir.path().to_path_buf(), events.clone()).unwrap();
+        let workspace = dir.path().join("worktree");
+        let mut entry = Entry::new(Row {
+            id: "ab123".into(),
+            spec: Spec {
+                name: "old".into(),
+                project: None,
+                workspace: workspace.clone(),
+                profile: Some("review".into()),
+                conversation: Some("conv123".into()),
+            },
+            phase: Phase::Running,
+        });
+        entry.output("live preview".into());
+        manager.entries.insert("ab123".into(), entry);
+        manager
+            .request(Request::Rename {
+                id: "ab".into(),
+                name: "  Release review  ".into(),
+            })
+            .unwrap();
+        manager
+            .request(Request::Group {
+                id: "ab".into(),
+                project: Some("Platform launch".into()),
+            })
+            .unwrap();
+        assert!(
+            manager
+                .request(Request::Rename {
+                    id: "ab".into(),
+                    name: "bad\nname".into()
+                })
+                .is_err()
+        );
+        assert!(
+            manager
+                .request(Request::Group {
+                    id: "ab".into(),
+                    project: Some(" ".into())
+                })
+                .is_err()
+        );
+        let entry = &manager.entries["ab123"];
+        assert_eq!(entry.row.phase, Phase::Running);
+        assert_eq!(entry.lines[0], "live preview");
+
+        let mut manager = Manager::load(dir.path().to_path_buf(), events.clone()).unwrap();
+        let spec = &manager.entries["ab123"].row.spec;
+        assert_eq!(spec.name, "Release review");
+        assert_eq!(spec.project.as_deref(), Some("Platform launch"));
+        assert_eq!(spec.workspace, workspace);
+        assert_eq!(spec.profile.as_deref(), Some("review"));
+        assert_eq!(spec.conversation.as_deref(), Some("conv123"));
+        manager
+            .request(Request::Group {
+                id: "ab123".into(),
+                project: None,
+            })
+            .unwrap();
+        let manager = Manager::load(dir.path().to_path_buf(), events).unwrap();
+        assert_eq!(manager.entries["ab123"].row.spec.project, None);
     }
 
     #[test]

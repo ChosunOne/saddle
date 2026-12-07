@@ -82,6 +82,11 @@ enum Intent {
     Submit,
 }
 
+enum SidebarEntry<'a> {
+    Heading(Option<&'a str>),
+    Session(&'a Row),
+}
+
 fn needs_attention(phase: &Phase) -> bool {
     matches!(
         phase,
@@ -164,6 +169,20 @@ impl Switcher {
         self.rows
             .iter()
             .filter(|row| !self.inbox || needs_attention(&row.phase))
+    }
+
+    fn sidebar_entries(&self) -> Vec<SidebarEntry<'_>> {
+        let mut entries = Vec::new();
+        let mut previous_group = None;
+        for row in self.visible() {
+            let group = row.spec.project.as_deref();
+            if previous_group != Some(group) {
+                entries.push(SidebarEntry::Heading(group));
+                previous_group = Some(group);
+            }
+            entries.push(SidebarEntry::Session(row));
+        }
+        entries
     }
 
     fn selected_row(&self) -> Option<&Row> {
@@ -250,6 +269,14 @@ impl Switcher {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Intent::Quit;
         }
+        if key.modifiers == KeyModifiers::CONTROL
+            && key.code == KeyCode::Char('u')
+            && let Some(command) = &mut self.command
+        {
+            command.text.clear();
+            command.cursor = 0;
+            return Intent::Stay;
+        }
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
@@ -292,13 +319,36 @@ impl Switcher {
             }
             KeyCode::Char('n') if key.kind == KeyEventKind::Press => self.edit("start "),
             KeyCode::Char('/') if key.kind == KeyEventKind::Press => self.edit(""),
+            KeyCode::Char('r') if key.kind == KeyEventKind::Press => {
+                self.edit_session(SessionEdit::Rename);
+            }
+            KeyCode::Char('g') if key.kind == KeyEventKind::Press => {
+                self.edit_session(SessionEdit::Group);
+            }
             _ => {}
         }
         Intent::Stay
     }
 
     fn edit(&mut self, initial: &str) {
-        self.command = Some(CommandLine::new(initial, self.selected.clone()));
+        self.command = Some(CommandLine::new(initial, self.selected.clone(), None));
+        self.status.clear();
+    }
+
+    fn edit_session(&mut self, edit: SessionEdit) {
+        let Some(row) = self.selected_row() else {
+            self.status = "select a session first".into();
+            return;
+        };
+        let initial = match edit {
+            SessionEdit::Rename => &row.spec.name,
+            SessionEdit::Group => row.spec.project.as_deref().unwrap_or_default(),
+        };
+        self.command = Some(CommandLine::new(
+            &safe_inline(initial),
+            Some(row.id.clone()),
+            Some(edit),
+        ));
         self.status.clear();
     }
 
@@ -314,6 +364,19 @@ impl Switcher {
 
     fn submit(&mut self, paths: &Paths, workspace: &Path) -> Result<()> {
         let command = self.command.as_ref().context("enter a command first")?;
+        if let Some(edit) = command.session_edit {
+            let request = edit.request(command)?;
+            ensure!(
+                matches!(call(paths, request)?, Response::Ok),
+                "unexpected response to session edit request"
+            );
+            self.status = match edit {
+                SessionEdit::Rename => "session renamed",
+                SessionEdit::Group => "session group updated",
+            }
+            .into();
+            return Ok(());
+        }
         let text: String = command.text.iter().collect();
         let (verb, arg) = split_word(text.trim());
         match verb {
@@ -391,13 +454,17 @@ impl Switcher {
         self.draw_body(frame, body);
 
         if let Some(command) = &self.command {
-            let widget = Paragraph::new(vec![
-                Line::from("start NAME · start-with PROFILE NAME · resume · stop · Esc cancels"),
-                command.line(input.width),
-            ]);
+            let hint = match command.session_edit {
+                Some(SessionEdit::Rename) => "Rename · Enter saves · Ctrl+U clears · Esc cancels",
+                Some(SessionEdit::Group) => {
+                    "Group · Enter saves · Ctrl+U clears · Empty ungroups · Esc cancels"
+                }
+                None => "start NAME · start-with PROFILE NAME · resume · stop · Esc cancels",
+            };
+            let widget = Paragraph::new(vec![Line::from(hint), command.line(input.width)]);
             frame.render_widget(widget, input);
         } else {
-            let hints = "↑↓ switch · Enter open · i attention · n start · / command · q quit\nPgUp/PgDn scroll preview · Home/End top/bottom · Ctrl+] back from session";
+            let hints = "↑↓ switch · Enter open · r rename · g group · i inbox · n start · / cmd · q quit\nPgUp/PgDn scroll preview · Home/End top/bottom · Ctrl+] back from session";
             frame.render_widget(Paragraph::new(hints), input);
         }
         let text = match (&self.connection_error, self.status.is_empty()) {
@@ -420,8 +487,8 @@ impl Switcher {
         let block = Block::bordered().title(title);
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let rows: Vec<&Row> = self.visible().collect();
-        if rows.is_empty() {
+        let entries = self.sidebar_entries();
+        if entries.is_empty() {
             let empty = if self.inbox {
                 "Nothing needs attention"
             } else {
@@ -431,19 +498,28 @@ impl Switcher {
             return;
         }
         let height = usize::from(inner.height);
-        let selected = rows
-            .iter()
-            .position(|row| Some(&row.id) == self.selected.as_ref());
+        let selected = entries.iter().position(|entry| {
+            matches!(entry, SidebarEntry::Session(row) if Some(&row.id) == self.selected.as_ref())
+        });
         let start = selected
             .unwrap_or(0)
             .saturating_sub(height / 2)
-            .min(rows.len().saturating_sub(height));
-        let lines: Vec<Line<'_>> = rows
+            .min(entries.len().saturating_sub(height));
+        let lines: Vec<Line<'_>> = entries
             .iter()
             .enumerate()
             .skip(start)
             .take(height)
-            .map(|(index, row)| {
+            .map(|(index, entry)| {
+                let row = match entry {
+                    SidebarEntry::Heading(group) => {
+                        return Line::styled(
+                            safe_inline(group.unwrap_or("Ungrouped")),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        );
+                    }
+                    SidebarEntry::Session(row) => row,
+                };
                 let selected = selected == Some(index);
                 let pointer = if selected {
                     ">"
@@ -452,14 +528,8 @@ impl Switcher {
                 } else {
                     " "
                 };
-                let group = row
-                    .spec
-                    .project
-                    .as_deref()
-                    .map(|label| format!("{}/", safe_inline(label)))
-                    .unwrap_or_default();
                 let row = format!(
-                    "{pointer} {group}{} · {}",
+                    "{pointer} {} · {}",
                     safe_inline(&row.spec.name),
                     phase_label(&row.phase),
                 );
@@ -558,19 +628,55 @@ fn split_word(text: &str) -> (&str, &str) {
         .map_or((text, ""), |(word, rest)| (word, rest.trim_start()))
 }
 
+#[derive(Clone, Copy)]
+enum SessionEdit {
+    Rename,
+    Group,
+}
+
+impl SessionEdit {
+    fn request(self, command: &CommandLine) -> Result<Request> {
+        let id = command.target()?;
+        let text: String = command.text.iter().collect();
+        let value = text.trim();
+        match self {
+            Self::Rename => {
+                ensure!(
+                    !value.is_empty() && !value.chars().any(char::is_control),
+                    "enter a session name on one line"
+                );
+                Ok(Request::Rename {
+                    id,
+                    name: value.to_owned(),
+                })
+            }
+            Self::Group => {
+                ensure!(
+                    !value.chars().any(char::is_control),
+                    "enter a group label on one line"
+                );
+                let project = (!value.is_empty()).then(|| value.to_owned());
+                Ok(Request::Group { id, project })
+            }
+        }
+    }
+}
+
 struct CommandLine {
     text: Vec<char>,
     cursor: usize,
     target: Option<String>,
+    session_edit: Option<SessionEdit>,
 }
 
 impl CommandLine {
-    fn new(initial: &str, target: Option<String>) -> Self {
+    fn new(initial: &str, target: Option<String>, session_edit: Option<SessionEdit>) -> Self {
         let text: Vec<char> = initial.chars().collect();
         Self {
             cursor: text.len(),
             text,
             target,
+            session_edit,
         }
     }
 
@@ -692,7 +798,9 @@ fn wrap_lines<'a>(lines: impl IntoIterator<Item = &'a str>, width: usize) -> Vec
 
 #[cfg(test)]
 mod tests {
-    use super::{CommandLine, Intent, Phase, Row, Spec, Switcher, wrap_lines};
+    use super::{
+        CommandLine, Intent, Phase, Request, Row, SidebarEntry, Spec, Switcher, wrap_lines,
+    };
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
     fn row(id: &str, project: Option<&str>, workspace: &str, name: &str, phase: Phase) -> Row {
@@ -730,6 +838,48 @@ mod tests {
             ["1", "2", "3", "4"]
         );
         assert_eq!(switcher.selected.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn sidebar_headings_follow_visible_groups_but_are_not_selectable() {
+        let mut switcher = Switcher::default();
+        switcher.update_rows(vec![
+            row("plain", None, "/a", "plain", Phase::Waiting),
+            row("one", Some("demo"), "/a", "one", Phase::Idle),
+            row("two", Some("demo"), "/b", "two", Phase::Failed),
+            row("last", Some("release"), "/a", "last", Phase::Idle),
+        ]);
+        assert!(matches!(
+            switcher.sidebar_entries().as_slice(),
+            [
+                SidebarEntry::Heading(None),
+                SidebarEntry::Session(plain),
+                SidebarEntry::Heading(Some("demo")),
+                SidebarEntry::Session(one),
+                SidebarEntry::Session(two),
+                SidebarEntry::Heading(Some("release")),
+                SidebarEntry::Session(last),
+            ] if plain.id == "plain" && one.id == "one" && two.id == "two" && last.id == "last"
+        ));
+        assert_eq!(switcher.selected.as_deref(), Some("plain"));
+        assert_eq!(press(&mut switcher, KeyCode::Down), Intent::Preview);
+        assert_eq!(switcher.selected.as_deref(), Some("one"));
+        assert_eq!(press(&mut switcher, KeyCode::Up), Intent::Preview);
+        assert_eq!(switcher.selected.as_deref(), Some("plain"));
+        assert_eq!(press(&mut switcher, KeyCode::Up), Intent::Preview);
+        assert_eq!(switcher.selected.as_deref(), Some("last"));
+        assert_eq!(press(&mut switcher, KeyCode::Char('i')), Intent::Refresh);
+        assert!(matches!(
+            switcher.sidebar_entries().as_slice(),
+            [
+                SidebarEntry::Heading(None),
+                SidebarEntry::Session(plain),
+                SidebarEntry::Heading(Some("demo")),
+                SidebarEntry::Session(two),
+            ] if plain.id == "plain" && two.id == "two"
+        ));
+        assert_eq!(press(&mut switcher, KeyCode::Tab), Intent::Preview);
+        assert_eq!(switcher.selected.as_deref(), Some("two"));
     }
 
     #[test]
@@ -789,8 +939,74 @@ mod tests {
     }
 
     #[test]
+    fn rename_edits_the_original_selection_and_rejects_empty_names() {
+        let mut switcher = Switcher::default();
+        assert_eq!(press(&mut switcher, KeyCode::Char('r')), Intent::Stay);
+        assert!(switcher.command.is_none());
+        switcher.update_rows(vec![
+            row("first", None, "/a", "original name", Phase::Waiting),
+            row("second", None, "/b", "other name", Phase::Failed),
+        ]);
+        press(&mut switcher, KeyCode::Char('i'));
+        let repeat =
+            KeyEvent::new_with_kind(KeyCode::Char('r'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert_eq!(switcher.key(repeat), Intent::Stay);
+        assert!(switcher.command.is_none());
+        assert_eq!(press(&mut switcher, KeyCode::Char('r')), Intent::Stay);
+        let command = switcher.command.as_ref().unwrap();
+        assert_eq!(command.text.iter().collect::<String>(), "original name");
+        switcher.update_rows(vec![
+            row("first", None, "/a", "original name", Phase::Running),
+            row("second", None, "/b", "other name", Phase::Failed),
+        ]);
+        assert_eq!(switcher.selected.as_deref(), Some("second"));
+        switcher.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        let command = switcher.command.as_mut().unwrap();
+        let edit = command.session_edit.unwrap();
+        assert!(edit.request(command).is_err());
+        command.paste(" new name ");
+        assert_eq!(press(&mut switcher, KeyCode::Enter), Intent::Submit);
+        assert!(matches!(
+            edit.request(switcher.command.as_ref().unwrap()).unwrap(),
+            Request::Rename { id, name } if id == "first" && name == "new name"
+        ));
+        press(&mut switcher, KeyCode::Esc);
+        assert!(switcher.command.is_none());
+    }
+
+    #[test]
+    fn group_editor_prefills_and_can_ungroup_or_rename_the_label_for_one_session() {
+        let mut switcher = Switcher::default();
+        assert_eq!(press(&mut switcher, KeyCode::Char('g')), Intent::Stay);
+        assert!(switcher.command.is_none());
+        switcher.update_rows(vec![row("one", Some("demo"), "/a", "one", Phase::Idle)]);
+        assert_eq!(press(&mut switcher, KeyCode::Char('g')), Intent::Stay);
+        let command = switcher.command.as_ref().unwrap();
+        let edit = command.session_edit.unwrap();
+        assert_eq!(command.text.iter().collect::<String>(), "demo");
+        switcher.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(press(&mut switcher, KeyCode::Enter), Intent::Submit);
+        let command = switcher.command.as_mut().unwrap();
+        assert!(matches!(
+            edit.request(command).unwrap(),
+            Request::Group { id, project: None } if id == "one"
+        ));
+        command.paste(" new group ");
+        assert!(matches!(
+            edit.request(command).unwrap(),
+            Request::Group { id, project: Some(project) } if id == "one" && project == "new group"
+        ));
+        switcher.update_rows(vec![
+            row("one", Some("new group"), "/a", "one", Phase::Idle),
+            row("other", Some("demo"), "/b", "other", Phase::Idle),
+        ]);
+        assert_eq!(switcher.visible().next().unwrap().id, "other");
+        assert_eq!(switcher.selected.as_deref(), Some("one"));
+    }
+
+    #[test]
     fn pasted_command_stays_on_one_line_and_is_editable() {
-        let mut command = CommandLine::new("az", None);
+        let mut command = CommandLine::new("az", None, None);
         command.key(KeyCode::Left);
         command.paste("é\n界\x1b");
         command.key(KeyCode::Backspace);
