@@ -835,6 +835,22 @@ pub fn validate_entries(user: &BTreeMap<String, ProviderEntry>) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+pub struct MissingModel(String);
+
+impl Display for MissingModel {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        let name = &self.0;
+        write!(
+            f,
+            "provider `{name}` has no model yet; pick one with /login in the TUI, pass \
+             --model, or set `model` under [providers.{name}]"
+        )
+    }
+}
+
+impl Error for MissingModel {}
+
 pub fn resolve(
     name: &str,
     user: &BTreeMap<String, ProviderEntry>,
@@ -844,12 +860,7 @@ pub fn resolve(
     let model = model
         .map(str::to_owned)
         .or_else(|| Some(config.model.clone()).filter(|m| !m.is_empty()))
-        .with_context(|| {
-            format!(
-                "provider `{name}` has no model yet; pick one with /login in the TUI, pass \
-                 --model, or set `model` under [providers.{name}]"
-            )
-        })?;
+        .ok_or_else(|| MissingModel(name.to_owned()))?;
     if config.api == Api::ClaudeCode {
         validate_claude_model(&model)?;
     }

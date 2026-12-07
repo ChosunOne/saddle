@@ -5529,6 +5529,11 @@ Both edits persist in the catalog and keep the selected session's identity. They
 the saved conversation (`/name` still does that), move a checkout, change a grant, or restart a
 runner. They use the same authenticated manager interface from the switcher and command line.
 
+**D237.** Starting the TUI with a known provider but no selected model opens the provider's
+setup flow without an error in the transcript. This is an ordinary model choice, whether the TUI
+was opened from the switcher or directly. Other provider errors still get a note, and a
+noninteractive run still reports a missing model as an error because it cannot show the picker.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

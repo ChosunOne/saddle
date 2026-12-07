@@ -65,7 +65,7 @@ use crate::mcp::stdio::Client;
 use crate::mcp::{McpEntry, Transport};
 use crate::net::bridge::{Bridge, NamedCeiling};
 use crate::plugins::HostFailure;
-use crate::provider::Provider;
+use crate::provider::{MissingModel, Provider, ProviderConfig};
 use crate::session::{PrivateTmp, Session, Setup, session_id};
 use crate::term::Terminal;
 use crate::tools::{ToolOutput, timeout};
@@ -342,6 +342,25 @@ struct OneRun<'a> {
     theme: Option<String>,
 }
 
+fn startup_provider(
+    name: &str,
+    user: &UserConfig,
+    model: Option<&str>,
+    interactive: bool,
+    notes: &mut Vec<String>,
+) -> Result<Option<ProviderConfig>> {
+    match provider::resolve(name, &user.providers, model) {
+        Ok(config) => Ok(Some(config)),
+        Err(e) if interactive => {
+            if !e.is::<MissingModel>() {
+                notes.push(format!("{e:#}"));
+            }
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn run_agent(
     dir: &Path,
     prompt: Option<String>,
@@ -404,8 +423,8 @@ fn run_agent(
             "no provider chosen: run `saddle` to pick one, or pass -p (built in: {})",
             provider::builtin_names().join(", ")
         ),
-        Some(name) => match provider::resolve(&name, &user.providers, model) {
-            Ok(config) => {
+        Some(name) => match startup_provider(&name, &user, model, interactive, &mut notes)? {
+            Some(config) => {
                 let mut p = Provider::new(&name, config, auth.key(&name), &reported)
                     .with_stored_oauth(&paths.auth_store());
                 if !interactive {
@@ -421,11 +440,7 @@ fn run_agent(
                     None => (Some(p), tui::Start::Ready),
                 }
             }
-            Err(e) if interactive => {
-                notes.push(format!("{e:#}"));
-                (None, tui::Start::LogIn(name))
-            }
-            Err(e) => return Err(e),
+            None => (None, tui::Start::LogIn(name)),
         },
     };
 
@@ -2114,6 +2129,40 @@ fn verify(log: &Path) -> Result<ExitCode> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn interactive_start_opens_model_selection_without_an_error_note() {
+        let user = UserConfig::default();
+        let mut notes = vec![];
+        let name = "openai-chatgpt";
+
+        assert!(
+            startup_provider(name, &user, None, true, &mut notes)
+                .unwrap()
+                .is_none()
+        );
+        assert!(notes.is_empty());
+        assert!(
+            startup_provider(name, &user, None, false, &mut notes)
+                .unwrap_err()
+                .is::<MissingModel>()
+        );
+        assert_eq!(
+            startup_provider(name, &user, Some("saved-model"), true, &mut notes)
+                .unwrap()
+                .unwrap()
+                .model,
+            "saved-model"
+        );
+
+        assert!(
+            startup_provider("unknown-provider", &user, None, true, &mut notes)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("unknown-provider"));
+    }
 
     #[test]
     fn the_usage_line_says_what_is_left_and_when_it_refills() {
