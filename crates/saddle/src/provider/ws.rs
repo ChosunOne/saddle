@@ -18,7 +18,7 @@ use tungstenite::{Error as WsError, Message, WebSocket, connect};
 use super::http::{self, Msg};
 use super::retry::Transient;
 use super::sse;
-use super::{ProviderConfig, codex_backend};
+use super::{ProviderConfig, Quota, codex_backend};
 
 struct Link {
     socket: WebSocket<MaybeTlsStream<TcpStream>>,
@@ -104,22 +104,26 @@ pub fn stream(
         .remove(session)
         .filter(|link| link.affinity == affinity);
     let reused = kept.is_some();
-    let (mut socket, continuation) = match kept {
-        Some(link) => (link.socket, link.continuation),
-        None => (open(url, headers)?, None),
+    let (mut socket, continuation, quota) = match kept {
+        Some(link) => (link.socket, link.continuation, None),
+        None => {
+            let (socket, quota) = open(url, headers)?;
+            (socket, None, quota)
+        }
     };
     let (frame, baseline) = prepare(body, continuation.as_ref());
     if let Err(error) = socket.send(Message::Text(frame.to_string().into())) {
         if !reused {
             return Err(error).context("sending the first frame");
         }
-        let mut fresh = open(url, headers)?;
+        let (mut fresh, quota) = open(url, headers)?;
         let (frame, baseline) = prepare(body, None);
         fresh
             .send(Message::Text(frame.to_string().into()))
             .context("sending the first frame")?;
         return run(
             fresh,
+            quota,
             session,
             stripped(body),
             baseline,
@@ -129,6 +133,7 @@ pub fn stream(
     }
     run(
         socket,
+        quota,
         session,
         stripped(body),
         baseline,
@@ -139,6 +144,7 @@ pub fn stream(
 
 fn run(
     socket: WebSocket<MaybeTlsStream<TcpStream>>,
+    quota: Option<Quota>,
     session: &str,
     body: String,
     baseline: Vec<Value>,
@@ -148,6 +154,9 @@ fn run(
     let stop = Arc::new(AtomicBool::new(false));
     let handed = Arc::new(Mutex::new(None));
     let (tx, rx) = channel();
+    if let Some(quota) = quota {
+        let _ = tx.send(Msg::Quota(quota));
+    }
     let pump_stop = stop.clone();
     let pump_handed = handed.clone();
     thread::Builder::new()
@@ -166,7 +175,10 @@ fn run(
     ))
 }
 
-fn open(url: &str, headers: &[(String, String)]) -> Result<WebSocket<MaybeTlsStream<TcpStream>>> {
+fn open(
+    url: &str,
+    headers: &[(String, String)],
+) -> Result<(WebSocket<MaybeTlsStream<TcpStream>>, Option<Quota>)> {
     let uri: Uri = url.parse().with_context(|| format!("not a URL: {url}"))?;
     let mut request = ClientRequestBuilder::new(uri);
     for (name, value) in headers
@@ -176,7 +188,7 @@ fn open(url: &str, headers: &[(String, String)]) -> Result<WebSocket<MaybeTlsStr
         request = request.with_header(name.as_str(), value.as_str());
     }
     request = request.with_header("OpenAI-Beta", "responses_websockets=2026-02-06");
-    let (socket, _) = connect(request).context("opening the websocket")?;
+    let (socket, response) = connect(request).context("opening the websocket")?;
     let tcp = match socket.get_ref() {
         MaybeTlsStream::Plain(tcp) => Some(tcp),
         MaybeTlsStream::Rustls(tls) => Some(&tls.sock),
@@ -186,7 +198,7 @@ fn open(url: &str, headers: &[(String, String)]) -> Result<WebSocket<MaybeTlsStr
         tcp.set_read_timeout(Some(Duration::from_secs(300)))?;
         tcp.set_write_timeout(Some(Duration::from_secs(30)))?;
     }
-    Ok(socket)
+    Ok((socket, http::quota_from(response.headers())))
 }
 
 fn pump(

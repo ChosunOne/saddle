@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use super::retry::{self, Transient};
 use super::{
     Api, Conversation, Image, Item, Part, Provider, ProviderConfig, Reply, Sink, Stop, ToolCall,
-    Usage, block_message, http, set_prompt_cache_fields, ws,
+    Usage, block_message, http, openai_account, set_prompt_cache_fields, ws,
 };
 use super::{Cancelled, SUMMARY_INTRO, sse};
 
@@ -208,6 +208,11 @@ pub fn read_stream(mut events: impl sse::Events, sink: &mut dyn Sink) -> Result<
             .or(Some(ev.event.as_str()))
             .unwrap_or_default();
         match kind {
+            "codex.rate_limits" => {
+                if let Some(quota) = openai_account::stream_quota(&event) {
+                    sink.quota(&quota);
+                }
+            }
             "response.output_text.delta" => {
                 if let Some(d) = event["delta"].as_str() {
                     sink.text(d);
@@ -505,8 +510,8 @@ fn stream_error(event: &Value) -> AnyError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::CacheRetention;
     use crate::provider::{Auth, ProviderConfig, Reported, ToolDef, ToolResult};
+    use crate::provider::{CacheRetention, Quota};
     use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::thread::{self, JoinHandle};
@@ -558,6 +563,7 @@ mod tests {
         text: String,
         reasoning: String,
         notes: Vec<String>,
+        timeline: Vec<String>,
         cancel_on_note: bool,
         cancelled: bool,
     }
@@ -568,6 +574,15 @@ mod tests {
         }
         fn reasoning(&mut self, text: &str) {
             self.reasoning.push_str(text);
+            self.timeline.push(text.to_owned());
+        }
+        fn quota(&mut self, quota: &Quota) {
+            self.timeline.extend(
+                quota
+                    .windows
+                    .iter()
+                    .map(|window| format!("{}: {}", window.label, window.percent)),
+            );
         }
         fn note(&mut self, note: &str) {
             self.notes.push(note.to_owned());
@@ -576,6 +591,31 @@ mod tests {
         fn cancelled(&self) -> bool {
             self.cancelled
         }
+    }
+
+    #[test]
+    fn live_rate_limits_arrive_between_reasoning_deltas_before_completion() {
+        let script = Script(vec![
+            (
+                "",
+                r#"{"type":"response.reasoning_summary_text.delta","delta":"first"}"#,
+            ),
+            (
+                "",
+                r#"{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":25,"window_minutes":300},"secondary":{"used_percent":100,"window_minutes":10080}}}"#,
+            ),
+            (
+                "",
+                r#"{"type":"response.reasoning_summary_text.delta","delta":"second"}"#,
+            ),
+            (
+                "",
+                r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+            ),
+        ]);
+        let mut sink = Capture::default();
+        read_stream(script, &mut sink).unwrap();
+        assert_eq!(sink.timeline, ["first", "5h: 75", "weekly: 0", "second"]);
     }
 
     fn accept_request(listener: &TcpListener) -> TcpStream {

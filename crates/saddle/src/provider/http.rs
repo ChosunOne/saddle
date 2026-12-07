@@ -752,7 +752,7 @@ fn retryable(status: u16) -> bool {
     matches!(status, 408 | 409 | 429) || status >= 500
 }
 
-fn quota_from(headers: &HeaderMap) -> Option<Quota> {
+pub(super) fn quota_from(headers: &HeaderMap) -> Option<Quota> {
     let mut primary = serde_json::Map::new();
     let mut secondary = serde_json::Map::new();
     for (prefix, window) in [("primary", &mut primary), ("secondary", &mut secondary)] {

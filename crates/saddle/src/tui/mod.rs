@@ -752,7 +752,7 @@ pub(crate) fn work(
                 model,
                 at,
                 quota,
-            } => agent.observe_account_quota(&provider, &model, at, quota),
+            } => agent.observe_account_quota(&provider, &model, at, quota, &mut ui),
             Command::SetProvider(provider) => {
                 if let Err(e) = agent.set_provider(&mut session, *provider, &mut ui) {
                     let msg = format!("{e:#}");
@@ -2463,21 +2463,20 @@ impl Controller {
             return Ok(());
         };
         let p = self.build_model(&name, Some(&app.header.model))?;
-        let events = self.events.clone();
         let commands = self.commands.clone();
         thread::Builder::new()
             .name("saddle-usage".into())
             .spawn(move || {
+                let at = Instant::now();
                 if let Ok(page) = p.usage(&url) {
                     let (quota, _spent) = provider::quota_from_page(&page);
                     if !quota.is_empty() {
                         let _ = commands.send(Command::AccountQuota {
                             provider: p.name.clone(),
                             model: p.config.model.clone(),
-                            at: Instant::now(),
-                            quota: quota.clone(),
+                            at,
+                            quota,
                         });
-                        let _ = events.send(AgentEvent::Quota(quota));
                     }
                 }
             })
@@ -2516,6 +2515,7 @@ impl Controller {
     }
 
     fn switch(&self, app: &mut App, provider: Provider) {
+        app.quota = None;
         app.header.provider = provider.name.clone();
         app.header.model = provider.config.model.clone();
         app.header.context_window = provider.window();

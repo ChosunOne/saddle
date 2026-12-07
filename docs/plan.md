@@ -5586,6 +5586,13 @@ model request. A changed call or result remains progress. The `tasks.status` act
 and a running task’s status reiterate the launch guidance: do independent work or
 end the turn, and read the result after Saddle sends the completion notice rather than polling.
 
+**D246.** The `{quota}` status line and `turn_status` use the same accepted observations.
+HTTP response headers, WebSocket upgrade headers, and Codex `codex.rate_limits` stream events
+are published while a response is in progress, including between reasoning and tool-call
+blocks. Missing windows do not erase previously reported windows. The existing account usage
+lookup is a fallback at session start and turn end; a lookup started before a newer model
+observation cannot overwrite it. No extra provider requests are made for stream events.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

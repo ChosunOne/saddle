@@ -56,7 +56,7 @@ use crate::provider::{
 use crate::session::Session;
 use crate::store::{self, Request as StoreRequest, RequestKind, Store};
 use crate::tools::{self, ToolOutput};
-use crate::turn_status::TurnStatus;
+use crate::turn_status::{TurnStatus, observe_quota};
 use saddle_limits as budgets;
 use saddle_wit::harness::exports::saddle::plugin::observer::Kind as HarnessKind;
 
@@ -127,9 +127,14 @@ impl Sink for QuotaSink<'_> {
     }
     fn quota(&mut self, quota: &Quota) {
         if let Some(status) = self.status.as_deref_mut() {
-            status.observe_quota(quota);
+            if observe_quota(&mut status.quota, Instant::now(), quota.clone())
+                && let Some((_, quota)) = &status.quota
+            {
+                self.ui.quota(quota);
+            }
+        } else {
+            self.ui.quota(quota);
         }
-        self.ui.quota(quota);
     }
     fn cancelled(&self) -> bool {
         self.ui.cancelled()
@@ -1253,17 +1258,16 @@ impl Agent {
         model: &str,
         at: Instant,
         quota: Quota,
+        ui: &mut dyn Ui,
     ) {
         if self
             .provider
             .as_ref()
             .is_some_and(|p| p.name == name && p.config.model == model)
-            && self
-                .observed_quota
-                .as_ref()
-                .is_none_or(|(previous, _)| *previous <= at)
+            && observe_quota(&mut self.observed_quota, at, quota)
+            && let Some((_, quota)) = &self.observed_quota
         {
-            self.observed_quota = Some((at, quota));
+            ui.quota(quota);
         }
     }
 

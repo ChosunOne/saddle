@@ -54,9 +54,20 @@ fn stamp(seconds: u64) -> Option<String> {
 }
 
 pub fn quota(page: &Value) -> Option<Quota> {
-    let limits = page.get("rate_limit")?;
+    windows(
+        page.get("rate_limit")?,
+        ["primary_window", "secondary_window"],
+    )
+}
+
+pub(super) fn stream_quota(event: &Value) -> Option<Quota> {
+    let limits = event.get("rate_limits")?;
+    windows(limits, ["primary", "secondary"])
+}
+
+fn windows(limits: &Value, fields: [&str; 2]) -> Option<Quota> {
     let mut windows = Vec::new();
-    for field in ["primary_window", "secondary_window"] {
+    for field in fields {
         let window = &limits[field];
         let Some(used) = window["used_percent"]
             .as_f64()
@@ -64,7 +75,11 @@ pub fn quota(page: &Value) -> Option<Quota> {
         else {
             continue;
         };
-        let Some(seconds) = window["limit_window_seconds"].as_u64().filter(|n| *n > 0) else {
+        let Some(seconds) = window["limit_window_seconds"]
+            .as_u64()
+            .or_else(|| window["window_minutes"].as_u64()?.checked_mul(60))
+            .filter(|n| *n > 0)
+        else {
             continue;
         };
         let label = match seconds {
@@ -79,7 +94,7 @@ pub fn quota(page: &Value) -> Option<Quota> {
             reset: window["reset_at"].as_u64().and_then(stamp),
         });
     }
-    Some(Quota {
+    (!windows.is_empty()).then_some(Quota {
         windows,
         ..Quota::default()
     })
