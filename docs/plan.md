@@ -5535,6 +5535,12 @@ setup flow without an error in the transcript. This is an ordinary model choice,
 was opened from the switcher or directly. Other provider errors still get a note, and a
 noninteractive run still reports a missing model as an error because it cannot show the picker.
 
+**D238.** In the switcher, `n` asks for a workspace directory before the new session's name.
+A blank path uses the launch directory; relative paths use that directory as their base, and
+`~/` refers to the user's home. The switcher shows the resolved workspace while asking for the
+name. It submits the ordinary manager start request; the runner still enforces the destination
+workspace's own policy and sensitive-directory checks.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

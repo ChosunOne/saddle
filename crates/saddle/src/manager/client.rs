@@ -1,6 +1,6 @@
 use super::attach::run as run_attached;
-use super::{Phase, Request, Response, Row, Spec, View, call};
-use crate::paths::Paths;
+use super::{Phase, Request, Response, Row, Spec, View, call, label};
+use crate::paths::{Paths, find_workspace, home_dir};
 use anyhow::{Context, Result, bail, ensure};
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::Show;
@@ -19,7 +19,7 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::io::{IsTerminal, stdin, stdout};
 use std::mem::take;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -79,6 +79,7 @@ enum Intent {
     Refresh,
     Preview,
     Open,
+    ChooseWorkspace,
     Submit,
 }
 
@@ -146,6 +147,11 @@ impl Switcher {
                         Ok(id) => return Ok(Some(id)),
                         Err(error) => self.status = format!("{error:#}"),
                     },
+                    Intent::ChooseWorkspace => {
+                        if let Err(error) = self.choose_workspace(workspace) {
+                            self.status = format!("{error:#}");
+                        }
+                    }
                     Intent::Submit => match self.submit(paths, workspace) {
                         Ok(()) => {
                             self.command = None;
@@ -289,7 +295,13 @@ impl Switcher {
                     self.command = None;
                     self.status.clear();
                 }
-                KeyCode::Enter if key.kind == KeyEventKind::Press => return Intent::Submit,
+                KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                    return if matches!(command.editor, Editor::Workspace) {
+                        Intent::ChooseWorkspace
+                    } else {
+                        Intent::Submit
+                    };
+                }
                 _ => command.key(key.code),
             }
             return Intent::Stay;
@@ -317,8 +329,8 @@ impl Switcher {
                 self.keep_selection();
                 return Intent::Refresh;
             }
-            KeyCode::Char('n') if key.kind == KeyEventKind::Press => self.edit("start "),
-            KeyCode::Char('/') if key.kind == KeyEventKind::Press => self.edit(""),
+            KeyCode::Char('n') if key.kind == KeyEventKind::Press => self.edit(Editor::Workspace),
+            KeyCode::Char('/') if key.kind == KeyEventKind::Press => self.edit(Editor::Command),
             KeyCode::Char('r') if key.kind == KeyEventKind::Press => {
                 self.edit_session(SessionEdit::Rename);
             }
@@ -330,9 +342,16 @@ impl Switcher {
         Intent::Stay
     }
 
-    fn edit(&mut self, initial: &str) {
-        self.command = Some(CommandLine::new(initial, self.selected.clone(), None));
+    fn edit(&mut self, editor: Editor) {
+        self.command = Some(CommandLine::new("", self.selected.clone(), editor));
         self.status.clear();
+    }
+
+    fn choose_workspace(&mut self, base: &Path) -> Result<()> {
+        let command = self.command.as_ref().context("enter a workspace first")?;
+        let workspace = resolve_workspace(base, command.value().trim())?;
+        self.edit(Editor::Start(workspace));
+        Ok(())
     }
 
     fn edit_session(&mut self, edit: SessionEdit) {
@@ -347,7 +366,7 @@ impl Switcher {
         self.command = Some(CommandLine::new(
             &safe_inline(initial),
             Some(row.id.clone()),
-            Some(edit),
+            Editor::Label(edit),
         ));
         self.status.clear();
     }
@@ -364,7 +383,7 @@ impl Switcher {
 
     fn submit(&mut self, paths: &Paths, workspace: &Path) -> Result<()> {
         let command = self.command.as_ref().context("enter a command first")?;
-        if let Some(edit) = command.session_edit {
+        if let Editor::Label(edit) = command.editor {
             let request = edit.request(command)?;
             ensure!(
                 matches!(call(paths, request)?, Response::Ok),
@@ -377,7 +396,10 @@ impl Switcher {
             .into();
             return Ok(());
         }
-        let text: String = command.text.iter().collect();
+        let text = command.value();
+        if let Editor::Start(workspace) = &command.editor {
+            return self.start(paths, workspace.clone(), &text, None);
+        }
         let (verb, arg) = split_word(text.trim());
         match verb {
             "start" | "start-with" => {
@@ -388,23 +410,7 @@ impl Switcher {
                 } else {
                     (None, arg)
                 };
-                ensure!(
-                    !name.is_empty() && !name.chars().any(char::is_control),
-                    "enter a session name on one line"
-                );
-                let spec = Spec {
-                    name: name.to_owned(),
-                    workspace: workspace.canonicalize()?,
-                    profile,
-                    project: None,
-                    conversation: None,
-                };
-                let Response::Started(id) = call(paths, Request::Start { spec })? else {
-                    bail!("unexpected response to start request");
-                };
-                self.inbox = false;
-                self.select(Some(id));
-                self.status = "start requested".into();
+                self.start(paths, workspace.to_path_buf(), name, profile)?;
             }
             "resume" if arg.is_empty() => {
                 let id = resume(paths, command.target()?)?;
@@ -422,6 +428,29 @@ impl Switcher {
             }
             _ => bail!("use start NAME, start-with PROFILE NAME, resume, or stop"),
         }
+        Ok(())
+    }
+
+    fn start(
+        &mut self,
+        paths: &Paths,
+        workspace: PathBuf,
+        name: &str,
+        profile: Option<String>,
+    ) -> Result<()> {
+        let spec = Spec {
+            name: label(name, "session name")?,
+            workspace,
+            profile,
+            project: None,
+            conversation: None,
+        };
+        let Response::Started(id) = call(paths, Request::Start { spec })? else {
+            bail!("unexpected response to start request");
+        };
+        self.inbox = false;
+        self.select(Some(id));
+        self.status = "start requested".into();
         Ok(())
     }
 
@@ -454,12 +483,24 @@ impl Switcher {
         self.draw_body(frame, body);
 
         if let Some(command) = &self.command {
-            let hint = match command.session_edit {
-                Some(SessionEdit::Rename) => "Rename · Enter saves · Ctrl+U clears · Esc cancels",
-                Some(SessionEdit::Group) => {
-                    "Group · Enter saves · Ctrl+U clears · Empty ungroups · Esc cancels"
+            let hint = match &command.editor {
+                Editor::Label(SessionEdit::Rename) => {
+                    "Rename · Enter saves · Ctrl+U clears · Esc cancels".into()
                 }
-                None => "start NAME · start-with PROFILE NAME · resume · stop · Esc cancels",
+                Editor::Label(SessionEdit::Group) => {
+                    "Group · Enter saves · Ctrl+U clears · Empty ungroups · Esc cancels".into()
+                }
+                Editor::Command => {
+                    "start NAME · start-with PROFILE NAME · resume · stop · Esc cancels".into()
+                }
+                Editor::Workspace => {
+                    "Workspace path · blank uses launch directory · Enter continues · Esc cancels"
+                        .into()
+                }
+                Editor::Start(workspace) => format!(
+                    "Session name · Enter starts · Esc cancels · {}",
+                    safe_inline(&workspace.to_string_lossy())
+                ),
             };
             let widget = Paragraph::new(vec![Line::from(hint), command.line(input.width)]);
             frame.render_widget(widget, input);
@@ -628,6 +669,28 @@ fn split_word(text: &str) -> (&str, &str) {
         .map_or((text, ""), |(word, rest)| (word, rest.trim_start()))
 }
 
+fn resolve_workspace(base: &Path, input: &str) -> Result<PathBuf> {
+    let path = if input == "~" || input.starts_with("~/") {
+        home_dir()
+            .context("home directory is not set")?
+            .join(input.get(2..).unwrap_or_default().trim_start_matches('/'))
+    } else {
+        base.join(input)
+    };
+    let directory = path
+        .canonicalize()
+        .with_context(|| format!("cannot open workspace directory {}", path.display()))?;
+    ensure!(directory.is_dir(), "workspace must be a directory");
+    Ok(find_workspace(&directory))
+}
+
+enum Editor {
+    Command,
+    Label(SessionEdit),
+    Workspace,
+    Start(PathBuf),
+}
+
 #[derive(Clone, Copy)]
 enum SessionEdit {
     Rename,
@@ -637,7 +700,7 @@ enum SessionEdit {
 impl SessionEdit {
     fn request(self, command: &CommandLine) -> Result<Request> {
         let id = command.target()?;
-        let text: String = command.text.iter().collect();
+        let text = command.value();
         let value = text.trim();
         match self {
             Self::Rename => {
@@ -666,18 +729,22 @@ struct CommandLine {
     text: Vec<char>,
     cursor: usize,
     target: Option<String>,
-    session_edit: Option<SessionEdit>,
+    editor: Editor,
 }
 
 impl CommandLine {
-    fn new(initial: &str, target: Option<String>, session_edit: Option<SessionEdit>) -> Self {
+    fn new(initial: &str, target: Option<String>, editor: Editor) -> Self {
         let text: Vec<char> = initial.chars().collect();
         Self {
             cursor: text.len(),
             text,
             target,
-            session_edit,
+            editor,
         }
+    }
+
+    fn value(&self) -> String {
+        self.text.iter().collect()
     }
 
     fn target(&self) -> Result<String> {
@@ -799,9 +866,12 @@ fn wrap_lines<'a>(lines: impl IntoIterator<Item = &'a str>, width: usize) -> Vec
 #[cfg(test)]
 mod tests {
     use super::{
-        CommandLine, Intent, Phase, Request, Row, SidebarEntry, Spec, Switcher, wrap_lines,
+        CommandLine, Editor, Intent, Phase, Request, Row, SidebarEntry, Spec, Switcher,
+        resolve_workspace, wrap_lines,
     };
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    use std::fs::create_dir;
+    use tempfile::tempdir;
 
     fn row(id: &str, project: Option<&str>, workspace: &str, name: &str, phase: Phase) -> Row {
         Row {
@@ -910,12 +980,46 @@ mod tests {
         let repeat =
             KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
         assert_eq!(switcher.key(repeat), Intent::Stay);
-        press(&mut switcher, KeyCode::Char('n'));
-        let command = switcher.command.as_ref().unwrap();
-        assert_eq!(command.text.iter().collect::<String>(), "start ");
+        press(&mut switcher, KeyCode::Char('/'));
         assert_eq!(press(&mut switcher, KeyCode::Enter), Intent::Submit);
         press(&mut switcher, KeyCode::Esc);
         assert_eq!(press(&mut switcher, KeyCode::Enter), Intent::Open);
+    }
+
+    #[test]
+    fn new_session_accepts_a_different_workspace_before_asking_for_its_name() {
+        let dir = tempdir().unwrap();
+        let base = dir.path().join("launch");
+        let project = dir.path().join("other repo");
+        create_dir(&base).unwrap();
+        create_dir(&project).unwrap();
+        assert_eq!(
+            resolve_workspace(&base, "").unwrap(),
+            base.canonicalize().unwrap()
+        );
+        assert_eq!(
+            resolve_workspace(&base, project.to_str().unwrap()).unwrap(),
+            project.canonicalize().unwrap()
+        );
+        let mut switcher = Switcher::default();
+        press(&mut switcher, KeyCode::Char('n'));
+        switcher.command.as_mut().unwrap().paste("missing");
+        assert_eq!(
+            press(&mut switcher, KeyCode::Enter),
+            Intent::ChooseWorkspace
+        );
+        assert!(switcher.choose_workspace(&base).is_err());
+        assert_eq!(switcher.command.as_ref().unwrap().value(), "missing");
+        switcher.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        switcher.command.as_mut().unwrap().paste("../other repo");
+        switcher.choose_workspace(&base).unwrap();
+        assert!(matches!(
+            &switcher.command.as_ref().unwrap().editor,
+            Editor::Start(path) if *path == project.canonicalize().unwrap()
+        ));
+        assert_eq!(press(&mut switcher, KeyCode::Enter), Intent::Submit);
+        press(&mut switcher, KeyCode::Esc);
+        assert!(switcher.command.is_none());
     }
 
     #[test]
@@ -962,7 +1066,9 @@ mod tests {
         assert_eq!(switcher.selected.as_deref(), Some("second"));
         switcher.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         let command = switcher.command.as_mut().unwrap();
-        let edit = command.session_edit.unwrap();
+        let Editor::Label(edit) = command.editor else {
+            panic!("expected a label editor");
+        };
         assert!(edit.request(command).is_err());
         command.paste(" new name ");
         assert_eq!(press(&mut switcher, KeyCode::Enter), Intent::Submit);
@@ -982,7 +1088,9 @@ mod tests {
         switcher.update_rows(vec![row("one", Some("demo"), "/a", "one", Phase::Idle)]);
         assert_eq!(press(&mut switcher, KeyCode::Char('g')), Intent::Stay);
         let command = switcher.command.as_ref().unwrap();
-        let edit = command.session_edit.unwrap();
+        let Editor::Label(edit) = command.editor else {
+            panic!("expected a label editor");
+        };
         assert_eq!(command.text.iter().collect::<String>(), "demo");
         switcher.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         assert_eq!(press(&mut switcher, KeyCode::Enter), Intent::Submit);
@@ -1006,7 +1114,7 @@ mod tests {
 
     #[test]
     fn pasted_command_stays_on_one_line_and_is_editable() {
-        let mut command = CommandLine::new("az", None, None);
+        let mut command = CommandLine::new("az", None, Editor::Command);
         command.key(KeyCode::Left);
         command.paste("é\n界\x1b");
         command.key(KeyCode::Backspace);
