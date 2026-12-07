@@ -105,5 +105,9 @@ name = "saddle_check"
 crate-type = ["cdylib"]
 
 [[example]]
+name = "turn_status"
+crate-type = ["cdylib"]
+
+[[example]]
 name = "decide"
 crate-type = ["cdylib"]

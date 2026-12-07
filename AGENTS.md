@@ -93,7 +93,7 @@ evidence and questions. It requires delegated `model-invoke` authority and does 
 chat model or act on the answers.
 
 The ordinary tool names are `read`, `write`, `edit`, `patch`, `ls`, `find`, `grep`, `bash`, `run_binary`, `tasks`,
-`fetch`, `websearch`, `agent`, `swarm`, `decide`, `session_query`, `config_help`, `plugin_help`, `saddle_check`, `ask` and `goal` (`tools::NAMES`); each runs a
+`fetch`, `websearch`, `agent`, `swarm`, `decide`, `session_query`, `config_help`, `plugin_help`, `saddle_check`, `turn_status`, `ask` and `goal` (`tools::NAMES`); each runs a
 shipped WASI component chosen by the protected `[standard-tools]` table, and the binary holds no native implementation of any
 of them (D146, D147). `config_help` is `docs/settings.md` compiled into a guest that imports only the
 budgets snapshot, so its entry delegates no scope: `config_help = []` (D171); `plugin_help` is
@@ -121,6 +121,9 @@ the host's rather than a component's is `tool_search`, which is MCP discovery an
 `saddle_check` reports the live session's local setup, grants and limits without the CLI check's
 terminal probes or authenticated usage request (D202). Its `saddle_check = []` entry delegates no
 operation scope, and only that shipped component can request the report.
+`turn_status = []` gives the calling agent elapsed turn time, estimated context use, and already
+observed provider quotas without making a provider request (D244). Call it with `{}` during a turn;
+an unavailable quota is `null`, and any reported quota includes its observation age.
 `agent` and `swarm` start and address **live workers** through the typed `saddle:host/workers`
 service (D195), available only to those shipped components and decided as the agent's
 `model-invoke`: ctrl+b in the TUI opens a page with the sessions in a list on the left and the

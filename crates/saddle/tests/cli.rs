@@ -344,6 +344,14 @@ fn plugin_help_answers_from_the_guide_compiled_into_its_guest() {
 }
 
 #[test]
+fn turn_status_refuses_outside_an_active_agent_turn() {
+    let env = ready();
+    let (ok, text) = env.tool("turn_status", json!({}));
+    assert!(!ok && text.contains("no active agent turn"), "{text}");
+    assert!(env.audit().contains(r#""operation":"turn-status""#));
+}
+
+#[test]
 fn saddle_check_reports_the_active_policy_without_reading_out_protected_values() {
     let env = ready();
     env.edit_agent(|agent| {

@@ -17,6 +17,7 @@ use crate::search_transport::CachedSearch;
 use crate::skills;
 use crate::skills::Skill;
 use crate::standard::Profiles;
+use crate::turn_status::TurnStatus;
 use saddle_cap::policy;
 use saddle_cap::roots;
 use saddle_limits::Budgets;
@@ -688,6 +689,7 @@ pub fn provider_for(paths: &Paths, name: &str, model: Option<&str>) -> Result<pr
 
 pub struct Session {
     pub extensions: ExtensionState,
+    pub(crate) turn_status: Option<TurnStatus>,
     pub plugin_events: EventQueue,
     pub tasks: Tasks,
     pub file_roots: BTreeMap<RootName, Dir>,
@@ -782,6 +784,7 @@ impl Session {
         launch_baselines.enroll(&setup.launch_profiles);
         let mut session = Self {
             extensions: Default::default(),
+            turn_status: None,
             plugin_events: Default::default(),
             tasks: Tasks::default(),
             file_roots,
@@ -842,6 +845,7 @@ impl Session {
         let file_roots = setup.open_file_roots()?;
         let mut session = Self {
             extensions: Default::default(),
+            turn_status: None,
             plugin_events: Default::default(),
             tasks: Tasks::default(),
             file_roots,

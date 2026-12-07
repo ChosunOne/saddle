@@ -28,7 +28,7 @@ use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::TryRecvError;
 use std::thread::{self, Builder};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::Builder as TempBuilder;
 
 use anyhow::{Context, Result, anyhow};
@@ -56,6 +56,7 @@ use crate::provider::{
 use crate::session::Session;
 use crate::store::{self, Request as StoreRequest, RequestKind, Store};
 use crate::tools::{self, ToolOutput};
+use crate::turn_status::TurnStatus;
 use saddle_limits as budgets;
 use saddle_wit::harness::exports::saddle::plugin::observer::Kind as HarnessKind;
 
@@ -109,6 +110,32 @@ impl Sink for TaskSink {
     }
 }
 
+struct QuotaSink<'a> {
+    ui: &'a mut dyn Ui,
+    status: Option<&'a mut TurnStatus>,
+}
+
+impl Sink for QuotaSink<'_> {
+    fn text(&mut self, text: &str) {
+        self.ui.text(text);
+    }
+    fn reasoning(&mut self, text: &str) {
+        self.ui.reasoning(text);
+    }
+    fn note(&mut self, text: &str) {
+        self.ui.note(text);
+    }
+    fn quota(&mut self, quota: &Quota) {
+        if let Some(status) = self.status.as_deref_mut() {
+            status.observe_quota(quota);
+        }
+        self.ui.quota(quota);
+    }
+    fn cancelled(&self) -> bool {
+        self.ui.cancelled()
+    }
+}
+
 fn complete_servicing_tasks(
     provider: &Provider,
     conversation: &Conversation<'_>,
@@ -116,7 +143,13 @@ fn complete_servicing_tasks(
     sink: &mut dyn Ui,
 ) -> Result<Reply> {
     if !session.tasks.active() {
-        return provider.complete(conversation, sink);
+        return provider.complete(
+            conversation,
+            &mut QuotaSink {
+                ui: sink,
+                status: session.turn_status.as_mut(),
+            },
+        );
     }
     thread::scope(|scope| {
         let (events, pending) = mpsc::sync_channel(64);
@@ -159,7 +192,11 @@ fn complete_servicing_tasks(
                 Ok(TaskStream::Text(text)) => sink.text(&text),
                 Ok(TaskStream::Reasoning(text)) => sink.reasoning(&text),
                 Ok(TaskStream::Note(text)) => sink.note(&text),
-                Ok(TaskStream::Quota(quota)) => sink.quota(&quota),
+                Ok(TaskStream::Quota(quota)) => QuotaSink {
+                    ui: sink,
+                    status: session.turn_status.as_mut(),
+                }
+                .quota(&quota),
                 Ok(TaskStream::Done(result)) => return fatal.map_or(result, Err),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
@@ -275,7 +312,8 @@ pub enum End {
     Cancelled,
 }
 
-pub const REPEATS: usize = 3;
+pub const REPEATS: usize = 5;
+const WARN_REPEATS: usize = 3;
 
 #[derive(Debug, Default)]
 struct LoopGuard {
@@ -380,6 +418,7 @@ pub struct Agent {
     steering: Steer,
     shown_panels: Vec<PanelView>,
     context_tokens: u64,
+    observed_quota: Option<(Instant, Quota)>,
     measured: usize,
     pub turn_usage: Usage,
     pub cost: f64,
@@ -416,6 +455,7 @@ impl Agent {
             steering: Steer::default(),
             shown_panels: Vec::new(),
             context_tokens: 0,
+            observed_quota: None,
             measured: 0,
             turn_usage: Usage::default(),
             cost: 0.0,
@@ -1207,6 +1247,26 @@ impl Agent {
         }
     }
 
+    pub(crate) fn observe_account_quota(
+        &mut self,
+        name: &str,
+        model: &str,
+        at: Instant,
+        quota: Quota,
+    ) {
+        if self
+            .provider
+            .as_ref()
+            .is_some_and(|p| p.name == name && p.config.model == model)
+            && self
+                .observed_quota
+                .as_ref()
+                .is_none_or(|(previous, _)| *previous <= at)
+        {
+            self.observed_quota = Some((at, quota));
+        }
+    }
+
     pub fn set_provider(
         &mut self,
         session: &mut Session,
@@ -1217,6 +1277,7 @@ impl Agent {
         let name = provider.name.clone();
         session.search = provider.search_target();
         self.provider = Some(provider);
+        self.observed_quota = None;
         self.note_model(&name, &model, ui);
         self.log(session, json!({ "model": model }), "provider changed")
     }
@@ -1583,6 +1644,7 @@ impl Agent {
     ) -> Result<End> {
         session.conversation = self.saved.clone();
         self.worked = false;
+        let started = Instant::now();
         session
             .extensions
             .begin(&self.items, self.provider.as_ref().map(Provider::twin));
@@ -1594,6 +1656,12 @@ impl Agent {
                     .insert(fact.id, fact.provenance.principal);
             }
         }
+        session.turn_status = Some(TurnStatus {
+            started,
+            context_tokens: self.context_estimate(),
+            context_window: self.context_window(),
+            quota: self.observed_quota.clone(),
+        });
         let result = (|| {
             let end = self.turn_inner(session, prompt, ui)?;
             self.worked &= matches!(end, End::Answered);
@@ -1608,6 +1676,9 @@ impl Agent {
             Ok(end)
         })();
         session.extensions.active = false;
+        if let Some(status) = session.turn_status.take() {
+            self.observed_quota = status.quota;
+        }
         if result.is_err() {
             self.worked = false;
             session.extensions.pending.clear();
@@ -1894,6 +1965,12 @@ impl Agent {
                             };
                         }
                         self.worked = true;
+                        if call.name == "turn_status"
+                            && let Some(status) = &mut session.turn_status
+                        {
+                            status.context_tokens = self.context_estimate();
+                            status.context_window = self.context_window();
+                        }
                         let out =
                             self.with_goal_writer(session, |session| run_call(session, call, ui));
                         session.query_snapshot = None;
@@ -1946,6 +2023,17 @@ impl Agent {
                     seen
                 ));
                 return Ok(End::Repeating);
+            }
+            if guard.seen() >= WARN_REPEATS {
+                let warning = format!(
+                    "the same tool call or batch has returned the same answer {} times;                      the turn will stop at {REPEATS}. Try a different approach, or end the turn                      if you are waiting for a completion notice.",
+                    guard.seen(),
+                );
+                ui.note(&warning);
+                self.record(
+                    Item::User(format!("[saddle repeated tool warning] {warning}")),
+                    ui,
+                );
             }
         }
     }
@@ -3137,16 +3225,15 @@ mod tests {
     }
 
     #[test]
-    fn the_same_call_answered_the_same_way_three_times_is_a_loop() {
+    fn the_same_call_warns_twice_before_the_fifth_identical_answer_stops_it() {
         let mut guard = LoopGuard::default();
         let calls = [call("read", json!({"path": "src/x.rs"}))];
         let out = [ToolOutput::ok("fn x() {}")];
-        assert!(!guard.observe(&calls, &out), "one is not a loop");
-        assert!(!guard.observe(&calls, &out), "two is not either");
-        assert!(
-            guard.observe(&calls, &out),
-            "the third identical answer stops it"
-        );
+        for seen in 1..REPEATS {
+            assert!(!guard.observe(&calls, &out));
+            assert_eq!(guard.seen(), seen);
+        }
+        assert!(guard.observe(&calls, &out));
         assert_eq!(guard.seen(), REPEATS);
     }
 
@@ -3167,8 +3254,10 @@ mod tests {
         assert!(!guard.observe(&[call("ls", json!({"path": "src"}))], &out));
         assert!(!guard.observe(&[call("ls", json!({"path": "src"}))], &out));
         assert!(!guard.observe(&[call("ls", json!({"path": "docs"}))], &out));
-        assert!(!guard.observe(&[call("read", json!({"path": "docs"}))], &out));
-        assert!(!guard.observe(&[call("read", json!({"path": "docs"}))], &out));
+        for seen in 1..REPEATS {
+            assert!(!guard.observe(&[call("read", json!({"path": "docs"}))], &out));
+            assert_eq!(guard.seen(), seen);
+        }
         assert!(guard.observe(&[call("read", json!({"path": "docs"}))], &out));
     }
 
@@ -3190,8 +3279,9 @@ mod tests {
         ];
         let out = [ToolOutput::ok("a"), ToolOutput::ok("b")];
         let mut guard = LoopGuard::default();
-        assert!(!guard.observe(&batch, &out));
-        assert!(!guard.observe(&batch, &out));
+        for _ in 1..REPEATS {
+            assert!(!guard.observe(&batch, &out));
+        }
         assert!(guard.observe(&batch, &out));
         let mut guard = LoopGuard::default();
         guard.observe(&batch, &out);

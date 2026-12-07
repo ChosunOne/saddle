@@ -31,6 +31,7 @@ const NAMES: &[&str] = &[
     "ask",
     "goal",
     "saddle_check",
+    "turn_status",
     "decide",
 ];
 

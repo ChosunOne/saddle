@@ -28,5 +28,6 @@ world read-tool {
     import tool-result;
     import transcript-read;
     import tool-paths;
+    import turn-status;
     export saddle:plugin/tool@0.1.0;
 }

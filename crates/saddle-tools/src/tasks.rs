@@ -73,7 +73,12 @@ fn invoke_arguments(arguments: &str) -> Result<(String, bool), String> {
                 inspect_task(&id)?
             };
             let ok = task.running || succeeded(&task.output) || cancel;
-            Ok((format_task(&task), ok))
+            let mut text = format_task(&task);
+            if task.running && !cancel {
+                text.push_str("\nif wake is enabled (the default):");
+                text.push_str(WAKE_INSTRUCTIONS);
+            }
+            Ok((text, ok))
         }
     }
 }
@@ -98,7 +103,7 @@ impl Tool for Tasks {
                     "action": {
                         "type": "string",
                         "enum": ["status", "list", "cancel", "wait"],
-                        "description": "what to do; status, cancel and wait need task_id, list does not",
+                        "description": "status reads the result after the completion notice; do not poll a task with wake enabled. Do independent work or end your turn and let Saddle resume you. status, cancel and wait need task_id; list does not",
                     },
                     "task_id": {
                         "type": "string",

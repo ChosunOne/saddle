@@ -56,6 +56,7 @@ use saddle_wit::saddle::host::tool_paths::{
 };
 use saddle_wit::saddle::host::tool_result::{self, Host as ResultHost, ImageInfo};
 use saddle_wit::saddle::host::transcript_read::{self, Host as TranscriptHost};
+use saddle_wit::saddle::host::turn_status::{self, Host as TurnStatusHost};
 use saddle_wit::saddle::host::ui::{self, Host as UiHost};
 use saddle_wit::saddle::host::web_search::{self, Host as SearchHost, Snapshot as SearchSnapshot};
 use saddle_wit::saddle::host::workers::{self, Host as WorkerHost, Operation as WorkerOperation};
@@ -305,6 +306,9 @@ pub trait HostServices: Send + 'static {
     }
     fn check(&mut self, _invocation: &Invocation) -> anyhow::Result<Result<String, String>> {
         Ok(Err("host does not implement diagnostics".into()))
+    }
+    fn turn_status(&mut self, _invocation: &Invocation) -> anyhow::Result<Result<String, String>> {
+        Ok(Err("host does not implement turn status".into()))
     }
     fn apply_changes(
         &mut self,
@@ -679,6 +683,17 @@ impl<H: HostServices> DiagnosticsHost for State<H> {
             self.host_wait(
                 Duration::from_secs(budgets::host_wait_seconds() as u64),
                 |host, call, _| host.check(call),
+            )
+        })
+    }
+}
+
+impl<H: HostServices> TurnStatusHost for State<H> {
+    fn status(&mut self) -> Result<Result<String, String>, wasmtime::Error> {
+        trap_body(|| {
+            self.host_wait(
+                Duration::from_secs(budgets::host_wait_seconds() as u64),
+                |host, call, _| host.turn_status(call),
             )
         })
     }
@@ -1589,6 +1604,9 @@ fn bind_host<H: HostServices>(
         HostInterface::Goal => goal::add_to_linker::<_, HasSelf<_>>(linker, |state| state),
         HostInterface::Diagnostics => {
             diagnostics::add_to_linker::<_, HasSelf<_>>(linker, |state| state)
+        }
+        HostInterface::TurnStatus => {
+            turn_status::add_to_linker::<_, HasSelf<_>>(linker, |state| state)
         }
         HostInterface::Widgets => {
             widget_types::add_to_linker::<_, HasSelf<_>>(linker, |state| state)
@@ -2527,6 +2545,75 @@ mod tests {
             Ok(_) => panic!("component was accepted"),
             Err(e) => e.to_string(),
         }
+    }
+
+    #[test]
+    fn shipped_turn_status_uses_only_its_pinned_host_service() {
+        struct StatusHost;
+        impl HostServices for StatusHost {
+            fn read_file(
+                &mut self,
+                _: &Invocation,
+                _: Path,
+            ) -> anyhow::Result<Result<Vec<u8>, Failure>> {
+                panic!("turn_status must not read files");
+            }
+
+            fn turn_status(&mut self, call: &Invocation) -> anyhow::Result<Result<String, String>> {
+                assert_eq!(
+                    call.principal(),
+                    &Principal::Plugin(PluginId::new("standard-turn-status").unwrap())
+                );
+                Ok(Ok(r#"{"requests":1}"#.into()))
+            }
+        }
+
+        let artifact = saddle_standard::artifact("turn_status").unwrap();
+        let manifest = Manifest::parse(artifact.manifest).unwrap();
+        let (_dir, agent, plugin) = grants("[plugin.reader]\ntool={}\n");
+        let loader = Loader::new().unwrap();
+        let limits = Limits::default();
+        let why = refusal(loader.prepare::<StatusHost>(
+            &manifest,
+            &agent,
+            &plugin,
+            artifact.wasm,
+            limits.clone(),
+        ));
+        assert!(why.contains("pinned `standard-turn-status`"), "{why}");
+
+        let mut wrong_manifest = manifest.clone();
+        wrong_manifest.id = PluginId::new("standard-saddle-check").unwrap();
+        let why = refusal(unsafe {
+            loader.prepare_embedded::<StatusHost>(
+                &wrong_manifest,
+                &agent,
+                &plugin,
+                artifact.wasm,
+                artifact.native,
+                limits.clone(),
+            )
+        });
+        assert!(why.contains("pinned `standard-turn-status`"), "{why}");
+
+        let prepared = unsafe {
+            loader.prepare_embedded::<StatusHost>(
+                &manifest,
+                &agent,
+                &plugin,
+                artifact.wasm,
+                artifact.native,
+                limits,
+            )
+        }
+        .unwrap();
+        assert_eq!(
+            prepared.describe(StatusHost, cancelled()).unwrap().name,
+            "turn_status"
+        );
+        let out = prepared.invoke(StatusHost, "{}", cancelled()).unwrap();
+        assert!(!out.is_error);
+        assert_eq!(out.text, r#"{"requests":1}"#);
     }
 
     #[test]

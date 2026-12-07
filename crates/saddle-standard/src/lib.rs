@@ -35,4 +35,5 @@ plugin_help = []
 ask = []
 goal = []
 saddle_check = []
+turn_status = []
 "#;

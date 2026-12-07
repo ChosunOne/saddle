@@ -156,6 +156,11 @@ enum Event {
         deadline: Instant,
         answer: SyncSender<HostReply<String, String>>,
     },
+    TurnStatus {
+        who: Principal,
+        deadline: Instant,
+        answer: SyncSender<HostReply<String, String>>,
+    },
     Ask {
         who: Principal,
         question: Question,
@@ -411,6 +416,16 @@ impl HostServices for Host {
     fn check(&mut self, call: &Invocation) -> Result<Result<String, String>> {
         self.request_event(call, "plugin diagnostics request timed out", |answer| {
             Event::Check {
+                who: call.principal().clone(),
+                deadline: call.deadline(),
+                answer,
+            }
+        })
+    }
+
+    fn turn_status(&mut self, call: &Invocation) -> Result<Result<String, String>> {
+        self.request_event(call, "plugin turn status request timed out", |answer| {
+            Event::TurnStatus {
                 who: call.principal().clone(),
                 deadline: call.deadline(),
                 answer,
@@ -985,6 +1000,50 @@ fn execute_inner(
                     .map(|_| match why {
                         Some(why) => Err(why.to_owned()),
                         None => Ok(diagnostic_report(session)),
+                    })
+                    .map_err(Into::into);
+                respond(result, answer, &mut fatal, &cancelled);
+            }
+            Ok(Event::TurnStatus {
+                who,
+                deadline,
+                answer,
+            }) => {
+                let request = Request::Plain(Scope::Tool);
+                let decision = session.engine.decide(&who, &request);
+                let why = if !checking
+                    || !matches!(&who, Principal::Plugin(id) if id.as_str() == "standard-turn-status")
+                    || !session.setup.standard_tools.contains_key("turn_status")
+                {
+                    Some(
+                        "turn status is only available to the selected turn_status tool during invocation",
+                    )
+                } else if !decision.allow {
+                    Some(decision.explanation.as_str())
+                } else if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                    Some("turn status were cancelled or timed out")
+                } else if session.turn_status.is_none() {
+                    Some("no active agent turn")
+                } else {
+                    None
+                };
+                let result = session
+                    .audit
+                    .event(
+                        Kind::Decision,
+                        Some(&who),
+                        Some(Scope::Tool),
+                        Some(why.is_none()),
+                        json!({"call_id":call,"operation":"turn-status"}),
+                        why.unwrap_or("active turn status"),
+                    )
+                    .map(|_| match why {
+                        Some(why) => Err(why.to_owned()),
+                        None => session
+                            .turn_status
+                            .as_ref()
+                            .map(|status| status.report(Instant::now()).to_string())
+                            .ok_or_else(|| "no active agent turn".to_owned()),
                     })
                     .map_err(Into::into);
                 respond(result, answer, &mut fatal, &cancelled);

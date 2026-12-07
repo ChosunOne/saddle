@@ -37,6 +37,7 @@ pub use saddle::host::run_binary::{
 pub use saddle::host::tool_result::emit_diff;
 pub use saddle::host::tool_result::{ImageInfo, emit_image};
 pub use saddle::host::transcript_read::query as query_transcript;
+pub use saddle::host::turn_status;
 pub use saddle::host::web_search::{
     Snapshot as SearchSnapshot, last as last_search, search as search_web,
 };

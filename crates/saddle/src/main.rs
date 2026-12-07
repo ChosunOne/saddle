@@ -46,6 +46,7 @@ mod term;
 mod tools;
 mod transcript;
 mod tui;
+mod turn_status;
 
 use std::io::{BufRead, IsTerminal, Read, Write, stdin};
 use std::path::{Path, PathBuf};

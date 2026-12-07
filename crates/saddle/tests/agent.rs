@@ -1010,6 +1010,52 @@ fn a_pinned_goal_carries_the_work_into_a_follow_up_turn_and_finishes_it() {
     assert!(body.contains("the build is green"), "{body}");
 }
 
+#[test]
+fn turn_status_reports_time_context_and_provider_quota_in_a_live_turn() {
+    let api = Api::Openai;
+    let first = sse_response(&api.reply("Checking.", &[("status", "turn_status", json!({}))]));
+    let first = first.replacen("\r\n\r\n", "\r\nx-codex-primary-used-percent: 10\r\nx-codex-primary-window-minutes: 300\r\nx-codex-secondary-used-percent: 30\r\nx-codex-secondary-window-minutes: 10080\r\n\r\n", 1);
+    let (base, seen) = serve(vec![first, sse_response(&api.reply("Done.", &[]))]);
+    let env = Env::new(api, &base);
+    let out = env.saddle(&["run", "check turn status"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let seen = seen.lock().unwrap();
+    let report: Value = serde_json::from_str(result_text(&seen[1].body, "status")).unwrap();
+    assert!(report["elapsed_ms"].is_u64());
+    assert!(report["context"]["estimated_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(report["quota"]["windows"][0]["remaining_percent"], 90.0);
+    assert_eq!(report["quota"]["windows"][1]["label"], "weekly");
+    assert_eq!(report["quota"]["windows"][1]["remaining_percent"], 70.0);
+}
+
+#[test]
+fn repeating_a_tool_warns_the_model_on_three_and_four_and_stops_at_five() {
+    let api = Api::Openai;
+    let responses = (1..=5)
+        .map(|n| {
+            let id = format!("repeat-{n}");
+            sse_response(&api.reply("", &[(&id, "read", json!({"path":"absent.txt"}))]))
+        })
+        .collect();
+    let (base, seen) = serve(responses);
+    let env = Env::new(api, &base);
+    let out = env.saddle(&["run", "test repetition"]);
+    let log = text(&out.stderr);
+    assert!(log.contains("returned the same answer 3 times"), "{log}");
+    assert!(log.contains("returned the same answer 4 times"), "{log}");
+    assert!(log.contains("asked for the same call 5 times"), "{log}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 5);
+    for (request, count) in [(3, 3), (4, 4)] {
+        assert!(
+            seen[request]
+                .body
+                .to_string()
+                .contains(&format!("returned the same answer {count} times"))
+        );
+    }
+}
+
 fn tool_loop(api: Api) {
     let calls = [
         (

@@ -55,6 +55,11 @@ interface diagnostics {
     check: func() -> result<string, string>;
 }
 
+// The live turn report, available only to the pinned standard turn status tool.
+interface turn-status {
+    status: func() -> result<string, string>;
+}
+
 interface exec {
     // A deadline of zero means no deadline. Only `exec-tasks.start` honours it: a foreground
     // `run` clamps zero to one second, because a call must return to the turn.

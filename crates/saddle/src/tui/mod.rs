@@ -106,10 +106,19 @@ use settings::{Change, SettingsDialog, Values};
 use status::Template;
 
 pub(crate) enum Command {
-    Prompt { text: String, skill: Option<String> },
+    Prompt {
+        text: String,
+        skill: Option<String>,
+    },
     BackgroundTurn,
     Clear,
     SetProvider(Box<Provider>),
+    AccountQuota {
+        provider: String,
+        model: String,
+        at: Instant,
+        quota: Quota,
+    },
     SetMaxSteps(Option<usize>),
     SetWindow(u64),
     SetPrice(Price),
@@ -118,7 +127,10 @@ pub(crate) enum Command {
     SetCompaction(Settings),
     Resume(String),
     OpenTree,
-    Rewind { node: Option<i64>, summarize: bool },
+    Rewind {
+        node: Option<i64>,
+        summarize: bool,
+    },
     Clone,
     Name(Option<String>),
     SessionInfo,
@@ -131,7 +143,10 @@ pub(crate) enum Command {
     Profile(String),
     Delete(String),
     Effort(Effort),
-    Shell { command: String, share: bool },
+    Shell {
+        command: String,
+        share: bool,
+    },
     Compact(Option<String>),
     Quit,
 }
@@ -732,6 +747,12 @@ pub(crate) fn work(
                     let _ = events.send(AgentEvent::Note(format!("could not go back: {e:#}")));
                 }
             },
+            Command::AccountQuota {
+                provider,
+                model,
+                at,
+                quota,
+            } => agent.observe_account_quota(&provider, &model, at, quota),
             Command::SetProvider(provider) => {
                 if let Err(e) = agent.set_provider(&mut session, *provider, &mut ui) {
                     let msg = format!("{e:#}");
@@ -2443,12 +2464,19 @@ impl Controller {
         };
         let p = self.build_model(&name, Some(&app.header.model))?;
         let events = self.events.clone();
+        let commands = self.commands.clone();
         thread::Builder::new()
             .name("saddle-usage".into())
             .spawn(move || {
                 if let Ok(page) = p.usage(&url) {
                     let (quota, _spent) = provider::quota_from_page(&page);
                     if !quota.is_empty() {
+                        let _ = commands.send(Command::AccountQuota {
+                            provider: p.name.clone(),
+                            model: p.config.model.clone(),
+                            at: Instant::now(),
+                            quota: quota.clone(),
+                        });
                         let _ = events.send(AgentEvent::Quota(quota));
                     }
                 }

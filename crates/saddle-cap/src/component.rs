@@ -136,6 +136,7 @@ catalogue!(HostInterface {
     Ask => ("saddle:host/ask", Requirement::Scope(Scope::Tool), true),
     Goal => ("saddle:host/goal", Requirement::Scope(Scope::Tool), true),
     Diagnostics => ("saddle:host/diagnostics", Requirement::PinnedTool("standard-saddle-check"), true),
+    TurnStatus => ("saddle:host/turn-status", Requirement::PinnedTool("standard-turn-status"), true),
     Widgets => ("saddle:widgets/types", Requirement::Ambient, true),
     Ui => ("saddle:host/ui", Requirement::Scope(Scope::Ui), true),
     Persist => ("saddle:host/persist", Requirement::Scope(Scope::Persist), true),

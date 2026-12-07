@@ -5572,6 +5572,20 @@ Both transcript views use the same spinner glyphs and elapsed-time formatter. A 
 or named binary call carries its start time in the shared preview event, and its result freezes
 the timer at completion. Animation and elapsed time advance even when no new output arrives.
 
+**D244.** `turn_status` gives the calling agent a read-only JSON snapshot: monotonic elapsed
+milliseconds for this turn, a context estimate and window, and any already-observed provider
+quota with the observation age and known window percentages and resets. It reuses the agent's
+context estimate and does not poll the provider or treat unavailable figures as zero. The
+shipped `standard-turn-status` component owns the schema. Its pinned typed host import checks
+selection, tool authority, and an active turn, and audits the decision. `turn_status = []`
+delegates no operation scopes and cannot inspect a different session or read credentials.
+
+**D245.** The repeated-tool guard in D38 warns after the third and fourth identical consecutive
+call/result batches and stops after the fifth. Warnings reach both the person and the next
+model request. A changed call or result remains progress. The `tasks.status` action description
+and a running task’s status reiterate the launch guidance: do independent work or
+end the turn, and read the result after Saddle sends the completion notice rather than polling.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

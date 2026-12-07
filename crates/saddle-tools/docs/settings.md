@@ -502,6 +502,7 @@ tasks = ["exec"]          # a background task bash started: report, stop, wait (
 config_help = []          # the configuration reference: nothing to delegate
 plugin_help = []          # the plugin and tool guide: nothing to delegate (D204)
 saddle_check = []         # the live session diagnostics: nothing to delegate (D202)
+turn_status = []          # the calling agent’s turn metrics: nothing to delegate (D244)
 ask = []                  # a question to the person: nothing to delegate (D197)
 ```
 
@@ -516,6 +517,11 @@ instead of being answered.
 `saddle_check` reports the current session's roots, profile, effective agent scopes, tool selection,
 sandbox availability and limits. It does not read out protected config or grant reasons, use
 credentials or make provider requests. Existing tables must explicitly select the new tool.
+
+`turn_status` takes `{}` during an agent turn. It reports elapsed milliseconds, estimated context
+use and window size, and available provider quota with its observation age. A missing quota is
+`null`, not zero. The call never makes a provider request. Existing tables can select it with
+`turn_status = []`.
 
 A config written before this table existed does not run the shipped tools until the entries are
 added (`saddle tools --config` prints what to add).

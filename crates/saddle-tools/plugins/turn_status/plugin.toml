@@ -1,0 +1,4 @@
+id = "turn-status"
+version = "0.1.0"
+component = "turn_status.component.wasm"
+scopes = ["tool"]

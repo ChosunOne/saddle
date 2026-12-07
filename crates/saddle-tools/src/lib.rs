@@ -20,6 +20,8 @@ pub mod saddle_check;
 pub mod search;
 pub mod tasks;
 pub mod transcript;
+#[cfg(any(target_arch = "wasm32", test))]
+pub mod turn_status;
 pub mod websearch;
 pub use pagination::read_with;
 
