@@ -17,6 +17,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
+use std::fs::read_dir;
 use std::io::{IsTerminal, stdin, stdout};
 use std::mem::take;
 use std::path::{Path, PathBuf};
@@ -68,6 +69,7 @@ struct Switcher {
     scroll: usize,
     page_height: usize,
     command: Option<CommandLine>,
+    browser: Option<WorkspaceBrowser>,
     status: String,
     connection_error: Option<String>,
 }
@@ -79,6 +81,7 @@ enum Intent {
     Refresh,
     Preview,
     Open,
+    BrowseWorkspaces,
     ChooseWorkspace,
     Submit,
 }
@@ -147,14 +150,22 @@ impl Switcher {
                         Ok(id) => return Ok(Some(id)),
                         Err(error) => self.status = format!("{error:#}"),
                     },
+                    Intent::BrowseWorkspaces => {
+                        self.status.clear();
+                        match WorkspaceBrowser::open(workspace.to_path_buf()) {
+                            Ok(browser) => self.browser = Some(browser),
+                            Err(error) => self.status = format!("{error:#}"),
+                        }
+                    }
                     Intent::ChooseWorkspace => {
-                        if let Err(error) = self.choose_workspace(workspace) {
+                        if let Err(error) = self.choose_workspace() {
                             self.status = format!("{error:#}");
                         }
                     }
                     Intent::Submit => match self.submit(paths, workspace) {
                         Ok(()) => {
                             self.command = None;
+                            self.browser = None;
                             self.refresh(paths);
                             refreshed = Instant::now();
                         }
@@ -306,6 +317,9 @@ impl Switcher {
             }
             return Intent::Stay;
         }
+        if self.browser.is_some() {
+            return self.browser_key(key);
+        }
         match key.code {
             KeyCode::Char('q') => return Intent::Quit,
             KeyCode::Enter if key.kind == KeyEventKind::Press && self.selected.is_some() => {
@@ -329,7 +343,9 @@ impl Switcher {
                 self.keep_selection();
                 return Intent::Refresh;
             }
-            KeyCode::Char('n') if key.kind == KeyEventKind::Press => self.edit(Editor::Workspace),
+            KeyCode::Char('n') if key.kind == KeyEventKind::Press => {
+                return Intent::BrowseWorkspaces;
+            }
             KeyCode::Char('/') if key.kind == KeyEventKind::Press => self.edit(Editor::Command),
             KeyCode::Char('r') if key.kind == KeyEventKind::Press => {
                 self.edit_session(SessionEdit::Rename);
@@ -347,9 +363,52 @@ impl Switcher {
         self.status.clear();
     }
 
-    fn choose_workspace(&mut self, base: &Path) -> Result<()> {
-        let command = self.command.as_ref().context("enter a workspace first")?;
-        let workspace = resolve_workspace(base, command.value().trim())?;
+    fn browser_key(&mut self, key: KeyEvent) -> Intent {
+        let Some(browser) = &mut self.browser else {
+            return Intent::Stay;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.browser = None;
+                self.status.clear();
+                return Intent::Stay;
+            }
+            KeyCode::Char('p') if key.kind == KeyEventKind::Press => {
+                self.edit(Editor::Workspace);
+                return Intent::Stay;
+            }
+            KeyCode::Enter if key.kind == KeyEventKind::Press => return Intent::ChooseWorkspace,
+            KeyCode::Up => browser.selected = browser.selected.saturating_sub(1),
+            KeyCode::Down => browser.selected = (browser.selected + 1).min(browser.children.len()),
+            KeyCode::Home => browser.selected = 0,
+            KeyCode::End => browser.selected = browser.children.len(),
+            KeyCode::Left | KeyCode::Backspace => {
+                self.status = browser
+                    .parent()
+                    .err()
+                    .map_or_else(String::new, |e| format!("{e:#}"));
+            }
+            KeyCode::Right => {
+                self.status = browser
+                    .descend()
+                    .err()
+                    .map_or_else(String::new, |e| format!("{e:#}"));
+            }
+            _ => return Intent::Stay,
+        }
+        Intent::Stay
+    }
+
+    fn choose_workspace(&mut self) -> Result<()> {
+        let browser = self
+            .browser
+            .as_ref()
+            .context("open the workspace browser first")?;
+        let workspace = if let Some(command) = &self.command {
+            resolve_workspace(&browser.directory, command.value().trim())?
+        } else {
+            resolve_workspace(browser.selected_path(), "")?
+        };
         self.edit(Editor::Start(workspace));
         Ok(())
     }
@@ -479,8 +538,12 @@ impl Switcher {
         let sidebar = main.width.saturating_div(3).min(38);
         let [sessions, body] =
             Layout::horizontal([Constraint::Length(sidebar), Constraint::Min(1)]).areas(main);
-        self.draw_sessions(frame, sessions);
-        self.draw_body(frame, body);
+        if let Some(browser) = &self.browser {
+            browser.draw(frame, main);
+        } else {
+            self.draw_sessions(frame, sessions);
+            self.draw_body(frame, body);
+        }
 
         if let Some(command) = &self.command {
             let hint = match &command.editor {
@@ -494,16 +557,21 @@ impl Switcher {
                     "start NAME · start-with PROFILE NAME · resume · stop · Esc cancels".into()
                 }
                 Editor::Workspace => {
-                    "Workspace path · blank uses launch directory · Enter continues · Esc cancels"
+                    "Workspace path · relative to browsed directory · Enter selects · Esc back"
                         .into()
                 }
                 Editor::Start(workspace) => format!(
-                    "Session name · Enter starts · Esc cancels · {}",
+                    "Session name · Enter starts · Esc back · {}",
                     safe_inline(&workspace.to_string_lossy())
                 ),
             };
             let widget = Paragraph::new(vec![Line::from(hint), command.line(input.width)]);
             frame.render_widget(widget, input);
+        } else if self.browser.is_some() {
+            frame.render_widget(
+                Paragraph::new("↑↓ select · → descend · ← or Backspace parent · Enter use selected directory\nHome select current · p type path · Esc cancel"),
+                input,
+            );
         } else {
             let hints = "↑↓ switch · Enter open · r rename · g group · i inbox · n start · / cmd · q quit\nPgUp/PgDn scroll preview · Home/End top/bottom · Ctrl+] back from session";
             frame.render_widget(Paragraph::new(hints), input);
@@ -667,6 +735,103 @@ fn resume(paths: &Paths, id: String) -> Result<String> {
 fn split_word(text: &str) -> (&str, &str) {
     text.split_once(char::is_whitespace)
         .map_or((text, ""), |(word, rest)| (word, rest.trim_start()))
+}
+
+struct WorkspaceBrowser {
+    directory: PathBuf,
+    children: Vec<PathBuf>,
+    selected: usize,
+}
+
+impl WorkspaceBrowser {
+    fn open(directory: PathBuf) -> Result<Self> {
+        let mut children = Vec::new();
+        for entry in read_dir(&directory)
+            .with_context(|| format!("cannot list directory {}", directory.display()))?
+        {
+            let Ok(entry) = entry else { continue };
+            if entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_dir() || (kind.is_symlink() && entry.path().is_dir()))
+            {
+                children.push(entry.path());
+            }
+        }
+        children.sort_unstable();
+        Ok(Self {
+            directory,
+            children,
+            selected: 0,
+        })
+    }
+
+    fn selected_path(&self) -> &Path {
+        self.selected
+            .checked_sub(1)
+            .and_then(|at| self.children.get(at))
+            .map_or(self.directory.as_path(), PathBuf::as_path)
+    }
+
+    fn descend(&mut self) -> Result<()> {
+        if self.selected != 0 {
+            *self = Self::open(self.selected_path().to_path_buf())?;
+        }
+        Ok(())
+    }
+
+    fn parent(&mut self) -> Result<()> {
+        if let Some(parent) = self.directory.parent() {
+            let mut browser = Self::open(parent.to_path_buf())?;
+            if let Ok(at) = browser.children.binary_search(&self.directory) {
+                browser.selected = at + 1;
+            }
+            *self = browser;
+        }
+        Ok(())
+    }
+
+    fn draw(&self, frame: &mut Frame<'_>, area: Rect) {
+        let title = format!(
+            "Workspace · {}",
+            safe_inline(&self.directory.to_string_lossy())
+        );
+        let block = Block::bordered().title(title);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let height = usize::from(inner.height);
+        let start = self
+            .selected
+            .saturating_sub(height / 2)
+            .min((self.children.len() + 1).saturating_sub(height));
+        let lines: Vec<_> = (start..)
+            .take(height)
+            .take_while(|at| *at <= self.children.len())
+            .map(|at| {
+                let label = if at == 0 {
+                    ".  (current directory)".into()
+                } else {
+                    format!(
+                        "{}/",
+                        safe_inline(
+                            &self.children[at - 1]
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                        )
+                    )
+                };
+                if at == self.selected {
+                    Line::styled(
+                        format!("> {label}"),
+                        Style::default().add_modifier(Modifier::REVERSED),
+                    )
+                } else {
+                    Line::from(format!("  {label}"))
+                }
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
 }
 
 fn resolve_workspace(base: &Path, input: &str) -> Result<PathBuf> {
@@ -867,10 +1032,10 @@ fn wrap_lines<'a>(lines: impl IntoIterator<Item = &'a str>, width: usize) -> Vec
 mod tests {
     use super::{
         CommandLine, Editor, Intent, Phase, Request, Row, SidebarEntry, Spec, Switcher,
-        resolve_workspace, wrap_lines,
+        WorkspaceBrowser, resolve_workspace, wrap_lines,
     };
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-    use std::fs::create_dir;
+    use std::fs::{create_dir, write};
     use tempfile::tempdir;
 
     fn row(id: &str, project: Option<&str>, workspace: &str, name: &str, phase: Phase) -> Row {
@@ -987,6 +1152,56 @@ mod tests {
     }
 
     #[test]
+    fn workspace_browser_defaults_to_here_and_navigates_to_a_sibling() {
+        let parent = tempdir().unwrap();
+        let parent = parent.path().canonicalize().unwrap();
+        let current = parent.join("a-current");
+        let sibling = parent.join("b-sibling");
+        let child = sibling.join("child");
+        create_dir(&current).unwrap();
+        create_dir(&sibling).unwrap();
+        create_dir(&child).unwrap();
+        write(parent.join("not a directory"), "").unwrap();
+
+        let mut switcher = Switcher {
+            browser: Some(WorkspaceBrowser::open(current.clone()).unwrap()),
+            ..Switcher::default()
+        };
+        assert_eq!(
+            press(&mut switcher, KeyCode::Enter),
+            Intent::ChooseWorkspace
+        );
+        switcher.choose_workspace().unwrap();
+        assert!(matches!(
+            &switcher.command.as_ref().unwrap().editor,
+            Editor::Start(path) if *path == current
+        ));
+
+        press(&mut switcher, KeyCode::Esc);
+        press(&mut switcher, KeyCode::Left);
+        let browser = switcher.browser.as_ref().unwrap();
+        assert_eq!(browser.directory, parent);
+        assert_eq!(browser.selected_path(), current);
+        assert_eq!(browser.children.len(), 2);
+        press(&mut switcher, KeyCode::Down);
+        press(&mut switcher, KeyCode::Right);
+        assert_eq!(switcher.browser.as_ref().unwrap().selected_path(), sibling);
+        press(&mut switcher, KeyCode::Down);
+        assert_eq!(
+            press(&mut switcher, KeyCode::Enter),
+            Intent::ChooseWorkspace
+        );
+        switcher.choose_workspace().unwrap();
+        assert!(matches!(
+            &switcher.command.as_ref().unwrap().editor,
+            Editor::Start(path) if *path == child
+        ));
+        press(&mut switcher, KeyCode::Esc);
+        press(&mut switcher, KeyCode::Esc);
+        assert!(switcher.browser.is_none());
+    }
+
+    #[test]
     fn new_session_accepts_a_different_workspace_before_asking_for_its_name() {
         let dir = tempdir().unwrap();
         let base = dir.path().join("launch");
@@ -1002,17 +1217,22 @@ mod tests {
             project.canonicalize().unwrap()
         );
         let mut switcher = Switcher::default();
-        press(&mut switcher, KeyCode::Char('n'));
+        assert_eq!(
+            press(&mut switcher, KeyCode::Char('n')),
+            Intent::BrowseWorkspaces
+        );
+        switcher.browser = Some(WorkspaceBrowser::open(base.clone()).unwrap());
+        press(&mut switcher, KeyCode::Char('p'));
         switcher.command.as_mut().unwrap().paste("missing");
         assert_eq!(
             press(&mut switcher, KeyCode::Enter),
             Intent::ChooseWorkspace
         );
-        assert!(switcher.choose_workspace(&base).is_err());
+        assert!(switcher.choose_workspace().is_err());
         assert_eq!(switcher.command.as_ref().unwrap().value(), "missing");
         switcher.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         switcher.command.as_mut().unwrap().paste("../other repo");
-        switcher.choose_workspace(&base).unwrap();
+        switcher.choose_workspace().unwrap();
         assert!(matches!(
             &switcher.command.as_ref().unwrap().editor,
             Editor::Start(path) if *path == project.canonicalize().unwrap()

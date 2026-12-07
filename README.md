@@ -52,9 +52,10 @@ typing it (`net api.example.com`, `root scratch`, `exec`, …). `--grant`/`--rev
 ## Manage parallel sessions (experimental)
 
 After configuring a default provider and signing in, open `saddle manage` from any terminal.
-Press `n`, enter a workspace path, then name the new session. Leave the path blank to use
-the launch directory. Absolute paths, `~/…`, and paths relative to the launch directory work,
-including paths with spaces. You can also start sessions from the CLI:
+Press `n` to browse for a workspace, starting with the launch directory selected. Use **↑/↓**
+to highlight a directory, **→** to go into it, **←** to go to the parent, and **Enter** to use
+the highlighted directory and name the session. Press `p` if you'd rather type a path.
+You can also start sessions from the CLI:
 
 ```sh
 saddle -C ~/src/api manage start "Login fixes" --project Platform

@@ -5541,6 +5541,12 @@ A blank path uses the launch directory; relative paths use that directory as the
 name. It submits the ordinary manager start request; the runner still enforces the destination
 workspace's own policy and sensitive-directory checks.
 
+**D239.** The switcher's workspace browser replaces D238's path-first prompt. It starts in the
+launch directory, with that directory selected. Up and Down highlight a directory, Right descends,
+Left goes to the parent, and Enter chooses the highlighted directory before naming the session.
+`p` still allows typing a path, relative to the browsed directory. Browsing only lists local
+directories for the person; it does not start sessions or change the destination's policy.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |
