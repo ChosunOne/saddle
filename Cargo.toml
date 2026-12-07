@@ -79,10 +79,7 @@ url = "2"
 tungstenite = { version = "0.30", features = ["url", "rustls-tls-webpki-roots"] }
 ratatui = "0.30"
 pulldown-cmark = { version = "0.13", default-features = false }
-# Mathematics in the transcript (D165): Typst typesets the formula, and the picture goes to the
-# terminal's graphics protocol at one image pixel per screen pixel. `typst-assets` is the bundled
-# New Computer Modern family, so no system font is needed and the same formula looks the same
-# everywhere.
+latex-rust = { version = "3.0.3", features = ["png"] }
 typst = "0.15"
 typst-layout = "0.15"
 typst-render = "0.15"

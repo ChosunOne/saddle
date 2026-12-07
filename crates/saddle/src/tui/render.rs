@@ -1678,7 +1678,6 @@ fn resolve_formulas(entry: usize, lines: &mut [Line<'static>], formulas: Vec<For
                 (row, Some(column as u16))
             } else {
                 *line = Line::default();
-                row += 1;
                 (row, None)
             };
             pictures.push(At {
@@ -6242,10 +6241,16 @@ mod tests {
         let (lines, at) = transcript_with_images(&mut app, 80, false);
         assert_eq!(at.len(), 1, "one formula, one picture");
         let At { line, picture, .. } = &at[0];
-        assert_eq!(plain(&lines[*line]), "");
         let Picture { image, cells } = picture;
         assert!(cells.scaled, "a formula is always drawn in a cell box");
-        assert_eq!(cells.rows, 3, "a fraction is three rows tall: {cells:?}");
+        assert!(cells.rows > 1, "a display fraction takes multiple rows");
+        let end = *line + usize::from(cells.rows);
+        assert!(
+            lines[*line..end]
+                .iter()
+                .all(|row| plain(row).trim().is_empty())
+        );
+        assert!(lines[end..].iter().any(|row| plain(row).contains("holds")));
         assert!(
             image.height > cells.rows as u32 * image::cell_px().1,
             "the raster is finer than the box: {:?}",

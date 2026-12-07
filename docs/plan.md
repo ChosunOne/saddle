@@ -5593,6 +5593,14 @@ blocks. Missing windows do not erase previously reported windows. The existing a
 lookup is a fallback at session start and turn end; a lookup started before a newer model
 observation cannot overwrite it. No extra provider requests are made for stream events.
 
+**D247.** Ordinary `$…$` and `$$…$$` math goes straight to the in-process LaTeX-Rust math
+parser, layout engine and rasterizer, with its bundled STIX Two Math font. Explicit `typst-math`
+fences still use the existing Typst engine. This supersedes D165's translation and command
+mapping, not its terminal placement, original-source fallback or copying rules (D166). The two
+engines share the terminal picture path and the cache, keyed by notation, but never interpret
+one another's input. LaTeX input length, parser nesting and picture size are bounded; this is a
+math renderer, not a TeX document process, and it does not open files or run shell commands.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |
