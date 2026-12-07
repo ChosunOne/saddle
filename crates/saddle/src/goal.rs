@@ -13,8 +13,6 @@ use std::mem::take;
 
 pub use saddle_wit::saddle::host::goal::{State, Step};
 
-pub const DEFAULT_FOLLOW_UPS: u32 = 8;
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalStep {
     pub text: String,
@@ -34,20 +32,22 @@ pub struct Goal {
     #[serde(default)]
     pub summary: String,
     #[serde(default)]
+    pub blocked: Option<String>,
+    #[serde(default)]
     pub follow_ups: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     pub enabled: bool,
-    pub follow_ups: u32,
+    pub follow_ups: Option<u32>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             enabled: true,
-            follow_ups: DEFAULT_FOLLOW_UPS,
+            follow_ups: None,
         }
     }
 }
@@ -56,8 +56,20 @@ impl Settings {
     pub fn from_config(config: &GoalConfig) -> Self {
         Self {
             enabled: config.enabled.unwrap_or(true),
-            follow_ups: config.follow_ups.unwrap_or(DEFAULT_FOLLOW_UPS),
+            follow_ups: config.follow_ups,
         }
+    }
+
+    pub fn continues(&self) -> bool {
+        self.enabled && self.follow_ups.is_none_or(|turns| turns > 0)
+    }
+
+    pub fn allows(&self, taken: u32) -> bool {
+        self.enabled && self.follow_ups.is_none_or(|turns| taken < turns)
+    }
+
+    pub fn left(&self, taken: u32) -> Option<u32> {
+        self.follow_ups.map(|turns| turns.saturating_sub(taken))
     }
 }
 
@@ -68,12 +80,13 @@ impl Goal {
             steps: Vec::new(),
             finished: false,
             summary: String::new(),
+            blocked: None,
             follow_ups: 0,
         }
     }
 
     pub fn open(&self) -> bool {
-        !self.finished
+        !self.finished && self.blocked.is_none()
     }
 
     pub fn done(&self) -> usize {
@@ -94,6 +107,7 @@ impl Goal {
                 .collect(),
             finished: self.finished,
             summary: self.summary.clone(),
+            blocked: self.blocked.clone(),
         }
     }
 
@@ -104,12 +118,23 @@ impl Goal {
                     .into(),
             );
         }
+        if self.blocked.is_some() {
+            return Err(
+                "the objective is already reported blocked; only the person can set another goal, \
+                 and their next message opens this one again"
+                    .into(),
+            );
+        }
         match update {
             GoalUpdate::Plan(steps) => self.replan(steps),
             GoalUpdate::Done { step, note } => self.complete(*step, note),
             GoalUpdate::Finish(summary) => {
                 self.finished = true;
                 self.summary = summary.trim().to_owned();
+                Ok(())
+            }
+            GoalUpdate::Blocked(reason) => {
+                self.blocked = Some(reason.trim().to_owned());
                 Ok(())
             }
         }
@@ -178,25 +203,29 @@ impl Goal {
         } else {
             let left = self.steps.len() - self.done();
             text.push_str(&format!(
-                " {left} step{} left. If nothing that you can do remains, say what blocks you in \
-                 your reply and the loop stops.",
+                " {left} step{} left.",
                 if left == 1 { "" } else { "s" }
             ));
         }
+        text.push_str(
+            " The session keeps starting these turns while the goal is open, so end this one with \
+             the work committed, or with `goal` action finish if the objective is met, or action \
+             blocked if nothing can advance it without the person.",
+        );
         text
     }
 }
 
 pub fn describe(goal: &Goal, settings: &Settings) -> String {
     let mut s = String::new();
-    if goal.finished {
-        s.push_str(&format!(
-            "GOAL (reported finished): {}\n",
-            goal.objective.trim()
-        ));
+    let heading = if goal.finished {
+        "GOAL (reported finished)"
+    } else if goal.blocked.is_some() {
+        "GOAL (reported blocked)"
     } else {
-        s.push_str(&format!("GOAL: {}\n", goal.objective.trim()));
-    }
+        "GOAL"
+    };
+    s.push_str(&format!("{heading}: {}\n", goal.objective.trim()));
     if goal.steps.is_empty() {
         s.push_str("No steps are planned yet.\n");
     }
@@ -224,16 +253,20 @@ pub fn describe(goal: &Goal, settings: &Settings) -> String {
         if !goal.summary.is_empty() {
             s.push_str(&format!("What finished it: {}\n", goal.summary));
         }
-    } else if settings.enabled && settings.follow_ups > 0 {
+    } else if let Some(reason) = &goal.blocked {
+        s.push_str(&format!("What blocked it: {reason}\n"));
+    } else if let Some(left) = settings
+        .left(goal.follow_ups)
+        .filter(|_| settings.continues())
+    {
         s.push_str(&format!(
-            "{} follow-up turn{} left while the goal is open.\n",
-            settings.follow_ups.saturating_sub(goal.follow_ups),
-            if settings.follow_ups.saturating_sub(goal.follow_ups) == 1 {
-                ""
-            } else {
-                "s"
-            }
+            "{left} follow-up turn{} left in this message's allowance.\n",
+            if left == 1 { "" } else { "s" }
         ));
+    } else if settings.continues() {
+        s.push_str(
+            "Follow-up turns continue until you report the objective finished or blocked.\n",
+        );
     } else {
         s.push_str("This session does not continue the goal on its own.\n");
     }
@@ -242,11 +275,11 @@ pub fn describe(goal: &Goal, settings: &Settings) -> String {
 
 pub fn section(goal: &Goal, settings: &Settings) -> String {
     let mut s = String::from(
-        "\nThe person pinned a goal to this conversation with `/goal` (D232). It is their words, \
-         not a restatement of them: only they can replace or clear it, so work toward it as \
-         written and do not quietly narrow it to something easier. Report progress with the `goal` \
-         tool — plan the steps, mark one done with what it established, and finish when the \
-         objective is met.\n\n",
+        "\nThe person pinned a goal to this conversation with `/goal` (D232, D233). It is their \
+         words, not a restatement of them: only they can replace or clear it, so work toward it \
+         as written and do not quietly narrow it to something easier. Report progress with the \
+         `goal` tool — plan the steps, mark one done with what it established, finish when the \
+         objective is met, and report it blocked when nothing you can do advances it.\n\n",
     );
     s.push_str(&describe(goal, settings));
     if goal.finished {
@@ -254,11 +287,19 @@ pub fn section(goal: &Goal, settings: &Settings) -> String {
             "You reported this objective finished. It no longer gets follow-up turns, and the \
              person still decides whether it is what they asked for.\n",
         );
-    } else if settings.enabled && settings.follow_ups > 0 {
+    } else if goal.blocked.is_some() {
         s.push_str(
-            "While it is open the session continues with a follow-up turn after one of yours ends \
-             having done work. A turn that calls no tool is not continued, so end with the work \
-             committed or a question rather than a promise of what comes next.\n",
+            "You reported that no further progress is possible, so it gets no follow-up turns. \
+             The person's next message opens it again; work on it once they have answered.\n",
+        );
+    } else if settings.continues() {
+        s.push_str(
+            "While it is open the session keeps starting a follow-up turn after each of yours \
+             ends, whether or not that turn called a tool, and nothing announces the last one. It \
+             stops when you report the objective finished or blocked, when the person clears it, \
+             or when a turn fails or is stopped. So end a turn with the work committed or with \
+             one of those two reports — never with a promise of what comes next, and never with a \
+             question in your reply alone.\n",
         );
     }
     s
@@ -281,6 +322,11 @@ fn details(update: &GoalUpdate) -> serde_json::Value {
             "operation": "goal-finish",
             "summary_bytes": summary.len(),
             "summary_sha256": sha256_hex(summary.as_bytes()),
+        }),
+        GoalUpdate::Blocked(reason) => json!({
+            "operation": "goal-blocked",
+            "reason_bytes": reason.len(),
+            "reason_sha256": sha256_hex(reason.as_bytes()),
         }),
     }
 }
@@ -333,13 +379,13 @@ pub fn service(
 }
 
 pub fn renew(session: &mut Session) -> Result<()> {
-    let Some(mut renewed) = session
-        .goal
-        .clone()
-        .filter(|goal| goal.open() && goal.follow_ups > 0)
-    else {
+    let Some(mut renewed) = session.goal.clone().filter(|goal| !goal.finished) else {
         return Ok(());
     };
+    let reopened = renewed.blocked.take();
+    if reopened.is_none() && renewed.follow_ups == 0 {
+        return Ok(());
+    }
     renewed.follow_ups = 0;
     save(session, Some(&renewed))?;
     session.goal = Some(renewed);
@@ -401,16 +447,25 @@ pub fn person(session: &mut Session, settings: &Settings, arg: &str) -> Result<S
     )?;
     save(session, Some(&goal))?;
     session.goal = Some(goal);
+    let ending = if !settings.enabled || settings.follow_ups == Some(0) {
+        "the session does not continue it on its own, so it works on it when you write".to_owned()
+    } else {
+        match settings.follow_ups {
+            Some(1) => "the session takes one follow-up turn after each of the agent's".to_owned(),
+            Some(turns) => format!(
+                "the session takes up to {turns} follow-up turns after the agent's, counted from \
+                 your message"
+            ),
+            None => {
+                "the session keeps starting follow-up turns until the agent reports it finished \
+                 or blocked"
+                    .to_owned()
+            }
+        }
+    };
     Ok(format!(
         "goal pinned for this conversation; the model is told on its next request. While it is \
-         open the session continues with a follow-up turn after one of the agent's ends having \
-         done work, up to {} {}. `/goal` shows it, `/goal clear` stops it.",
-        settings.follow_ups,
-        if settings.follow_ups == 1 {
-            "turn"
-        } else {
-            "turns"
-        }
+         open {ending}. `/goal` shows it, `/goal clear` stops it."
     ))
 }
 
@@ -435,6 +490,7 @@ mod tests {
                 .collect(),
             finished: false,
             summary: String::new(),
+            blocked: None,
             follow_ups: 0,
         }
     }
@@ -514,16 +570,97 @@ mod tests {
             ("add", false, ""),
         ]);
         g.follow_ups = 2;
-        let text = section(&g, &Settings::default());
-        assert!(text.contains("GOAL: ship the retry-mode change"), "{text}");
+        let unlimited = section(&g, &Settings::default());
         assert!(
-            text.contains("  1. [x] read the retry code — one loop"),
+            unlimited.contains("GOAL: ship the retry-mode change"),
+            "{unlimited}"
+        );
+        assert!(
+            unlimited.contains("  1. [x] read the retry code — one loop"),
+            "{unlimited}"
+        );
+        assert!(unlimited.contains("  2. [ ] add"), "{unlimited}");
+        assert!(unlimited.contains("1 of 2 steps done."), "{unlimited}");
+        assert!(
+            unlimited.contains("continue until you report the objective finished or blocked"),
+            "{unlimited}"
+        );
+        assert!(!unlimited.contains("reported finished"), "{unlimited}");
+        let capped = section(
+            &g,
+            &Settings {
+                enabled: true,
+                follow_ups: Some(8),
+            },
+        );
+        assert!(
+            capped.contains("6 follow-up turns left in this message's allowance"),
+            "{capped}"
+        );
+        let singular = section(
+            &g,
+            &Settings {
+                enabled: true,
+                follow_ups: Some(3),
+            },
+        );
+        assert!(singular.contains("1 follow-up turn left"), "{singular}");
+    }
+
+    #[test]
+    fn a_blocked_goal_says_why_and_how_it_opens_again() {
+        let mut g = goal(&[("one", false, "")]);
+        g.apply(&GoalUpdate::Blocked(
+            "the token lives in the person's key store".into(),
+        ))
+        .unwrap();
+        assert!(!g.open());
+        let text = section(&g, &Settings::default());
+        assert!(text.contains("GOAL (reported blocked)"), "{text}");
+        assert!(
+            text.contains("What blocked it: the token lives in the person's key store"),
             "{text}"
         );
-        assert!(text.contains("  2. [ ] add"), "{text}");
-        assert!(text.contains("1 of 2 steps done."), "{text}");
-        assert!(text.contains("6 follow-up turns left"), "{text}");
-        assert!(!text.contains("reported finished"), "{text}");
+        assert!(
+            text.contains("The person's next message opens it again"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("follow-up turn after each of yours"),
+            "{text}"
+        );
+        let why = g.apply(&GoalUpdate::Blocked("again".into())).unwrap_err();
+        assert!(why.contains("already reported blocked"), "{why}");
+        assert!(g.apply(&GoalUpdate::Plan(vec!["a".into()])).is_err());
+    }
+
+    #[test]
+    fn a_blocked_goal_is_opened_again_by_the_persons_next_message() {
+        let (_ws, _xdg, mut session) = session();
+        let mut g = goal(&[("one", false, "")]);
+        g.apply(&GoalUpdate::Blocked("waiting on a password".into()))
+            .unwrap();
+        g.follow_ups = 4;
+        session.goal = Some(g);
+        renew(&mut session).unwrap();
+        let renewed = session.goal.as_ref().unwrap();
+        assert!(renewed.open(), "the person's message opens it again");
+        assert_eq!(renewed.blocked, None);
+        assert_eq!(renewed.follow_ups, 0);
+        assert!(
+            renewed.steps.len() == 1,
+            "reopening keeps the plan and what it established"
+        );
+        let finished = session.goal.as_mut().unwrap();
+        finished.finished = true;
+        finished.follow_ups = 3;
+        renew(&mut session).unwrap();
+        assert_eq!(
+            session.goal.as_ref().unwrap().follow_ups,
+            3,
+            "a finished goal is not renewed because it is not continued"
+        );
+        session.close().unwrap();
     }
 
     #[test]
@@ -545,7 +682,7 @@ mod tests {
         let g = goal(&[]);
         let settings = Settings {
             enabled: false,
-            follow_ups: 8,
+            follow_ups: Some(8),
         };
         let text = section(&g, &settings);
         assert!(
@@ -696,17 +833,36 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(done.steps[0].done);
+        let blocked = service(
+            &mut session,
+            &who,
+            "call-3",
+            GoalUpdate::Blocked("the last one needs a password from the person".into()),
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert!(!blocked.finished);
+        assert_eq!(
+            blocked.blocked.as_deref(),
+            Some("the last one needs a password from the person")
+        );
         assert!(
-            service(
-                &mut session,
-                &who,
-                "call-3",
-                GoalUpdate::Finish("all converted".into())
-            )
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .finished
+            !session.goal.as_ref().unwrap().open(),
+            "a blocked goal gets no more follow-up turns"
+        );
+        let blocked_again = service(
+            &mut session,
+            &who,
+            "call-4",
+            GoalUpdate::Finish("all converted".into()),
+        )
+        .unwrap();
+        assert!(
+            blocked_again
+                .unwrap_err()
+                .contains("already reported blocked"),
+            "a blocked goal takes no further progress until the person writes"
         );
         let log = fs::read_to_string(
             fs::read_dir(session.setup.paths.audit_dir())
@@ -718,9 +874,11 @@ mod tests {
         )
         .unwrap();
         assert!(log.contains("goal-plan"), "{log}");
+        assert!(log.contains("goal-blocked"), "{log}");
         assert!(log.contains("goal-progress"), "{log}");
         assert!(!log.contains("drain the migration list"), "{log}");
         assert!(!log.contains("there are 9"), "{log}");
+        assert!(!log.contains("a password from the person"), "{log}");
         session.close().unwrap();
     }
 

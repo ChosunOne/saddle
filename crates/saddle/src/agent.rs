@@ -431,7 +431,7 @@ pub struct Agent {
     background: Option<Background>,
     goal_settings: GoalSettings,
     goal_bytes: usize,
-    worked: bool,
+    last_end: Option<End>,
     goal_unsaved: bool,
 }
 
@@ -468,7 +468,7 @@ impl Agent {
             background: None,
             goal_settings: GoalSettings::default(),
             goal_bytes: 0,
-            worked: false,
+            last_end: None,
             goal_unsaved: false,
         }
     }
@@ -1592,13 +1592,36 @@ impl Agent {
     }
 
     fn goal_continuation_due(&self, session: &Session) -> bool {
-        self.worked
-            && self.goal_settings.enabled
+        matches!(self.last_end, Some(End::Answered | End::Cut))
             && session.team_label == "lead"
             && session
                 .goal
                 .as_ref()
-                .is_some_and(|goal| goal.open() && goal.follow_ups < self.goal_settings.follow_ups)
+                .is_some_and(|goal| goal.open() && self.goal_settings.allows(goal.follow_ups))
+    }
+
+    fn goal_stopped(&self, session: &Session, end: End, ui: &mut dyn Ui) {
+        let Some(goal) = session.goal.as_ref().filter(|goal| goal.open()) else {
+            return;
+        };
+        if session.team_label != "lead" || !self.goal_settings.continues() {
+            return;
+        }
+        let why = if !self.goal_settings.allows(goal.follow_ups) {
+            "this message's allowance of follow-up turns is spent"
+        } else {
+            match end {
+                End::Answered | End::Cut => return,
+                End::Cancelled => "the turn was stopped",
+                End::Failed => "the turn failed",
+                End::Declined => "the model declined to answer",
+                End::StepLimit => "the turn hit its request limit",
+                End::Repeating => "the same call and answer repeated",
+            }
+        };
+        ui.note(&format!(
+            "the goal is still open, but {why}, so it is not continued; send a message to pick it up"
+        ));
     }
 
     fn goal_turn(&mut self, session: &mut Session, ui: &mut dyn Ui) -> Result<Option<End>> {
@@ -1655,7 +1678,7 @@ impl Agent {
         ui: &mut dyn Ui,
     ) -> Result<End> {
         session.conversation = self.saved.clone();
-        self.worked = false;
+        self.last_end = None;
         let started = Instant::now();
         session
             .extensions
@@ -1676,7 +1699,7 @@ impl Agent {
         });
         let result = (|| {
             let end = self.turn_inner(session, prompt, ui)?;
-            self.worked &= matches!(end, End::Answered);
+            self.last_end = Some(end);
             if self.provider.is_some() {
                 self.turn_hook(
                     session,
@@ -1692,8 +1715,10 @@ impl Agent {
             self.observed_quota = status.quota;
         }
         if result.is_err() {
-            self.worked = false;
+            self.last_end = None;
             session.extensions.pending.clear();
+        } else if let Ok(end) = result {
+            self.goal_stopped(session, end, ui);
         }
         result
     }
@@ -1976,7 +2001,6 @@ impl Agent {
                                 _ => None,
                             };
                         }
-                        self.worked = true;
                         if call.name == "turn_status"
                             && let Some(status) = &mut session.turn_status
                         {
@@ -3115,28 +3139,44 @@ mod tests {
     }
 
     #[test]
-    fn a_goal_is_continued_only_after_work_while_it_is_open_and_within_budget() {
+    fn a_goal_is_continued_after_a_turn_that_ended_while_it_is_open() {
         let (_ws, _xdg, mut session) = goal_session();
         let mut agent = goal_agent();
         session.goal = Some(Goal::new("ship the retry-mode change"));
-        assert!(
-            !agent.goal_continuation_due(&session),
-            "nothing was done yet"
-        );
-        agent.worked = true;
+        assert!(!agent.goal_continuation_due(&session), "no turn has ended");
+        agent.last_end = Some(End::Answered);
         assert!(agent.goal_continuation_due(&session));
+        agent.last_end = Some(End::Cut);
+        assert!(
+            agent.goal_continuation_due(&session),
+            "a reply cut at the output limit still has work in the goal"
+        );
+        for end in [
+            End::Failed,
+            End::Cancelled,
+            End::Declined,
+            End::StepLimit,
+            End::Repeating,
+        ] {
+            agent.last_end = Some(end);
+            assert!(
+                !agent.goal_continuation_due(&session),
+                "a turn that ended {end:?} is not continued"
+            );
+        }
+        agent.last_end = Some(End::Answered);
         session.goal.as_mut().unwrap().finished = true;
         assert!(
             !agent.goal_continuation_due(&session),
             "a finished goal stops"
         );
         session.goal = Some(Goal::new("ship it"));
-        session.goal.as_mut().unwrap().follow_ups = agent.goal_settings.follow_ups;
+        session.goal.as_mut().unwrap().blocked = Some("the key store is not in my reach".into());
         assert!(
             !agent.goal_continuation_due(&session),
-            "the budget is spent"
+            "a goal the agent reported blocked stops"
         );
-        session.goal.as_mut().unwrap().follow_ups = 0;
+        session.goal = Some(Goal::new("ship it"));
         session.team_label = "worker".into();
         assert!(
             !agent.goal_continuation_due(&session),
@@ -3145,11 +3185,33 @@ mod tests {
         session.team_label = "lead".into();
         agent.set_goal_settings(GoalSettings {
             enabled: false,
-            ..GoalSettings::default()
+            follow_ups: None,
         });
         assert!(
             !agent.goal_continuation_due(&session),
             "the setting turns it off"
+        );
+        agent.set_goal_settings(GoalSettings {
+            enabled: true,
+            follow_ups: Some(0),
+        });
+        assert!(
+            !agent.goal_continuation_due(&session),
+            "a zero allowance is the same as off"
+        );
+        agent.set_goal_settings(GoalSettings {
+            enabled: true,
+            follow_ups: Some(2),
+        });
+        session.goal.as_mut().unwrap().follow_ups = 1;
+        assert!(
+            agent.goal_continuation_due(&session),
+            "the allowance is not spent"
+        );
+        session.goal.as_mut().unwrap().follow_ups = 2;
+        assert!(
+            !agent.goal_continuation_due(&session),
+            "a set allowance is a real ceiling"
         );
         session.close().unwrap();
     }
@@ -3162,10 +3224,10 @@ mod tests {
         session.goal = Some(Goal::new("ship the retry-mode change"));
         assert!(
             agent.goal_turn(&mut session, &mut ui).unwrap().is_none(),
-            "no work happened, so nothing nags the model"
+            "no turn has ended, so nothing nags the model"
         );
         assert_eq!(session.goal.as_ref().unwrap().follow_ups, 0);
-        agent.worked = true;
+        agent.last_end = Some(End::Answered);
         let end = agent.goal_turn(&mut session, &mut ui).unwrap();
         assert!(end.is_some(), "the turn ran");
         assert_eq!(session.goal.as_ref().unwrap().follow_ups, 1);
@@ -3175,6 +3237,80 @@ mod tests {
         assert!(note.starts_with("[saddle goal]"), "{note}");
         assert!(note.contains("follow-up 1"), "{note}");
         session.close().unwrap();
+    }
+
+    #[test]
+    fn a_goal_that_stops_while_it_is_open_says_why_the_model_is_not_nagged_again() {
+        let (_ws, _xdg, mut session) = goal_session();
+        let agent = goal_agent();
+        let mut ui = Spoken::default();
+        session.goal = Some(Goal::new("ship the retry-mode change"));
+        agent.goal_stopped(&session, End::Answered, &mut ui);
+        assert!(ui.notes.is_empty(), "an answered turn is continued");
+        agent.goal_stopped(&session, End::Failed, &mut ui);
+        assert!(ui.notes.last().unwrap().contains("the turn failed"));
+        assert!(ui.notes.last().unwrap().contains("send a message"));
+        let said = ui.notes.len();
+        session.goal.as_mut().unwrap().finished = true;
+        agent.goal_stopped(&session, End::Failed, &mut ui);
+        assert_eq!(ui.notes.len(), said, "a finished goal is not open");
+        session.goal.as_mut().unwrap().finished = false;
+        session.goal.as_mut().unwrap().blocked = Some("a password".into());
+        agent.goal_stopped(&session, End::Failed, &mut ui);
+        assert_eq!(ui.notes.len(), said, "a blocked goal is not open");
+        session.goal = Some(Goal::new("ship it"));
+        session.goal.as_mut().unwrap().follow_ups = 2;
+        let mut capped = goal_agent();
+        capped.set_goal_settings(GoalSettings {
+            enabled: true,
+            follow_ups: Some(2),
+        });
+        capped.goal_stopped(&session, End::Answered, &mut ui);
+        assert!(
+            ui.notes
+                .last()
+                .unwrap()
+                .contains("allowance of follow-up turns"),
+            "{:?}",
+            ui.notes.last()
+        );
+        session.goal.as_mut().unwrap().follow_ups = 0;
+        session.team_label = "worker".into();
+        let said = ui.notes.len();
+        agent.goal_stopped(&session, End::Failed, &mut ui);
+        assert_eq!(ui.notes.len(), said, "a worker has its brief");
+        session.team_label = "lead".into();
+        let mut off = goal_agent();
+        off.set_goal_settings(GoalSettings {
+            enabled: false,
+            follow_ups: None,
+        });
+        off.goal_stopped(&session, End::Failed, &mut ui);
+        assert_eq!(
+            ui.notes.len(),
+            said,
+            "a session that does not continue says nothing"
+        );
+        session.close().unwrap();
+    }
+
+    #[derive(Default)]
+    struct Spoken {
+        notes: Vec<String>,
+    }
+
+    impl Sink for Spoken {
+        fn text(&mut self, _s: &str) {}
+        fn note(&mut self, text: &str) {
+            self.notes.push(text.to_owned());
+        }
+    }
+
+    impl Ui for Spoken {
+        fn call(&mut self, _call: &ToolCall) {}
+        fn result(&mut self, _out: &ToolOutput) {}
+        fn reply(&mut self, _reply: &Reply, _cost: f64) {}
+        fn compaction(&mut self, _event: compact::Event) {}
     }
 
     #[derive(Default)]

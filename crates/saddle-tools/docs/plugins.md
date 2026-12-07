@@ -382,13 +382,15 @@ steer publication through a swapped symlink or multiply-linked inode outside its
   their own words and which no tool can set, replace or clear. The objective and its steps are shown
   in the system prompt on every request, so a compaction cannot lose them; `plan` records or
   replaces the steps (a step whose text is unchanged keeps its completion and note), `done` marks one
-  finished with a one-line note, and `finish` reports the objective met and stops the follow-up loop.
-  While the goal is open the session continues with a follow-up turn after one of the agent's ends
-  having done work, up to `[goal] follow-ups` (D232); this is the session spending its own requests, not
-  a grant, and a turn that calls no tool is not continued. The guest owns the schema, the bounds and
-  the text returned to the model; the host owns the pinned objective, the branch record, the prompt
-  section and the audit. The record keeps the objective's and the steps' sizes and hashes, never their
-  words.
+  finished with a one-line note, `finish` reports the objective met and stops the follow-up loop, and
+  `blocked` reports that no further progress is possible and stops it with a reason the person can
+  act on. While the goal is open the session keeps starting follow-up turns after the agent's end,
+  whether or not one called a tool, and stops only when the agent reports it finished or blocked
+  (D232, D233); `[goal] follow-ups` can cap that and `enabled = false` turns it off. This is the
+  session spending its own requests, not a grant. The guest owns the schema, the bounds and the text
+  returned to the model; the host owns the pinned objective, the branch record, the prompt section and
+  the audit. The record keeps the objective's, the steps' and the reason's sizes and hashes, never
+  their words.
 - **session_query:** read-only SQL over one conversation's branch snapshot, including pre-compaction
   messages, request usage and prose reasoning, with a `sessions` view naming the conversations of this
   workspace. No saved-database handle, writes or arbitrary SQL functions. Parent and delegate both

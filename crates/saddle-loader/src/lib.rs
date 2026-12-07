@@ -179,6 +179,7 @@ pub enum GoalUpdate {
     Plan(Vec<String>),
     Done { step: u32, note: String },
     Finish(String),
+    Blocked(String),
 }
 
 pub enum Service {
@@ -661,6 +662,23 @@ impl<H: HostServices> GoalHost for State<H> {
             self.host_wait(
                 Duration::from_secs(budgets::host_wait_seconds() as u64),
                 |host, call, _| host.goal(call, GoalUpdate::Finish(summary)),
+            )
+        })
+    }
+
+    fn blocked(
+        &mut self,
+        reason: String,
+    ) -> Result<Result<Option<GoalState>, String>, wasmtime::Error> {
+        trap_body(|| {
+            if reason.trim().is_empty() || reason.len() > budgets::goal_objective_bytes() {
+                return Ok(Err(
+                    "the reason is empty or longer than the configured limit".into(),
+                ));
+            }
+            self.host_wait(
+                Duration::from_secs(budgets::host_wait_seconds() as u64),
+                |host, call, _| host.goal(call, GoalUpdate::Blocked(reason)),
             )
         })
     }

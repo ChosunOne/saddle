@@ -87,7 +87,7 @@ pub mod question {
 }
 
 pub mod goal {
-    pub use crate::saddle::host::goal::{State, Step, done, finish, plan};
+    pub use crate::saddle::host::goal::{State, Step, blocked, done, finish, plan};
 }
 
 pub mod persist {

@@ -522,6 +522,15 @@ fn goal_refuses_invention_and_says_only_the_person_sets_one() {
         "{text}"
     );
 
+    let (ok, text) = env.tool("goal", serde_json::json!({"action":"blocked"}));
+    assert!(!ok && text.contains("needs a reason"), "{text}");
+
+    let (ok, text) = env.tool(
+        "goal",
+        serde_json::json!({"action":"blocked", "reason":"the token is not in my reach"}),
+    );
+    assert!(!ok && text.contains("No goal is pinned"), "{text}");
+
     let audit = env.audit();
     assert!(audit.contains("goal-plan"), "{audit}");
     assert!(!audit.contains("read the retry code"), "{audit}");

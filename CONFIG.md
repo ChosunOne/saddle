@@ -406,9 +406,10 @@ display or spending problem rather than a permission one.
   policy.
 - `[compaction]` — when the older part of a conversation is replaced by a summary. Each of the three
   ways spends a request, so these are also spending settings.
-- `[goal]` — whether a goal the person pinned with `/goal` continues the session with a follow-up
-  turn, and how many it may take between their own messages (D232). It spends requests, and it can
-  never change what the objective is.
+- `[goal]` — whether a goal the person pinned with `/goal` continues the session with follow-up
+  turns until the agent reports it finished or blocked, and an optional ceiling on how many it may
+  take between their own messages (D232, D233). It spends requests, and it can never change what the
+  objective is.
 - `[tool-limits]` — resource and presentation budgets. A budget refuses work that is too large, never
   work that is not allowed; it is not a second permission system. `/reload` applies a change without
   restarting.

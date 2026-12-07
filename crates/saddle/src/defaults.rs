@@ -153,13 +153,15 @@ write = [{write}]
 # A summary costs one request. Idle compaction spends it while you are away; background compaction
 # spends it beside the turn. Both are visible in the transcript when they happen.
 #
-# A goal (D232). `/goal <text>` pins a long-running objective to this conversation; the agent reports
-# its steps with the `goal` tool and cannot change what the objective is. While it is open the session
-# keeps working after a turn that did something, for this many turns per message you send.
+# A goal (D232, D233). `/goal <text>` pins a long-running objective to this conversation; the agent
+# reports its steps with the `goal` tool and cannot change what the objective is. While it is open the
+# session keeps working after each of the agent's turns, until it reports the objective finished or
+# blocked, or you clear it.
 #
 # [goal]
 # enabled = true   # false stops working on a goal on its own
-# follow-ups = 8   # 0 turns the continuation off; the count starts again whenever you write
+# follow-ups = 8   # at most this many follow-up turns per message you send; leave it out for no
+#                  # ceiling, or set 0 to turn the continuation off
 #
 # How the TUI starts. /settings changes these; ctrl+t and ctrl+o change them for one session.
 # [ui]

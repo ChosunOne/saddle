@@ -598,21 +598,26 @@ tree-previous-end = "ctrl+p"
 
 ## goal
 
-`[goal]` is how a person's goal continues across turns (D232). `/goal <text>` pins one to the
+`[goal]` is how a person's goal continues across turns (D232, D233). `/goal <text>` pins one to the
 conversation in the TUI and in line mode, `/goal` shows it, and `/goal clear` stops it. The objective
-is the person's words: the agent's `goal` tool can plan steps, mark one done and report the objective
-met, and can never set, replace or clear it. The goal is saved on the conversation's branch, so a
-resume brings it back and a rewind that goes past it forgets it.
+is the person's words: the agent's `goal` tool can plan steps, mark one done, report the objective met
+and report that no further progress is possible, and can never set, replace or clear it. The goal is
+saved on the conversation's branch, so a resume brings it back and a rewind that goes past it forgets
+it.
 
 | key | default | what it does |
 | --- | --- | --- |
 | `enabled` | `true` | whether an open goal continues the session on its own after a turn ends |
-| `follow-ups` | `8` | how many follow-up turns one goal may take between the person's own messages; the count starts again whenever they write, and `0` turns continuation off |
+| `follow-ups` | unset | at most this many follow-up turns per message the person sends; `0` turns continuation off, and leaving it out means no ceiling |
 
-A follow-up turn starts only when the previous turn called at least one tool, so a reply that asks a
-question or reports a blocker does not spin. `finish`, `/goal clear`, a new goal and a cancelled or
-failed turn all stop it. This spends the session's own model requests and is not a grant, a budget or
-an authority of any kind; `[tool-limits] goal-*` bounds the words and the steps, not the loop.
+While the goal is open the session keeps starting a follow-up turn after each of the agent's turns
+that ended answered or cut at the output limit, whether or not it called a tool, and nothing announces
+the last one. It stops when the agent reports the objective finished or blocked, when the person
+clears it or sets another, and on a cancelled, failed, declined, step-limited or repeating turn. A
+blocked goal names what stops any further progress and is reopened by the person's next message; a
+finished one stays closed until they set a new goal. This spends the session's own model requests and
+is not a grant, a budget or an authority of any kind; `[tool-limits] goal-*` bounds the words and the
+steps, not the loop.
 
 ## context
 

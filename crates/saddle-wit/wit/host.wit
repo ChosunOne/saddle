@@ -37,17 +37,24 @@ interface ask {
     ask: func(question: question) -> result<outcome, string>;
 }
 
-// The person's goal for this conversation, and the progress the agent reports on it (D232). The
-// objective is the person's own words: only `/goal` sets, replaces or clears it, and no tool call
-// can reach that. A component may plan the steps, mark one done, and report the objective met —
-// never rewrite what the objective is. `none` means no goal is pinned to this conversation.
+// The person's goal for this conversation, and the progress the agent reports on it (D232, D233).
+// The objective is the person's own words: only `/goal` sets, replaces or clears it, and no tool
+// call can reach that. A component may plan the steps, mark one done, report the objective met, or
+// report that no further progress is possible — never rewrite what the objective is. `none` means
+// no goal is pinned to this conversation.
 interface goal {
     // `note` is the agent's one-line account of what finishing the step established.
     record step { text: string, done: bool, note: string }
-    record state { objective: string, steps: list<step>, finished: bool, summary: string }
+    // `blocked` carries the agent's reason that no further progress is possible; it is `none`
+    // while the goal is open and when the objective was reported met.
+    record state {
+        objective: string, steps: list<step>, finished: bool, summary: string,
+        blocked: option<string>,
+    }
     plan: func(steps: list<string>) -> result<option<state>, string>;
     done: func(step: u32, note: string) -> result<option<state>, string>;
     finish: func(summary: string) -> result<option<state>, string>;
+    blocked: func(reason: string) -> result<option<state>, string>;
 }
 
 // The host report, available only to the pinned standard check tool.

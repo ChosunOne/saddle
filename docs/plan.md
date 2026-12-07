@@ -5458,7 +5458,8 @@ compaction — which replaces messages, never the prompt — cannot lose them, a
 compacted still knows what it is for.
 
 While the goal is open the session continues on its own: after a turn ends answering with the goal
-still open and that turn having called at least one tool, the session starts a follow-up turn. This
+still open and that turn having called at least one tool, the session starts a follow-up turn (the
+stopping rule and the count stated here are superseded by D233). This
 is the machinery D174 already uses for a finished background task, and the same rule applies —
 independent work, then end the turn rather than poll. It stops on `finish`, `/goal clear`, a new
 goal, a cancelled, failed or step-limited turn, and on a turn that called no tool: an agent that
@@ -5488,6 +5489,38 @@ command can write it (D42, D178), and would let the agent's own tools define wha
 `goal` tool that sets the objective is the failure above. Continuation with no count is unbounded
 spending with nobody watching, which is why the count is a setting a person can lower to one or zero
 and raise when they want more.
+
+**D233.** An open goal is continued until the agent reports the objective met or blocked, not until a
+count of turns runs out. D232 stopped the loop two ways that the person using it could not see:
+a turn that called no tool was taken to mean the agent had answered with a question or a blocker,
+and the allowance of eight follow-ups ended the work wherever it had reached — a long objective
+stopped in the middle with the goal still open and nothing on screen saying why. Both are guesses
+about the agent's own state made from the outside. The judgement belongs to the agent, which has to
+state it: `finish` when the objective is met, and a fourth action, `blocked`, with one line saying
+what stops any further progress — the thing D232's prose asked for in the reply and could not read.
+
+So the continuation follows any turn that ended `Answered` or `Cut`, whether or not it called a tool:
+a reply that ends with a promise of what comes next is nudged instead of being taken for an ending,
+and a reply cut at the output limit is finished in the next turn. It still stops on `finish`,
+`/goal clear`, a new goal, and on a turn that ended failed, cancelled, declined, repeating or
+step-limited — those are the turn not finishing, and spending another request on the same thing is
+not progress. A blocked goal is a report like a finished one, not a disappearance: it stays in the
+prompt as `GOAL (reported blocked)` with the reason, it gets no follow-up turns, and the person's next
+message reopens it — clears the reason and resets the count — because what they write may be exactly
+what unblocks it. `finish` stays closed, because it claims the objective is met and only the person
+can say otherwise.
+
+`[goal] follow-ups` becomes an optional ceiling rather than the rule: unset is no ceiling and is the
+default, `0` keeps D232's meaning of not continuing at all, and a positive number caps one person's
+message for someone who wants the spending bounded. `enabled = false` is still the off switch. The
+unbounded default is deliberate: this is the one feature where the session spends its own requests on
+its own judgement of an objective the person set, and they asked for the work to be finished rather
+than cut off. What bounds it is visible and immediate — every turn is in the transcript and the status
+line, ctrl+c stops the turn in hand, `/goal clear` stops the goal, and the tool description and the
+prompt section both say that only `finish` and `blocked` end the work, so a model that keeps answering
+without either of them is repeating itself where the person can see it. The reason a blocked report
+carries is bounded like a step note, so the branch node and the prompt stay small. It is recorded as
+`goal-blocked` with the reason's byte count and hash, exactly as `goal-finish` records its summary.
 
 **D234.** `saddle manage` supervises independent sessions across workspaces. A dashboard can
 switch between them, queue or steer input, answer a session-scoped question and detach without
@@ -5647,7 +5680,7 @@ available in their workspace and can be brought under management again.
 | `event-publish` | publishing custom events as the calling plugin | `saddle:host/plugin-events` import | per publication, principal attribution and queue/size budgets |
 | `event-subscribe` | receiving custom events, never harness events | `saddle:plugin/plugin-events` export | registration and every delivery |
 | `context-contribute` | adding notes and diagnostics to the context | `saddle:host/context-contribute` import | policy per call, slot schemas (D26) |
-| `tool` | registering tools the model can call, asking the person a question, and reporting progress on the goal they pinned | `saddle:plugin/tool` export, `saddle:host/ask` and `saddle:host/goal` imports (D197, D232) | load-time check, catalogue rendering (D26); the person answers or dismisses, and the objective stays theirs |
+| `tool` | registering tools the model can call, asking the person a question, and reporting progress on the goal they pinned | `saddle:plugin/tool` export, `saddle:host/ask` and `saddle:host/goal` imports (D197, D232, D233) | load-time check, catalogue rendering (D26); the person answers or dismisses, and the objective stays theirs |
 | `veto` | denying a pending tool call | `saddle:plugin/veto` export | policy per call (D21) |
 | `model-invoke` | spending tokens on the session provider | `saddle:host/model-invoke` import | policy per call, against a budget |
 | `ui` | rendering widgets in the terminal | `saddle:plugin/ui` export, `saddle:host/ui` import | per call, read-only render phase and closed widget vocabulary (D27, D156) |

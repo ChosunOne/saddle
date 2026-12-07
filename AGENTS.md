@@ -64,7 +64,7 @@ Inside `crates/saddle/src`:
 | `standard`, `file_read`, `net/client` | protected scope-only delegation profiles; harness context/attachment reads and no-escape resolution; checked DNS/HTTP client helpers, none a native tool fallback (D147) |
 | `net` | the command network (D79): `hello` reads a hostname out of a TLS handshake, `head` out of a `CONNECT` line or a `Host` header, `proxy` decides and carries a connection, `bridge` joins the proxy's threads to the one engine and the one audit log |
 | `saddle-tools::diff` | guest-owned minimal line hunks of edited files, human-only and retained on replay; no native diff implementation remains (D146) |
-| `goal` | a person's pinned goal for one conversation (D232): `/goal` sets, shows or clears it, the `goal` tool reports plan/done/finish, the branch node and its prompt section, and the bounded follow-up turn that keeps the agent working while it is open |
+| `goal` | a person's pinned goal for one conversation (D232, D233): `/goal` sets, shows or clears it, the `goal` tool reports plan/done/finish/blocked, the branch node and its prompt section, and the follow-up turns that keep the agent working until it reports the objective met or blocked |
 | `context` | instruction files (`AGENTS.md`, `AGENTS.local.md`, `CLAUDE.md` fallback), read through the policy |
 | `skills` | `SKILL.md` skills: discovery through the `read` gate, the prompt listing, `/skill:name` (D64, D67, D68, D69) |
 | `ignore` | re-exports `saddle-ignore`'s matching (`.gitignore`, `.ignore`, `.fdignore`), shared with `skills` and the editor's completion; the searching itself happens in a guest (D68, D133) |
@@ -108,14 +108,17 @@ the person with no deadline unless the protected `ask-wait-seconds` sets one, si
 decide how long a person has to think (D197). `goal` is `goal = []` and the mirror image: the person
 pins the objective for this conversation with `/goal <text>` — only they can set, replace or clear
 it — and the tool reaches `saddle:host/goal` to plan the steps, mark one done with what it
-established, or report the objective met. The objective and steps are in the system prompt on every
-request, so a compaction cannot lose them, and they are saved as a node on the conversation's branch
-so a resume brings them back and a rewind past `/goal` forgets them (D232). While a goal is open the
-session continues with a follow-up turn after one of the agent's turns that called a tool ends, up to
-`[goal] follow-ups` (default 8, renewed when the person writes, stopped by `finish`, `/goal clear`,
-a new goal, a cancelled, failed or step-limited turn, or one that called no tool); that is the
-session spending its own requests, never a grant, and only the lead continues — a worker has its
-brief. The one name that is
+established, report the objective met, or report that no further progress is possible. The objective
+and steps are in the system prompt on every request, so a compaction cannot lose them, and they are
+saved as a node on the conversation's branch so a resume brings them back and a rewind past `/goal`
+forgets them (D232, D233). While a goal is open the session starts a follow-up turn after each of the
+agent's turns that ended answered or cut at the output limit, whether or not it called a tool: the
+work goes on until the agent reports the objective `finish`ed or `blocked` with a reason, or the
+person clears it or sets another — a cancelled, failed, declined, step-limited or repeating turn
+stops it too. `[goal] follow-ups` is an optional ceiling on one person's message (unset is no
+ceiling, `0` is none, a count caps it) and `[goal] enabled = false` turns continuation off. A blocked
+goal is reopened by the person's next message, a finished one is not. That is the session spending
+its own requests, never a grant, and only the lead continues — a worker has its brief. The one name that is
 the host's rather than a component's is `tool_search`, which is MCP discovery and decides nothing
 (D108).
 `saddle_check` reports the live session's local setup, grants and limits without the CLI check's
