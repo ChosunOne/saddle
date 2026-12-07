@@ -377,11 +377,19 @@ impl Switcher {
                 self.edit(Editor::Workspace);
                 return Intent::Stay;
             }
-            KeyCode::Enter if key.kind == KeyEventKind::Press => return Intent::ChooseWorkspace,
+            KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                if !browser.parent_selected() {
+                    return Intent::ChooseWorkspace;
+                }
+                self.status = browser
+                    .parent()
+                    .err()
+                    .map_or_else(String::new, |e| format!("{e:#}"));
+            }
             KeyCode::Up => browser.selected = browser.selected.saturating_sub(1),
-            KeyCode::Down => browser.selected = (browser.selected + 1).min(browser.children.len()),
+            KeyCode::Down => browser.selected = (browser.selected + 1).min(browser.last_row()),
             KeyCode::Home => browser.selected = 0,
-            KeyCode::End => browser.selected = browser.children.len(),
+            KeyCode::End => browser.selected = browser.last_row(),
             KeyCode::Left | KeyCode::Backspace => {
                 self.status = browser
                     .parent()
@@ -569,7 +577,7 @@ impl Switcher {
             frame.render_widget(widget, input);
         } else if self.browser.is_some() {
             frame.render_widget(
-                Paragraph::new("↑↓ select · → descend · ← or Backspace parent · Enter use selected directory\nHome select current · p type path · Esc cancel"),
+                Paragraph::new("↑↓ select · → descend · ← or Backspace parent · Enter use selected directory\nEnter on .. goes to parent · Home select current · p type path · Esc cancel"),
                 input,
             );
         } else {
@@ -765,14 +773,29 @@ impl WorkspaceBrowser {
         })
     }
 
+    fn first_child_row(&self) -> usize {
+        1 + usize::from(self.directory.parent().is_some())
+    }
+
+    fn last_row(&self) -> usize {
+        self.children.len() + self.first_child_row() - 1
+    }
+
+    fn parent_selected(&self) -> bool {
+        self.selected == 1 && self.directory.parent().is_some()
+    }
+
     fn selected_path(&self) -> &Path {
         self.selected
-            .checked_sub(1)
+            .checked_sub(self.first_child_row())
             .and_then(|at| self.children.get(at))
             .map_or(self.directory.as_path(), PathBuf::as_path)
     }
 
     fn descend(&mut self) -> Result<()> {
+        if self.parent_selected() {
+            return self.parent();
+        }
         if self.selected != 0 {
             *self = Self::open(self.selected_path().to_path_buf())?;
         }
@@ -783,7 +806,7 @@ impl WorkspaceBrowser {
         if let Some(parent) = self.directory.parent() {
             let mut browser = Self::open(parent.to_path_buf())?;
             if let Ok(at) = browser.children.binary_search(&self.directory) {
-                browser.selected = at + 1;
+                browser.selected = at + browser.first_child_row();
             }
             *self = browser;
         }
@@ -802,18 +825,20 @@ impl WorkspaceBrowser {
         let start = self
             .selected
             .saturating_sub(height / 2)
-            .min((self.children.len() + 1).saturating_sub(height));
+            .min((self.last_row() + 1).saturating_sub(height));
         let lines: Vec<_> = (start..)
             .take(height)
-            .take_while(|at| *at <= self.children.len())
+            .take_while(|at| *at <= self.last_row())
             .map(|at| {
                 let label = if at == 0 {
                     ".  (current directory)".into()
+                } else if at < self.first_child_row() {
+                    ".. (parent directory)".into()
                 } else {
                     format!(
                         "{}/",
                         safe_inline(
-                            &self.children[at - 1]
+                            &self.children[at - self.first_child_row()]
                                 .file_name()
                                 .unwrap_or_default()
                                 .to_string_lossy()
@@ -1178,7 +1203,9 @@ mod tests {
         ));
 
         press(&mut switcher, KeyCode::Esc);
-        press(&mut switcher, KeyCode::Left);
+        press(&mut switcher, KeyCode::Down);
+        assert!(switcher.browser.as_ref().unwrap().parent_selected());
+        assert_eq!(press(&mut switcher, KeyCode::Enter), Intent::Stay);
         let browser = switcher.browser.as_ref().unwrap();
         assert_eq!(browser.directory, parent);
         assert_eq!(browser.selected_path(), current);
@@ -1186,6 +1213,7 @@ mod tests {
         press(&mut switcher, KeyCode::Down);
         press(&mut switcher, KeyCode::Right);
         assert_eq!(switcher.browser.as_ref().unwrap().selected_path(), sibling);
+        press(&mut switcher, KeyCode::Down);
         press(&mut switcher, KeyCode::Down);
         assert_eq!(
             press(&mut switcher, KeyCode::Enter),

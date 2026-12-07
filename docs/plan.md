@@ -5547,6 +5547,10 @@ Left goes to the parent, and Enter chooses the highlighted directory before nami
 `p` still allows typing a path, relative to the browsed directory. Browsing only lists local
 directories for the person; it does not start sessions or change the destination's policy.
 
+**D240.** The workspace browser shows `..` as a selectable row wherever a parent exists.
+Enter or Right on that row goes up without choosing a workspace. Left and Backspace still go up
+from any row, and the current directory is still highlighted when the browser opens.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |
