@@ -143,6 +143,24 @@ pub const FIRST_LISTEN_FD: i32 = 3;
 
 pub const TRANSFER_LISTEN_FD: i32 = 200;
 
+fn dup_to_targets(sources: &[i32], first_target: i32, scratch: &mut Vec<i32>) -> io::Result<()> {
+    scratch.clear();
+    let base = first_target.saturating_add(sources.len() as i32);
+    for source in sources {
+        let duplicated = unsafe { libc::fcntl(*source, libc::F_DUPFD_CLOEXEC, base) };
+        if duplicated < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        scratch.push(duplicated);
+    }
+    for (index, source) in scratch.iter().enumerate() {
+        if unsafe { libc::dup2(*source, first_target + index as i32) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 fn helper() -> Result<Infallible, SandboxError> {
     let (spec, spec_was_on_stdin) = match spec_from_fd3() {
         Some(bytes) => (parse_spec(bytes)?, false),
@@ -174,7 +192,8 @@ fn spec_from_fd3() -> Option<Vec<u8>> {
 pub fn spawn(helper: &Path, helper_args: &[&str], spec: &SandboxSpec) -> io::Result<Child> {
     let payload = serde_json::to_vec(spec).map_err(io::Error::other)?;
     let (mut ours, theirs) = UnixStream::pair()?;
-    let fd = theirs.as_raw_fd();
+    let sources = [theirs.as_raw_fd()];
+    let mut scratch = Vec::with_capacity(1);
     let mut command = Command::new(helper);
     command
         .args(helper_args)
@@ -184,12 +203,7 @@ pub fn spawn(helper: &Path, helper_args: &[&str], spec: &SandboxSpec) -> io::Res
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     unsafe {
-        command.pre_exec(move || {
-            if libc::dup2(fd, SPEC_FD) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
+        command.pre_exec(move || dup_to_targets(&sources, SPEC_FD, &mut scratch));
     }
     let child = command.spawn()?;
     let _ = ours.write_all(&payload);
@@ -233,6 +247,19 @@ fn apply_open_files(spec: &SandboxSpec) -> Result<(), SandboxError> {
     let Some(limit) = spec.open_files else {
         return Ok(());
     };
+    let mut inherited = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut inherited) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let limit = limit.min(inherited.rlim_max);
+    if limit < 256 {
+        return Err(SandboxError::Spec(format!(
+            "the open-file hard limit {limit} is below 256, which a sandboxed command needs"
+        )));
+    }
     let rlimit = libc::rlimit {
         rlim_cur: limit,
         rlim_max: limit,
@@ -328,15 +355,9 @@ pub fn run_observed(
         .stderr(Stdio::piped());
     if !listeners.is_empty() {
         let fds: Vec<i32> = listeners.iter().map(AsRawFd::as_raw_fd).collect();
+        let mut scratch = Vec::with_capacity(fds.len());
         unsafe {
-            command.pre_exec(move || {
-                for (index, fd) in fds.iter().enumerate() {
-                    if libc::dup2(*fd, TRANSFER_LISTEN_FD + index as i32) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
+            command.pre_exec(move || dup_to_targets(&fds, TRANSFER_LISTEN_FD, &mut scratch));
         }
     }
     let mut child = command.spawn()?;
@@ -485,4 +506,50 @@ fn read_limited(
         }
     }
     (out, truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::zeroed;
+
+    use super::*;
+
+    fn identity(fd: i32) -> (u64, u64) {
+        let mut stat = unsafe { zeroed::<libc::stat>() };
+        assert_eq!(unsafe { libc::fstat(fd, &mut stat) }, 0);
+        (stat.st_dev as u64, stat.st_ino as u64)
+    }
+
+    fn cloexec(fd: i32) -> bool {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0);
+        flags & libc::FD_CLOEXEC != 0
+    }
+
+    #[test]
+    fn descriptor_passing_survives_sources_that_are_also_targets() {
+        let (first, _first_peer) = UnixStream::pair().unwrap();
+        let (second, _second_peer) = UnixStream::pair().unwrap();
+        let first_target = unsafe { libc::fcntl(first.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 300) };
+        assert!(first_target >= 300);
+        let second_target = first_target + 1;
+        assert_eq!(
+            unsafe { libc::dup2(second.as_raw_fd(), second_target) },
+            second_target
+        );
+        let mut scratch = Vec::with_capacity(2);
+        dup_to_targets(&[first_target, second_target], first_target, &mut scratch).unwrap();
+        assert!(!cloexec(first_target));
+        assert!(!cloexec(second_target));
+        assert_eq!(identity(first_target), identity(first.as_raw_fd()));
+        assert_eq!(identity(second_target), identity(second.as_raw_fd()));
+
+        dup_to_targets(&[second_target, first_target], first_target, &mut scratch).unwrap();
+        assert_eq!(identity(first_target), identity(second.as_raw_fd()));
+        assert_eq!(identity(second_target), identity(first.as_raw_fd()));
+        unsafe {
+            libc::close(first_target);
+            libc::close(second_target);
+        }
+    }
 }

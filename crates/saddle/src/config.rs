@@ -10,6 +10,7 @@ use crate::tools;
 use crate::tui::keys::Keys;
 use crate::tui::notify::Notify;
 use crate::tui::theme::ThemeTables;
+use saddle_cap::roots::normalize;
 use saddle_cap::sandbox;
 use saddle_cap::sandbox::Include;
 use saddle_limits::Budgets;
@@ -574,13 +575,25 @@ impl UserConfig {
                              absolute path (use ~/... for a path in your home directory)"
                         );
                     }
-                    Ok(path)
+                    Ok(normalize(&path))
                 }
             }
         };
+        let resolved = |path: &Path, written: &str| -> Result<PathBuf> {
+            sandbox_overrides::resolve_missing(path).with_context(|| {
+                format!("config.toml: [sandbox] entry `{written}` cannot be resolved")
+            })
+        };
         let check_protected = |path: &Path, written: &str| -> Result<()> {
+            let actual = resolved(path, written)?;
             for protected in protected {
-                if path.starts_with(protected) || protected.starts_with(path) {
+                let secret = sandbox_overrides::resolve_missing(protected)
+                    .with_context(|| format!("resolving protected path {}", protected.display()))?;
+                if path.starts_with(protected)
+                    || protected.starts_with(path)
+                    || actual.starts_with(&secret)
+                    || secret.starts_with(&actual)
+                {
                     bail!(
                         "config.toml: [sandbox] entry `{written}` names, contains or sits inside \
                          {}, which holds the policy, the audit log and the stored keys; no \
@@ -596,7 +609,7 @@ impl UserConfig {
                 .map(|entry| {
                     let path = resolve(entry.path())?;
                     check_protected(&path, entry.path())?;
-                    Ok(path)
+                    resolved(&path, entry.path())
                 })
                 .collect()
         };
@@ -733,6 +746,8 @@ mod tests {
     use super::*;
     use crate::tui::keys::Keys;
     use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::slice::from_ref;
 
     #[test]
     fn a_profile_is_layered_on_the_base_and_an_unknown_one_grants_nothing() {
@@ -921,6 +936,33 @@ mod tests {
 
         assert!(migrate(&config, &policies).unwrap().is_empty());
         assert_eq!(fs::read_to_string(&new).unwrap(), text);
+    }
+
+    #[test]
+    fn sandbox_paths_cannot_reach_protected_directories_through_dotdot_or_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let protected = dir.path().join("protected");
+        let other = dir.path().join("other");
+        fs::create_dir(&protected).unwrap();
+        fs::create_dir(&other).unwrap();
+        let link = dir.path().join("link");
+        symlink(&protected, &link).unwrap();
+        let roots = Roots::default();
+        for path in [other.join("../protected"), link] {
+            for section in ["read", "write"] {
+                let value = toml::Value::String(path.to_string_lossy().into_owned());
+                let text =
+                    format!("[sandbox]\n{section} = [{{ path = {value}, tools = [\"read\"] }}]\n");
+                let config: UserConfig = toml::from_str(&text).unwrap();
+                let error = config
+                    .sandbox_extras(&roots, from_ref(&protected))
+                    .unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("no sandbox entry may reach"),
+                    "{text}: {error:#}"
+                );
+            }
+        }
     }
 
     #[test]

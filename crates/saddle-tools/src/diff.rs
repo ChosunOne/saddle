@@ -63,6 +63,52 @@ pub fn lines(path: &str, old: &str, new: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+    use proptest::sample::select;
+
+    fn unicode_line() -> impl Strategy<Value = String> {
+        let alphabet = prop_oneof![
+            8 => select(vec![
+                'a', 'b', 'c', '0', '1', ' ', '\t', '\r', '-', '+', 'é', 'ø', '🙂', '𐍈', '終',
+            ]),
+            1 => any::<char>().prop_filter("line breaks are added separately", |c| *c != '\n'),
+        ];
+        vec(alphabet, 0..24).prop_map(|chars| chars.into_iter().collect())
+    }
+
+    fn text_pair() -> impl Strategy<Value = (String, String)> {
+        (
+            vec(unicode_line(), 0..10),
+            vec(unicode_line(), 0..4),
+            any::<bool>(),
+            any::<bool>(),
+            0usize..10,
+            0usize..4,
+        )
+            .prop_map(
+                |(old_lines, replacement, old_trailing, new_trailing, at, delete)| {
+                    let at = at.min(old_lines.len());
+                    let delete = delete.min(old_lines.len() - at);
+                    let mut new_lines = old_lines.clone();
+                    new_lines.splice(at..at + delete, replacement);
+                    let mut old = old_lines.join("\n");
+                    if old_trailing && !old_lines.is_empty() {
+                        old.push('\n');
+                    }
+                    let mut new = new_lines.join("\n");
+                    if new_trailing && !new_lines.is_empty() {
+                        new.push('\n');
+                    }
+                    (old, new)
+                },
+            )
+    }
+
+    fn unicode_path() -> impl Strategy<Value = String> {
+        vec(select(vec!['a', 'b', '/', '_', '.', 'é', '🙂', '𐍈']), 1..20)
+            .prop_map(|chars| chars.into_iter().collect())
+    }
 
     #[test]
     fn even_a_tiny_configured_diff_budget_is_respected() {
@@ -117,6 +163,50 @@ mod tests {
                 };
                 assert_eq!(budgets::using(&limits, || lines(path, &from, &to)), expect);
             }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
+        #[test]
+        fn generated_diffs_stay_within_budget_and_match_the_unbounded_cut(
+            (old, new) in text_pair(),
+            path in unicode_path(),
+            cap_seed in 0usize..=4096,
+        ) {
+            let uncapped = budgets::Budgets {
+                diff_present_bytes: 1 << 20,
+                ..budgets::Budgets::default()
+            };
+            let full = budgets::using(&uncapped, || lines(&path, &old, &new));
+            let cap = 1 + cap_seed % (full.len() + 2);
+            let limits = budgets::Budgets {
+                diff_present_bytes: cap,
+                ..budgets::Budgets::default()
+            };
+            let actual = budgets::using(&limits, || lines(&path, &old, &new));
+            let expected = if cap >= full.len() {
+                full.clone()
+            } else if cap == 1 {
+                "~".into()
+            } else {
+                format!("{}~\n", &full[..full.floor_char_boundary(cap - 2)])
+            };
+            prop_assert!(
+                actual.len() <= cap,
+                "output of {} bytes exceeds budget {}",
+                actual.len(),
+                cap
+            );
+            prop_assert_eq!(
+                actual,
+                expected,
+                "path={:?}, old={:?}, new={:?}, cap={}",
+                path,
+                old,
+                new,
+                cap
+            );
         }
     }
 }

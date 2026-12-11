@@ -1,6 +1,10 @@
 use std::fmt::Write as _;
+use std::io::Cursor;
 use std::str;
 use std::sync::OnceLock;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
@@ -103,7 +107,13 @@ pub fn draw(
 ) -> Option<String> {
     match protocol {
         Protocol::Kitty => Some(kitty_place(pixels, window, id)),
-        Protocol::Iterm2 => Some(iterm2(data, window.full.cols, window.rows)),
+        Protocol::Iterm2 => match crop_in(pixels, window, cell_px()) {
+            Some((y, height)) => {
+                let cropped = crop_png(data, y, height)?;
+                Some(iterm2(&cropped, window.full.cols, window.rows))
+            }
+            None => Some(iterm2(data, window.full.cols, window.rows)),
+        },
         Protocol::Text => None,
     }
 }
@@ -218,6 +228,31 @@ pub fn crop_in(pixels: (u32, u32), window: &Window, cell: (u32, u32)) -> Option<
     Some((top, bottom.saturating_sub(top).max(1)))
 }
 
+fn crop_png(data: &str, y: u32, height: u32) -> Option<String> {
+    let bytes = STANDARD.decode(data).ok()?;
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buffer = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buffer).ok()?;
+    let line = info.line_size;
+    let top = (y as usize).checked_mul(line)?;
+    let len = (height as usize).checked_mul(line)?;
+    let end = top.checked_add(len)?;
+    if end > info.buffer_size() {
+        return None;
+    }
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, info.width, height);
+        encoder.set_color(info.color_type);
+        encoder.set_depth(info.bit_depth);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(&buffer[top..end]).ok()?;
+    }
+    Some(STANDARD.encode(out))
+}
+
 fn iterm2(data: &str, cols: u16, rows: u16) -> String {
     format!(
         "\x1b]1337;File=inline=1;size={};width={cols};height={rows};preserveAspectRatio=1:{data}\x07",
@@ -236,7 +271,6 @@ pub fn fallback(name: &str, width: u32, height: u32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
 
     use super::*;
@@ -292,6 +326,62 @@ mod tests {
             Protocol::Iterm2
         );
         assert_eq!(detect(None, &env(&[("TERM", "xterm")])), Protocol::Text);
+    }
+
+    fn encode_rgba(width: u32, height: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(data).unwrap();
+        }
+        out
+    }
+
+    fn decode_rgba(data: &str) -> (u32, u32, Vec<u8>) {
+        let bytes = STANDARD.decode(data).unwrap();
+        let mut reader = png::Decoder::new(Cursor::new(bytes)).read_info().unwrap();
+        let mut buffer = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buffer).unwrap();
+        (info.width, info.height, buffer)
+    }
+
+    #[test]
+    fn an_iterm_image_is_cropped_to_its_visible_band() {
+        let cell = cell_px();
+        let full = Fit {
+            cols: 2,
+            rows: 4,
+            scaled: false,
+        };
+        let pixels = (u32::from(full.cols) * cell.0, u32::from(full.rows) * cell.1);
+        let mut rgba = Vec::new();
+        for y in 0..pixels.1 {
+            let band = (y / cell.1) as u8;
+            for _ in 0..pixels.0 {
+                rgba.extend_from_slice(&[band, 0, 0, 255]);
+            }
+        }
+        let data = STANDARD.encode(encode_rgba(pixels.0, pixels.1, &rgba));
+        let window = Window {
+            full,
+            from: 1,
+            rows: 2,
+        };
+        let escape = draw(Protocol::Iterm2, &data, pixels, &window, 1).unwrap();
+        let payload = escape
+            .rsplit_once(':')
+            .unwrap()
+            .1
+            .strip_suffix('\x07')
+            .unwrap();
+        let (width, height, cropped) = decode_rgba(payload);
+        assert_eq!((width, height), (pixels.0, 2 * cell.1));
+        assert_eq!(&cropped[..4], &[1, 0, 0, 255]);
+        let last = cropped.len() - 4;
+        assert_eq!(&cropped[last..], &[2, 0, 0, 255]);
     }
 
     #[test]

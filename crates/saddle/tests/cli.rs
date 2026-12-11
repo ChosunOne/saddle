@@ -3001,6 +3001,40 @@ fn a_sandbox_entry_naming_tools_lets_those_tools_reach_it() {
 }
 
 #[test]
+fn a_tool_path_with_dotdot_is_normalized_before_it_is_matched() {
+    let env = Env::new();
+    let home = tempfile::tempdir().unwrap();
+    let notes = home.path().join("notes");
+    let odd = home.path().join("odd");
+    fs::create_dir_all(&notes).unwrap();
+    fs::create_dir_all(&odd).unwrap();
+    fs::write(notes.join("n.md"), "notes\n").unwrap();
+    let mut table = toml::Table::new();
+    table.insert(
+        "path".into(),
+        odd.join("../notes").display().to_string().into(),
+    );
+    table.insert(
+        "tools".into(),
+        toml::Value::Array(vec!["read".into(), "ls".into()]),
+    );
+    set_sandbox_read(&env, toml::Value::Array(vec![toml::Value::Table(table)]));
+
+    let out = saddle_in(
+        &env,
+        home.path(),
+        &[
+            "tool",
+            "read",
+            &format!(r#"{{"path":"{}"}}"#, notes.join("n.md").display()),
+        ],
+    );
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(text.contains("notes"), "{text}");
+}
+
+#[test]
 fn a_sandbox_entry_naming_tools_allows_a_write_and_nothing_inside_it_is_reserved() {
     let env = Env::new();
     let home = tempfile::tempdir().unwrap();

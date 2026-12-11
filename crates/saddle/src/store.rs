@@ -113,7 +113,8 @@ const FIRST_AUDIT_SQL: &str =
 const LIST_SQL: &str = "SELECT id, updated, model, from_session, name, worker,
                     (SELECT COUNT(*) FROM nodes n
                       WHERE n.session = s.id AND n.kind = 'item'
-                        AND json_extract(n.body, '$.user') IS NOT NULL),
+                        AND (json_extract(n.body, '$.user') IS NOT NULL
+                             OR json_extract(n.body, '$.attached') IS NOT NULL)),
                     (SELECT COUNT(*) FROM nodes n WHERE n.session = s.id AND n.kind = 'item')
                FROM sessions s
               WHERE workspace = ?1
@@ -770,10 +771,28 @@ impl Store {
         self.leaf(session)
     }
 
+    #[cfg(test)]
     pub fn items_to(&self, leaf: Option<i64>) -> Result<Vec<Item>> {
         let mut items = VecDeque::new();
         for node in self.branch_to(leaf)? {
             replay_item(&mut items, &node);
+        }
+        Ok(items.into())
+    }
+
+    pub fn abandoned_items(&self, from: Option<i64>, to: Option<i64>) -> Result<Vec<Item>> {
+        let old = self.branch_to(from)?;
+        let new = self.branch_to(to)?;
+        let common = old
+            .iter()
+            .zip(&new)
+            .take_while(|(old, new)| old.id == new.id)
+            .count();
+        let mut items = VecDeque::new();
+        for node in &old[common..] {
+            if node.kind == kind::ITEM {
+                replay_item(&mut items, node);
+            }
         }
         Ok(items.into())
     }
@@ -1015,9 +1034,24 @@ impl Store {
             if node.kind != kind::ITEM {
                 continue;
             }
-            if let Ok(Item::User(text)) = serde_json::from_str::<Item>(&node.body) {
-                let line = text.lines().next().unwrap_or_default().trim();
-                return Ok(Some(line.to_owned()));
+            if let Ok(item) = serde_json::from_str::<Item>(&node.body) {
+                match item {
+                    Item::User(text) => {
+                        let line = text.lines().next().unwrap_or_default().trim();
+                        return Ok(Some(line.to_owned()));
+                    }
+                    Item::Attached { text, images } => {
+                        let line = text.lines().next().unwrap_or_default().trim();
+                        return Ok(Some(if !line.is_empty() {
+                            line.to_owned()
+                        } else if images.is_empty() {
+                            "(empty prompt)".to_owned()
+                        } else {
+                            "(image attachment)".to_owned()
+                        }));
+                    }
+                    _ => {}
+                }
             }
         }
         Ok(None)
@@ -2344,6 +2378,56 @@ mod tests {
         assert_eq!(listed[1].prompts, 2);
         assert!(!listed.iter().any(|x| x.id == empty));
         assert_eq!(s.latest().unwrap().unwrap().id, b);
+    }
+
+    #[test]
+    fn attachments_count_as_prompts_and_can_title_a_conversation() {
+        let s = store();
+        let attached = s.begin("p", "m").unwrap();
+        s.append(
+            &attached,
+            &Item::Attached {
+                text: "inspect this".into(),
+                images: Vec::new(),
+            },
+        )
+        .unwrap();
+        let listed = s.list().unwrap();
+        let summary = listed.iter().find(|row| row.id == attached).unwrap();
+        assert_eq!(summary.title, "inspect this");
+        assert_eq!(summary.prompts, 1);
+        assert_eq!(summary.messages, 1);
+
+        let both = s.begin("p", "m").unwrap();
+        s.append(&both, &Item::User("first prompt".into())).unwrap();
+        s.append(
+            &both,
+            &Item::Attached {
+                text: "second prompt".into(),
+                images: Vec::new(),
+            },
+        )
+        .unwrap();
+        let listed = s.list().unwrap();
+        let summary = listed.iter().find(|row| row.id == both).unwrap();
+        assert_eq!(summary.title, "first prompt");
+        assert_eq!(summary.prompts, 2);
+        assert_eq!(summary.messages, 2);
+
+        let empty = s.begin("p", "m").unwrap();
+        s.append(
+            &empty,
+            &Item::Attached {
+                text: String::new(),
+                images: Vec::new(),
+            },
+        )
+        .unwrap();
+        let listed = s.list().unwrap();
+        assert_eq!(
+            listed.iter().find(|row| row.id == empty).unwrap().title,
+            "(empty prompt)"
+        );
     }
 
     #[test]

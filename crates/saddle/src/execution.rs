@@ -132,10 +132,11 @@ pub fn prepare(
             Some(declared)
         }
     };
-    let listeners = match declared {
-        None => Vec::new(),
+    let (listeners, listen_names) = match declared {
+        None => (Vec::new(), Vec::new()),
         Some(declared) => match TcpListener::bind((declared.address, declared.port)) {
             Ok(socket) => {
+                let name = declared.name.clone();
                 session.audit.event(
                     Kind::Decision,
                     Some(who),
@@ -144,13 +145,13 @@ pub fn prepare(
                     json!({
                         "call_id":call,
                         "operation":"exec-listen",
-                        "name":declared.name,
+                        "name":name,
                         "address":declared.address.to_string(),
                         "port":declared.port,
                     }),
                     "inbound listener bound",
                 )?;
-                vec![socket]
+                (vec![socket], vec![name])
             }
             Err(error) => {
                 return Ok(Err(format!(
@@ -162,15 +163,7 @@ pub fn prepare(
     };
     let mut spec = lowered.spec;
     spec.open_files = Some(budgets::open_files() as u64);
-    spec.listen = listeners
-        .iter()
-        .map(|socket| {
-            socket
-                .local_addr()
-                .map(|address| address.to_string())
-                .unwrap_or_default()
-        })
-        .collect();
+    spec.listen = listen_names;
     Ok(Ok(Prepared {
         spec,
         deadline,

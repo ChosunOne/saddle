@@ -237,6 +237,39 @@ fn a_command_runs_under_the_descriptor_ceiling_its_spec_names() {
 }
 
 #[test]
+fn a_descriptor_ceiling_is_clamped_to_the_inherited_hard_limit() {
+    if !sandbox_available() {
+        return;
+    }
+    let mut inherited = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut inherited) } != 0 {
+        return;
+    }
+    let hard = if inherited.rlim_max == libc::RLIM_INFINITY {
+        1024
+    } else {
+        inherited.rlim_max.min(1024)
+    };
+    if hard < 256 {
+        return;
+    }
+    let lower = libc::rlimit {
+        rlim_cur: hard,
+        rlim_max: hard,
+    };
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lower) } != 0 {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut spec = fixture.spec("open-files");
+    spec.open_files = Some(4096);
+    assert_eq!(fixture.probe_spec(spec), format!("ok {hard} {hard}"));
+}
+
+#[test]
 fn a_host_bound_listener_reaches_the_sandboxed_process_as_descriptor_three() {
     if !sandbox_available() {
         return;

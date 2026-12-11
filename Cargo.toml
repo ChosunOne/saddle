@@ -90,6 +90,7 @@ toml_edit = "0.25"
 similar = "3"
 regex = "1"
 memchr = "2"
+proptest = "1"
 # The session store (D53). Bundled, so no system SQLite is required to build or run.
 rusqlite = { version = "0.43", features = ["bundled", "hooks", "limits"] }
 
@@ -103,3 +104,7 @@ libraries = [{ path = "lints/qualified-paths" }]
 [profile.dev]
 debug = 0
 strip = "debuginfo"
+
+[profile.standard-guest]
+inherits = "release"
+strip = "symbols"

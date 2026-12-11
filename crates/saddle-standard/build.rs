@@ -10,6 +10,8 @@ use saddle_wit::precompile_component;
 use sha2::{Digest, Sha256};
 use wit_component::ComponentEncoder;
 
+const GUEST_PROFILE: &str = "standard-guest";
+
 const NAMES: &[&str] = &[
     "read",
     "write",
@@ -89,7 +91,8 @@ fn from_source(workspace: &Path, artifacts: &Path, out: &Path) -> Result<(), Box
             "-p",
             "saddle-sdk",
             "--examples",
-            "--release",
+            "--profile",
+            GUEST_PROFILE,
             "--target",
             "wasm32-unknown-unknown",
         ])
@@ -104,7 +107,7 @@ fn from_source(workspace: &Path, artifacts: &Path, out: &Path) -> Result<(), Box
             "standard guest build failed; install the wasm32-unknown-unknown Rust target".into(),
         );
     }
-    let built = guests.join("wasm32-unknown-unknown/release/examples");
+    let built = guests.join(format!("wasm32-unknown-unknown/{GUEST_PROFILE}/examples"));
     let target = env::var("TARGET")?;
     let mut tools = Vec::with_capacity(NAMES.len());
     for name in NAMES {

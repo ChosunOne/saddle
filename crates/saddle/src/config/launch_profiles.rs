@@ -117,7 +117,7 @@ impl Definition {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Resolved {
     pub executable: PathBuf,
     pub description: Option<String>,
@@ -379,7 +379,7 @@ fn check_path(written: &str, protected: &[PathBuf]) -> Result<PathBuf> {
     Ok(path)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Baselines {
     digests: BTreeMap<PathBuf, Result<[u8; 32], String>>,
     claude_targets: BTreeMap<PathBuf, Result<PathBuf, String>>,
@@ -706,6 +706,36 @@ mod tests {
         assert_ne!(
             restarted.expected(&enabled["demo"], &executable).unwrap(),
             original
+        );
+    }
+
+    #[test]
+    fn a_cloned_baseline_keeps_the_original_digest_for_the_same_path() {
+        let temp = tempdir().unwrap();
+        let executable = temp.path().join("program");
+        fs::copy("/bin/true", &executable).unwrap();
+        let base = format!("[demo]\nexecutable = {executable:?}\nverify-sha256 = true\n");
+        let profiles = resolve(
+            toml::from_str(&base).unwrap(),
+            toml::from_str("").unwrap(),
+            &[],
+        )
+        .unwrap();
+        let profile = &profiles["demo"];
+        let mut original = Baselines::default();
+        original.enroll(&profiles);
+        let mut cloned = original.clone();
+        fs::copy("/bin/false", &executable).unwrap();
+        cloned.enroll(&profiles);
+        let mut fresh = Baselines::default();
+        fresh.enroll(&profiles);
+        assert_eq!(
+            cloned.expected(profile, &executable),
+            original.expected(profile, &executable)
+        );
+        assert_ne!(
+            fresh.expected(profile, &executable),
+            original.expected(profile, &executable)
         );
     }
 

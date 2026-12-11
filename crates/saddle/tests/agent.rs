@@ -1199,6 +1199,7 @@ fn tool_loop(api: Api) {
             "read",
             "saddle_check",
             "tasks",
+            "turn_status",
             "write"
         ]
     );
@@ -1332,6 +1333,63 @@ fn a_direct_mcp_tool_is_callable_without_a_search() {
     let mut second = String::new();
     strings(&seen[1].body, &mut second);
     assert!(second.contains("typed into the page"), "{second}");
+}
+
+#[test]
+fn reloading_drops_a_revoked_mcp_server_from_the_session() {
+    let call = json!({"name": "Ada"});
+    let (base, seen) = serve(vec![
+        sse_response(&Api::Anthropic.reply(
+            "Typing.",
+            &[("t1", "mcp__play__browser_type", call.clone())],
+        )),
+        sse_response(&Api::Anthropic.reply("first done", &[])),
+        sse_response(
+            &Api::Anthropic.reply("Typing again.", &[("t2", "mcp__play__browser_type", call)]),
+        ),
+        sse_response(&Api::Anthropic.reply("second done", &[])),
+    ]);
+    let env = mcp_env(Api::Anthropic, &base, "direct");
+    let mut child = env
+        .command(&["run", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"first\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while seen.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < deadline, "first turn did not finish");
+        thread::sleep(Duration::from_millis(10));
+    }
+    env.write_override("[agent]\n");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/reload\nsecond\n/quit\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let seen = seen.lock().unwrap();
+    let third = &seen[2].body;
+    assert!(!third["tools"].as_array().unwrap().iter().any(|tool| {
+        tool["name"]
+            .as_str()
+            .is_some_and(|name| name == "mcp__play__browser_type")
+    }));
+    let mut fourth = String::new();
+    strings(&seen[3].body, &mut fourth);
+    assert!(fourth.contains("mcp__play__browser_type"), "{fourth}");
+    assert!(
+        fourth.contains("not declared") || fourth.contains("not granted"),
+        "{fourth}"
+    );
 }
 
 #[test]

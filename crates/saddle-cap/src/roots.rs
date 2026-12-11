@@ -199,10 +199,7 @@ impl Roots {
         entries: impl IntoIterator<Item = (RootName, PathBuf)>,
         protected: &[PathBuf],
     ) -> Result<Self, RootError> {
-        let protected: Vec<PathBuf> = protected
-            .iter()
-            .map(|p| p.canonicalize().unwrap_or_else(|_| normalize(p)))
-            .collect();
+        let protected: Vec<PathBuf> = protected.iter().map(|p| resolve_missing(p)).collect();
         let mut out = BTreeMap::new();
         for (name, path) in entries {
             let canonical = path
@@ -270,6 +267,25 @@ impl Roots {
     }
 }
 
+fn resolve_missing(path: &Path) -> PathBuf {
+    let mut ancestor = path;
+    let mut suffix: Vec<PathBuf> = Vec::new();
+    while let Some(name) = ancestor.file_name() {
+        if let Ok(mut resolved) = ancestor.canonicalize() {
+            for part in suffix.iter().rev() {
+                resolved.push(part);
+            }
+            return normalize(&resolved);
+        }
+        suffix.push(PathBuf::from(name));
+        match ancestor.parent() {
+            Some(parent) => ancestor = parent,
+            None => break,
+        }
+    }
+    normalize(path)
+}
+
 pub fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -288,6 +304,7 @@ pub fn normalize(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn rel_paths_cannot_escape() {
@@ -322,6 +339,23 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_protected_tail_resolves_through_a_symlinked_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        fs::create_dir(&real).unwrap();
+        symlink(&real, &link).unwrap();
+        let roots = Roots::resolve(
+            [(RootName::workspace(), real.clone())],
+            &[link.join("saddle")],
+        );
+        assert!(matches!(
+            roots,
+            Err(RootError::ContainsProtected { protected, .. }) if protected == real.join("saddle")
+        ));
+    }
+
+    #[test]
     fn root_containing_protected_dir_is_refused() {
         let home = tempfile::tempdir().unwrap();
         let state = home.path().join(".local/state/saddle");
@@ -331,5 +365,103 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, RootError::ContainsProtected { .. }), "{err}");
+    }
+
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+    use proptest::string::string_regex;
+
+    fn component() -> impl Strategy<Value = String> {
+        string_regex("[A-Za-z0-9_. -]{1,12}")
+            .unwrap()
+            .prop_filter("a path component cannot be `.` or `..`", |part| {
+                part != "." && part != ".."
+            })
+    }
+
+    fn components() -> impl Strategy<Value = Vec<String>> {
+        vec(component(), 0..5)
+    }
+
+    fn rel_path() -> impl Strategy<Value = RelPath> {
+        components().prop_map(|parts| RelPath::new(parts.join("/")).unwrap())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn safe_rel_paths_round_trip(rel in rel_path()) {
+            let displayed = rel.to_string();
+            prop_assert_eq!(RelPath::new(&displayed).unwrap(), rel.clone());
+            prop_assert_eq!(RelPath::new(rel.as_slash()).unwrap(), rel.clone());
+            prop_assert_eq!(RelPath::new(rel.to_path()).unwrap(), rel.clone());
+            if rel.is_root() {
+                prop_assert_eq!(displayed, ".");
+                prop_assert!(rel.parent().is_none());
+            }
+        }
+
+        #[test]
+        fn safe_rel_path_join_and_parent_are_component_operations(
+            base in components(),
+            tail in components(),
+            leaf in component(),
+        ) {
+            let base_rel = RelPath::new(base.join("/")).unwrap();
+            let joined = base_rel.join(&tail.join("/")).unwrap();
+            let mut expected = base.clone();
+            expected.extend(tail);
+            prop_assert_eq!(joined, RelPath::new(expected.join("/")).unwrap());
+
+            let child = base_rel.join(&leaf).unwrap();
+            prop_assert_eq!(child.parent(), Some(base_rel.clone()));
+            let expected_child = if base_rel.is_root() {
+                leaf.clone()
+            } else {
+                format!("{}/{leaf}", base_rel)
+            };
+            prop_assert_eq!(child.to_string(), expected_child);
+        }
+
+        #[test]
+        fn rel_path_parent_walks_back_to_the_root(parts in components()) {
+            let mut current = RelPath::new(parts.join("/")).unwrap();
+            for part in parts.iter().rev() {
+                let parent = current.parent().unwrap();
+                prop_assert_eq!(parent.join(part).unwrap(), current);
+                current = parent;
+            }
+            prop_assert!(current.is_root());
+            prop_assert!(current.parent().is_none());
+        }
+
+        #[test]
+        fn roots_locate_the_paths_they_build(
+            root in prop::sample::select(vec![RootName::workspace(), RootName::tmp()]),
+            rel in rel_path(),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = dir.path().join("workspace");
+            let tmp = dir.path().join("tmp");
+            fs::create_dir(&workspace).unwrap();
+            fs::create_dir(&tmp).unwrap();
+            let roots = Roots::resolve(
+                [
+                    (RootName::workspace(), workspace),
+                    (RootName::tmp(), tmp),
+                ],
+                &[],
+            )
+            .unwrap();
+
+            let loc = Location::new(root, rel);
+            let path = roots.path_of(&loc).unwrap();
+            prop_assert_eq!(roots.locate(&path), Some(loc.clone()));
+            prop_assert_eq!(
+                roots.path_of(&roots.locate(&path).unwrap()),
+                Some(path)
+            );
+        }
     }
 }

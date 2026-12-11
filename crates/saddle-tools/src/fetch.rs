@@ -46,17 +46,26 @@ pub fn fetch_with(
         }
         Err(_) => return Err("HTTP body is not UTF-8 text".into()),
     };
-    let shown = prefix(body, budgets::presentation_bytes());
-    let mut text = format!(
-        "{}{sep}{content_type}\n\n{shown}",
+    let head = format!(
+        "{}{sep}{content_type}\n\n",
         reply.status,
         sep = if content_type.is_empty() { "" } else { " " },
     );
-    if reply.truncated || shown.len() < body.len() {
-        text.push_str("\n\n(body truncated at configured capture/presentation limit)");
+    let note = "\n\n(body truncated at configured capture/presentation limit)";
+    let limit = budgets::plugin_output_bytes();
+    let mut room = limit.saturating_sub(head.len());
+    let mut shown = prefix(body, budgets::presentation_bytes().min(room));
+    let truncated = reply.truncated || shown.len() < body.len();
+    if truncated {
+        room = room.saturating_sub(note.len());
+        shown = prefix(body, budgets::presentation_bytes().min(room));
     }
-    if text.len() > budgets::plugin_output_bytes() {
-        return Err("HTTP presentation exceeds limit".into());
+    let mut text = format!("{head}{shown}");
+    if truncated {
+        text.push_str(note);
+    }
+    if text.len() > limit {
+        text = prefix(&text, limit).to_owned();
     }
     Ok(text)
 }
@@ -97,5 +106,45 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn output_budget_includes_headers_and_the_truncation_note() {
+        let limits = budgets::Budgets {
+            presentation_bytes: 60 * 1024,
+            plugin_output_bytes: 1024,
+            ..budgets::Budgets::default()
+        };
+        budgets::using(&limits, || {
+            let text = fetch_with(r#"{"url":"https://example.test"}"#, |_| {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![Header {
+                        name: "content-type".into(),
+                        value: "x".repeat(100),
+                    }],
+                    body: vec![b'y'; 4096],
+                    truncated: false,
+                })
+            })
+            .unwrap();
+            assert!(text.len() <= 1024, "{}", text.len());
+            assert!(text.starts_with("200 "), "{text}");
+            assert!(text.contains("body truncated"), "{text}");
+
+            let text = fetch_with(r#"{"url":"https://example.test"}"#, |_| {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![Header {
+                        name: "content-type".into(),
+                        value: "x".repeat(2048),
+                    }],
+                    body: vec![b'y'; 4096],
+                    truncated: false,
+                })
+            })
+            .unwrap();
+            assert!(text.len() <= 1024, "{}", text.len());
+        });
     }
 }

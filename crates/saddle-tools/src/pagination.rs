@@ -232,9 +232,22 @@ pub(crate) fn read_text(
 
 #[cfg(test)]
 mod tests {
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+    use proptest::sample::select;
     use serde_json::json;
 
     use super::{budgets, read_with};
+
+    fn generated_text() -> impl Strategy<Value = String> {
+        let alphabet = prop_oneof![
+            8 => select(vec![
+                'a', 'b', 'c', '0', '1', ' ', '\t', '\r', '\n', 'é', 'ø', '🙂', '𐍈', '終',
+            ]),
+            1 => any::<char>().prop_filter("NUL bytes are rejected by the reader", |c| *c != '\0'),
+        ];
+        vec(alphabet, 0..180).prop_map(|chars| chars.into_iter().collect())
+    }
 
     fn expected(text: &str, first: usize, want: usize, cap: usize) -> String {
         let lines: Vec<_> = text.lines().collect();
@@ -356,6 +369,53 @@ mod tests {
                     });
                 }
             }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
+        #[test]
+        fn generated_pages_match_the_independent_model(
+            text in generated_text(),
+            range_bytes in 1usize..=24,
+            read_page_bytes in 1usize..=96,
+            read_page_lines in 1usize..=16,
+            first in 1usize..=30,
+            want in 1usize..=20,
+        ) {
+            let limits = budgets::Budgets {
+                range_bytes,
+                read_page_bytes,
+                read_page_lines,
+                ..budgets::Budgets::default()
+            };
+            let args = json!({
+                "path": "file",
+                "offset": first,
+                "limit": want,
+            })
+            .to_string();
+            let actual = budgets::using(&limits, || {
+                read_with(&args, |_, _, offset, limit| {
+                    let start = offset as usize;
+                    let end = (start + limit as usize).min(text.len());
+                    Ok((text.as_bytes()[start..end].to_vec(), end == text.len()))
+                })
+            })
+            .unwrap();
+            let expected = expected(&text, first, want.min(read_page_lines), read_page_bytes);
+            prop_assert_eq!(
+                actual,
+                expected,
+                "range_bytes={}, read_page_bytes={}, read_page_lines={}, first={}, want={}, \
+                 text={:?}",
+                range_bytes,
+                read_page_bytes,
+                read_page_lines,
+                first,
+                want,
+                text
+            );
         }
     }
 }

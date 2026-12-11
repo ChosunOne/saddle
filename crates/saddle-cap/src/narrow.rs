@@ -113,10 +113,116 @@ pub fn rules_of(grants: &Grants) -> Vec<&RuleId> {
 mod tests {
     use super::*;
     use crate::Principal;
-    use crate::policy::Policy;
+    use crate::policy::{Policy, UrlScheme};
     use crate::roots::{RelPath, Roots};
+    use proptest::prelude::*;
+    use proptest::strategy::Strategy;
     use std::fs;
     use std::path::Path;
+
+    fn host_label() -> impl Strategy<Value = String> {
+        prop::sample::select(vec![
+            "a", "b", "api", "example", "test", "x-1", "0", "node2",
+        ])
+        .prop_map(str::to_owned)
+    }
+
+    fn host_name() -> impl Strategy<Value = String> {
+        prop::collection::vec(host_label(), 1..=4).prop_map(|labels| labels.join("."))
+    }
+
+    fn host_pattern() -> impl Strategy<Value = HostPattern> {
+        prop_oneof![
+            host_name().prop_map(|host| HostPattern::parse(&host).unwrap()),
+            host_name().prop_map(|suffix| HostPattern::parse(&format!("*.{suffix}")).unwrap()),
+            Just(HostPattern::Any),
+        ]
+    }
+
+    fn covering_host_patterns() -> impl Strategy<Value = (HostPattern, HostPattern)> {
+        prop_oneof![
+            host_pattern().prop_map(|inner| (HostPattern::Any, inner)),
+            host_name().prop_map(|host| {
+                let pattern = HostPattern::parse(&host).unwrap();
+                (pattern.clone(), pattern)
+            }),
+            host_name().prop_map(|suffix| {
+                let pattern = HostPattern::parse(&format!("*.{suffix}")).unwrap();
+                (pattern.clone(), pattern)
+            }),
+            (host_name(), host_label()).prop_map(|(suffix, child)| {
+                (
+                    HostPattern::parse(&format!("*.{suffix}")).unwrap(),
+                    HostPattern::parse(&format!("{child}.{suffix}")).unwrap(),
+                )
+            }),
+            (host_name(), host_label(), host_label()).prop_map(|(suffix, child, grandchild)| {
+                (
+                    HostPattern::parse(&format!("*.{suffix}")).unwrap(),
+                    HostPattern::parse(&format!("*.{grandchild}.{child}.{suffix}")).unwrap(),
+                )
+            },),
+        ]
+    }
+
+    fn matching_host(pattern: &HostPattern) -> BoxedStrategy<String> {
+        match pattern {
+            HostPattern::Any => host_name().boxed(),
+            HostPattern::Exact(host) => {
+                let host = host.clone();
+                prop_oneof![Just(host.clone()), Just(host.to_ascii_uppercase())].boxed()
+            }
+            HostPattern::Suffix(suffix) => {
+                let suffix = suffix.clone();
+                (host_label(), host_label(), prop::bool::ANY)
+                    .prop_map(move |(child, grandchild, upper)| {
+                        let host = format!("{grandchild}.{child}.{suffix}");
+                        if upper {
+                            host.to_ascii_uppercase()
+                        } else {
+                            host
+                        }
+                    })
+                    .boxed()
+            }
+        }
+    }
+
+    fn covering_hosts() -> impl Strategy<Value = (HostPattern, HostPattern, String)> {
+        covering_host_patterns().prop_flat_map(|(outer, inner)| {
+            let host = matching_host(&inner);
+            (Just(outer), Just(inner), host)
+        })
+    }
+
+    fn covering_network() -> impl Strategy<Value = (UrlScheme, Option<u16>, Option<u16>)> {
+        (
+            prop::sample::select(vec![UrlScheme::Https, UrlScheme::Http, UrlScheme::Ssh]),
+            prop::sample::select(vec![22, 80, 443, 8080]),
+            prop::bool::ANY,
+            prop::bool::ANY,
+        )
+            .prop_map(|(scheme, effective, outer_default, inner_default)| {
+                let default = scheme.default_port();
+                let encode = |use_default| {
+                    if use_default && effective == default {
+                        None
+                    } else {
+                        Some(effective)
+                    }
+                };
+                (scheme, encode(outer_default), encode(inner_default))
+            })
+    }
+
+    fn net_template() -> NetGrant {
+        let policy = Policy::parse(
+            "version = 1\n[agent]\nnet = [{ host = \"seed.test\" }]\n",
+            &Roots::default(),
+        )
+        .unwrap();
+        policy.grants(&Principal::Agent).unwrap().net[0].clone()
+    }
 
     fn roots(dir: &Path) -> Roots {
         fs::create_dir_all(dir.join("tmp")).unwrap();
@@ -251,5 +357,44 @@ unix-sockets = ["/run/a.sock"]
         let policy = parsed(&text, &roots);
         let agent = agent_grants(&policy);
         assert!(narrow(agent, &agent.mcp[0].reach, "agent.mcp[0]").is_err());
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn covers_only_admits_hosts_the_outer_grant_matches(
+            (scheme, outer_port, inner_port) in covering_network(),
+            (outer_host, inner_host, host) in covering_hosts(),
+        ) {
+            let template = net_template();
+            let outer = NetGrant {
+                host: outer_host,
+                scheme,
+                port: outer_port,
+                ..template.clone()
+            };
+            let inner = NetGrant {
+                host: inner_host,
+                scheme,
+                port: inner_port,
+                ..template
+            };
+            prop_assert!(
+                covers(&outer, &inner),
+                "the generated inner grant must be covered"
+            );
+            prop_assert!(
+                inner.host.matches(&host),
+                "the generated host must exercise the inner grant"
+            );
+            prop_assert!(
+                outer.host.matches(&host),
+                "{:?} covers {:?}, but only the inner grant matches {:?}",
+                outer,
+                inner,
+                host,
+            );
+        }
     }
 }

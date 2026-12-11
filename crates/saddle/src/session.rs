@@ -57,7 +57,7 @@ use crate::mcp::Transport;
 use crate::paths::{Paths, find_workspace};
 use crate::plugins::hooks::Queue as EventQueue;
 use crate::plugins::services::State as ExtensionState;
-use crate::plugins::{Entry as PluginEntry, HostFailure, Registry as PluginRegistry};
+use crate::plugins::{Entry as PluginEntry, Registry as PluginRegistry};
 use crate::provider::ToolDef;
 use crate::questions::Questioner;
 use crate::store::{Snapshot, Store};
@@ -133,6 +133,7 @@ pub fn roots_for_validation() -> Result<Roots> {
     Ok(Roots::resolve(entries, &paths.protected())?)
 }
 
+#[derive(Clone)]
 pub struct Setup {
     pub sandbox_override: Option<SandboxSource>,
     pub launch_profiles: BTreeMap<String, LaunchProfile>,
@@ -662,10 +663,10 @@ fn configured_tool_roots(setup: &Setup) -> Vec<ToolRoot> {
         let actual = base.canonicalize().unwrap_or_else(|_| base.clone());
         roots.push(ToolRoot {
             name,
-            dir: path.dir.clone(),
+            dir: base.clone(),
             tools: path.tools.clone(),
             written: path.written.clone(),
-            handle: fs_access::root(&path.dir).ok(),
+            handle: fs_access::root(&base).ok(),
             protected: protected.iter().any(|secret| {
                 [&base, &actual]
                     .iter()
@@ -843,6 +844,8 @@ impl Session {
             "worker session opened",
         )?;
         let file_roots = setup.open_file_roots()?;
+        let mut launch_baselines = self.launch_baselines.clone();
+        launch_baselines.enroll(&setup.launch_profiles);
         let mut session = Self {
             extensions: Default::default(),
             turn_status: None,
@@ -850,7 +853,7 @@ impl Session {
             tasks: Tasks::default(),
             file_roots,
             plugins: PluginRegistry::new(setup.plugins.clone()),
-            launch_baselines: LaunchBaselines::default(),
+            launch_baselines,
             setup,
             engine: Engine::new(policy),
             audit,
@@ -898,11 +901,6 @@ impl Session {
         tools
     }
 
-    pub fn reload_plugins(&mut self) -> Result<()> {
-        self.plugins = self.plugins.reconfigured(self.setup.plugins.clone());
-        self.load_plugins()
-    }
-
     fn load_plugins(&mut self) -> Result<()> {
         let mut registry = mem::take(&mut self.plugins);
         let loaded = registry.load(self);
@@ -929,20 +927,35 @@ impl Session {
         )?;
         let policy = fresh.with_tool_roles(policy);
         let file_roots = fresh.open_file_roots()?;
+        let mcp_grants = policy
+            .grants(&Principal::Agent)
+            .map(|grants| grants.mcp.clone())
+            .unwrap_or_default();
         let workers = self.team.stop_all();
         tasks::stop_all(self)?;
+        let old_setup = self.setup.clone();
+        let old_engine = self.engine.clone();
+        let old_baselines = self.launch_baselines.clone();
+        let old_file_roots = self.setup.open_file_roots().ok();
+        let old_tool_roots = configured_tool_roots(&self.setup);
+        let mut old_mcp = mem::replace(
+            &mut self.mcp,
+            Registry::new(mcp_grants, fresh.mcp_servers.clone()),
+        );
+        let new_plugins = self.plugins.reconfigured(fresh.plugins.clone());
+        let old_plugins = mem::replace(&mut self.plugins, new_plugins);
         self.tasks = Tasks::default();
         self.plugin_events = Default::default();
         self.extensions = Default::default();
-        let before = self.setup.policy_sha256.clone();
         self.launch_baselines.enroll(&fresh.launch_profiles);
         self.setup = fresh;
         search_transport::trim_cache(self);
         self.tool_roots = configured_tool_roots(&self.setup);
         self.file_roots = file_roots;
         self.engine.replace_policy(policy);
-        self.audit
-            .event(
+        let before = old_setup.policy_sha256.clone();
+        let outcome = self.load_plugins().and_then(|()| {
+            self.audit.event(
                 Kind::Policy,
                 None,
                 None,
@@ -957,9 +970,27 @@ impl Session {
                     },
                 }),
                 "policy reloaded mid-session",
-            )
-            .map_err(|error| HostFailure(error.into()))?;
-        self.reload_plugins()
+            )?;
+            Ok(())
+        });
+        match outcome {
+            Ok(()) => {
+                old_mcp.close();
+                Ok(())
+            }
+            Err(error) => {
+                self.setup = old_setup;
+                self.engine = old_engine;
+                self.file_roots = old_file_roots.unwrap_or_default();
+                self.tool_roots = old_tool_roots;
+                self.launch_baselines = old_baselines;
+                self.mcp.close();
+                self.mcp = old_mcp;
+                self.plugins = old_plugins;
+                search_transport::trim_cache(self);
+                Err(error)
+            }
+        }
     }
 
     pub fn net_names_host(&self, who: &Principal, host: &str) -> bool {

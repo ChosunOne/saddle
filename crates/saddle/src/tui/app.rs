@@ -2496,6 +2496,17 @@ fn char_at(text: &str, col: u16) -> usize {
     text.chars().count()
 }
 
+fn char_in_cells(chars: &[char], col: usize) -> usize {
+    let mut width = 0;
+    for (index, ch) in chars.iter().enumerate() {
+        if width >= col {
+            return index;
+        }
+        width = width.saturating_add(ch.width().unwrap_or(0));
+    }
+    chars.len()
+}
+
 fn selected(
     chars: &[char],
     from: usize,
@@ -2509,8 +2520,11 @@ fn selected(
     let mut cursor = from;
     let mut block = false;
     for picture in on_row {
-        let start = usize::from(picture.column);
-        let end = start.saturating_add(usize::from(picture.cols));
+        let start = char_in_cells(chars, usize::from(picture.column));
+        let end = char_in_cells(
+            chars,
+            usize::from(picture.column).saturating_add(usize::from(picture.cols)),
+        );
         let (lo, hi) = (start.max(from), end.min(to));
         if lo >= hi || hi <= cursor {
             continue;
@@ -3496,6 +3510,31 @@ mod tests {
                 "by parts\n\n\\[\\int u\\,dv=uv-\\int v\\,du\\]\n\nso it holds\nif \\(x^2\\) then"
             )
         );
+    }
+
+    #[test]
+    fn a_copy_of_a_formula_after_wide_characters_uses_cell_columns() {
+        let mut a = app();
+        a.seen = Some(Seen {
+            area: Rect::new(0, 0, 40, 2),
+            top: 0,
+            lines: vec![format!("日本 {} then", " ".repeat(6))].into(),
+            pictures: vec![Source {
+                line: 0,
+                column: 5,
+                rows: 1,
+                cols: 6,
+                inline: true,
+                typst: false,
+                tex: "x^2".into(),
+            }],
+        });
+        a.selection = Some(Selection {
+            anchor: Cell { line: 0, ch: 0 },
+            focus: Cell { line: 0, ch: 40 },
+            dragging: false,
+        });
+        assert_eq!(a.selected_text().as_deref(), Some("日本 \\(x^2\\) then"));
     }
 
     #[test]

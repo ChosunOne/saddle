@@ -1323,7 +1323,29 @@ mod tests {
     };
     use crate::roots::{RelPath, RootName, Roots};
     use crate::scope::Scope;
+    use proptest::prelude::*;
     use std::collections::BTreeSet;
+
+    fn host_label() -> impl Strategy<Value = String> {
+        prop::sample::select(vec![
+            "a", "b", "api", "example", "test", "x-1", "0", "node2",
+        ])
+        .prop_map(str::to_owned)
+    }
+
+    fn host_name() -> impl Strategy<Value = String> {
+        prop::collection::vec(host_label(), 1..=4).prop_map(|labels| labels.join("."))
+    }
+
+    fn host_pattern() -> impl Strategy<Value = HostPattern> {
+        prop_oneof![
+            host_name().prop_map(|host| HostPattern::parse(&host).unwrap()),
+            host_name().prop_map(|suffix| HostPattern::parse(&format!("*.{suffix}")).unwrap()),
+            Just(HostPattern::parse("127.0.0.1").unwrap()),
+            Just(HostPattern::parse("2001:db8::1").unwrap()),
+            Just(HostPattern::Any),
+        ]
+    }
 
     fn roots() -> (tempfile::TempDir, Roots) {
         let dir = tempfile::tempdir().unwrap();
@@ -1838,6 +1860,49 @@ mcp = [{ server = "dev", tools = ["start"], launch = "dev-server" }]
             let text = format!("version = 1\n\n[agent]\n{body}\n");
             let err = Policy::parse(&text, &roots).unwrap_err().to_string();
             assert!(err.contains("agent.mcp[0]"), "{err}");
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn host_patterns_match_exact_hosts_and_strict_subdomains(
+            exact in host_name(),
+            suffix in host_name(),
+            child in host_label(),
+            grandchild in host_label(),
+        ) {
+            let exact_pattern = HostPattern::parse(&exact).unwrap();
+            let exact_child = format!("{child}.{exact}");
+            let exact_trailing = format!("{exact}.trailing");
+            prop_assert!(exact_pattern.matches(&exact));
+            prop_assert!(exact_pattern.matches(&exact.to_ascii_uppercase()));
+            prop_assert!(!exact_pattern.matches(&exact_child));
+            prop_assert!(!exact_pattern.matches(&exact_trailing));
+
+            let suffix_pattern = HostPattern::parse(&format!("*.{suffix}")).unwrap();
+            let child_suffix = format!("{child}.{suffix}");
+            let grandchild_suffix = format!("{grandchild}.{child}.{suffix}");
+            let upper_child_suffix = child_suffix.to_ascii_uppercase();
+            let prefixed_suffix = format!("x{suffix}");
+            prop_assert!(suffix_pattern.matches(&child_suffix));
+            prop_assert!(suffix_pattern.matches(&grandchild_suffix));
+            prop_assert!(suffix_pattern.matches(&upper_child_suffix));
+            prop_assert!(!suffix_pattern.matches(&suffix));
+            prop_assert!(!suffix_pattern.matches(&prefixed_suffix));
+        }
+
+        #[test]
+        fn host_pattern_display_round_trips(pattern in host_pattern()) {
+            let displayed = pattern.to_string();
+            prop_assert_eq!(HostPattern::parse(&displayed).unwrap(), pattern.clone());
+            let expected = match &pattern {
+                HostPattern::Exact(host) => host.clone(),
+                HostPattern::Suffix(suffix) => format!("*.{suffix}"),
+                HostPattern::Any => "*".to_owned(),
+            };
+            prop_assert_eq!(displayed, expected);
         }
     }
 }

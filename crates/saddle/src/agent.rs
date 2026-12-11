@@ -1405,19 +1405,13 @@ impl Agent {
         let id = self.saved.clone().context(
             "this conversation has not been saved yet, so there is nothing to go back to",
         )?;
-        let mut abandoned = store.items_to(store.current(&id)?)?;
+        let abandoned = store.abandoned_items(store.current(&id)?, node)?;
         store.rewind(&id, node)?;
-        let kept = store.items_to(store.current(&id)?)?.len();
         let loaded = store.load(&id)?;
         self.items = loaded.items.clone();
         self.context_tokens = 0;
         self.measured = 0;
         self.cost = loaded.cost;
-        let left = if abandoned.len() > kept {
-            abandoned.split_off(kept)
-        } else {
-            Vec::new()
-        };
         let resumed = Resumed {
             items: loaded.items,
             declared: loaded.declared,
@@ -1428,10 +1422,7 @@ impl Agent {
             conversation: Some(id.clone()),
             goal: loaded.goal,
         };
-        Ok(Rewound {
-            resumed,
-            abandoned: left,
-        })
+        Ok(Rewound { resumed, abandoned })
     }
 
     pub fn state(&mut self) -> Result<Resumed> {
@@ -3718,6 +3709,45 @@ mod tests {
         assert_eq!(agent.items.len(), 2);
         assert_eq!(back.abandoned, [Item::User("second".into())]);
         assert!(agent.rows().unwrap().len() >= 3);
+    }
+
+    #[test]
+    fn rewinding_before_a_compaction_abandons_the_raw_work_after_the_target() {
+        let store = Store::in_memory("/ws").unwrap();
+        let id = store.begin("p", "m").unwrap();
+        store.append(&id, &Item::User("first".into())).unwrap();
+        store
+            .append(&id, &Item::Assistant(vec![Part::Text("one".into())]))
+            .unwrap();
+        store.append(&id, &Item::User("second".into())).unwrap();
+        let second = store.current(&id).unwrap().unwrap();
+        store
+            .append(&id, &Item::Assistant(vec![Part::Text("two".into())]))
+            .unwrap();
+        store.compaction(&id, "summary", 2).unwrap();
+        store.append(&id, &Item::User("third".into())).unwrap();
+        store
+            .append(&id, &Item::Assistant(vec![Part::Text("three".into())]))
+            .unwrap();
+        let mut agent = agent_with(store, &id);
+
+        let back = agent.rewind(Some(second)).unwrap();
+        assert_eq!(
+            back.resumed.items,
+            [
+                Item::User("first".into()),
+                Item::Assistant(vec![Part::Text("one".into())]),
+                Item::User("second".into()),
+            ]
+        );
+        assert_eq!(
+            back.abandoned,
+            [
+                Item::Assistant(vec![Part::Text("two".into())]),
+                Item::User("third".into()),
+                Item::Assistant(vec![Part::Text("three".into())]),
+            ]
+        );
     }
 
     #[test]

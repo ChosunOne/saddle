@@ -174,18 +174,17 @@ pub fn read_with_media(
     if args.offset == 0 || args.limit == 0 {
         return Err("offset and limit must be positive integers".into());
     }
-    let head_bytes = CHUNK_BYTES.min(budgets::range_bytes() as u32);
-    let (mut bytes, mut eof) = read(
-        &args.root,
-        &args.path,
-        0,
-        CHUNK_BYTES.min(budgets::range_bytes() as u32),
-    )?;
-    if bytes.len() > head_bytes as usize || (bytes.is_empty() && !eof) {
+    let head_bytes = (CHUNK_BYTES as usize)
+        .min(budgets::range_bytes())
+        .min(budgets::image_bytes());
+    let (mut bytes, mut eof) = read(&args.root, &args.path, 0, head_bytes as u32)?;
+    if bytes.len() > head_bytes || (bytes.is_empty() && !eof) {
         return Err("invalid reply from range service".into());
     }
     while !eof {
-        let want = (budgets::image_bytes() - bytes.len()).min(budgets::range_bytes()) as u32;
+        let want = budgets::image_bytes()
+            .saturating_sub(bytes.len())
+            .min(budgets::range_bytes()) as u32;
         if want == 0 {
             return Err("image is over the 5120 KiB limit".into());
         }
@@ -398,6 +397,29 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn a_small_image_budget_is_enforced_without_underflow() {
+        let limits = budgets::Budgets {
+            image_bytes: 1024,
+            range_bytes: 65536,
+            ..budgets::Budgets::default()
+        };
+        budgets::using(&limits, || {
+            let data = vec![0; 20_000];
+            let error = read_with_media(
+                r#"{"path":"file","format":"image"}"#,
+                |_, _, offset, limit| {
+                    let start = offset as usize;
+                    let end = (start + limit as usize).min(data.len());
+                    Ok((data[start..end].to_vec(), end == data.len()))
+                },
+                |_, _| panic!("an oversized image must not be emitted"),
+            )
+            .unwrap_err();
+            assert!(error.contains("5120 KiB"), "{error}");
+        });
     }
 
     #[test]

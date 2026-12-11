@@ -171,7 +171,7 @@ pub fn apply(text: &str, hunks: &[Hunk<'_>]) -> Result<String, String> {
         lines.splice(at..at + hunk.old.len(), hunk.new.iter().copied());
     }
     let mut out = lines.join("\n");
-    if trailing && !out.is_empty() {
+    if trailing && !lines.is_empty() {
         out.push('\n');
     }
     Ok(out)
@@ -180,6 +180,9 @@ pub fn apply(text: &str, hunks: &[Hunk<'_>]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+    use proptest::string::string_regex;
 
     #[test]
     fn sections_context_and_moves_are_guest_owned() {
@@ -265,6 +268,29 @@ mod tests {
                 apply(&text, hunks).unwrap(),
                 format!("keep\nnew{}", if end.is_empty() { "" } else { "\n" })
             );
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn whole_file_hunks_match_a_line_model(
+            lines in vec(string_regex("[a-z ]{0,8}").unwrap(), 0..12),
+            replacement in vec(string_regex("[a-z ]{0,8}").unwrap(), 0..12),
+            trailing in any::<bool>(),
+        ) {
+            let mut text = lines.join("\n");
+            if trailing && !lines.is_empty() {
+                text.push('\n');
+            }
+            let old: Vec<&str> = text.lines().collect();
+            prop_assume!(!old.is_empty());
+            let new: Vec<&str> = replacement.iter().map(String::as_str).collect();
+            let hunk = Hunk { at: "@@", old, new };
+            let mut expected = replacement.join("\n");
+            if (text.ends_with('\n') || text.is_empty()) && !replacement.is_empty() {
+                expected.push('\n');
+            }
+            prop_assert_eq!(apply(&text, &[hunk]).unwrap(), expected);
         }
     }
 }
