@@ -21,6 +21,34 @@ pub struct ContextFile {
     pub text: String,
 }
 
+fn escaped_attribute(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' => out.push_str("&#9;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub(crate) fn render(file: &ContextFile, cfg: &ContextConfig) -> String {
+    let body = file.text.trim_end();
+    match cfg.model_file_name(&file.label) {
+        Some(name) => format!(
+            "<instructions file=\"{}\">\n{body}\n</instructions>",
+            escaped_attribute(name)
+        ),
+        None => format!("<instructions>\n{body}\n</instructions>"),
+    }
+}
+
 pub(crate) fn home() -> Option<PathBuf> {
     env::var_os("HOME")
         .filter(|h| !h.is_empty())
@@ -143,6 +171,7 @@ pub fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ContextFileName;
     use std::fs;
 
     #[test]
@@ -163,6 +192,34 @@ mod tests {
     }
 
     #[test]
+    fn instruction_tags_can_rename_or_hide_the_file() {
+        let file = ContextFile {
+            label: "crates/AGENTS.md".into(),
+            text: "be terse\n".into(),
+        };
+        assert_eq!(
+            render(&file, &ContextConfig::default()),
+            "<instructions file=\"crates/AGENTS.md\">\nbe terse\n</instructions>"
+        );
+        let named = ContextConfig {
+            file_name: Some(ContextFileName::Name("Project \"rules\"".into())),
+            ..ContextConfig::default()
+        };
+        assert_eq!(
+            render(&file, &named),
+            "<instructions file=\"Project &quot;rules&quot;\">\nbe terse\n</instructions>"
+        );
+        let hidden = ContextConfig {
+            file_name: Some(ContextFileName::Shown(false)),
+            ..ContextConfig::default()
+        };
+        assert_eq!(
+            render(&file, &hidden),
+            "<instructions>\nbe terse\n</instructions>"
+        );
+    }
+
+    #[test]
     fn long_files_are_cut_with_a_note() {
         let text = cap("é".repeat(MAX_FILE_BYTES));
         assert!(text.ends_with(&format!("of {} bytes]", 2 * MAX_FILE_BYTES)));
@@ -179,6 +236,7 @@ mod tests {
         let off = ContextConfig {
             global: Some(String::new()),
             claude_fallback: None,
+            ..ContextConfig::default()
         };
         assert_eq!(global_file(&off, &paths), None);
         fs::write(paths.config.join("AGENTS.md"), "be terse").unwrap();
@@ -192,6 +250,7 @@ mod tests {
         let custom = ContextConfig {
             global: Some(elsewhere.display().to_string()),
             claude_fallback: Some(false),
+            ..ContextConfig::default()
         };
         assert_eq!(global_file(&custom, &paths), Some(elsewhere));
     }

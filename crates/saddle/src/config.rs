@@ -96,11 +96,30 @@ pub struct UiConfig {
     pub math_scale: Option<f32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum ContextFileName {
+    Name(String),
+    Shown(bool),
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ContextConfig {
     pub global: Option<String>,
     pub claude_fallback: Option<bool>,
+    #[serde(alias = "label")]
+    pub file_name: Option<ContextFileName>,
+}
+
+impl ContextConfig {
+    pub fn model_file_name<'a>(&'a self, actual: &'a str) -> Option<&'a str> {
+        match &self.file_name {
+            None | Some(ContextFileName::Shown(true)) => Some(actual),
+            Some(ContextFileName::Shown(false)) => None,
+            Some(ContextFileName::Name(name)) => Some(name),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -843,6 +862,27 @@ mod tests {
             let error = format!("{:#}", UserConfig::load(&path).unwrap_err());
             assert!(error.contains(expected), "{text}: {error}");
         }
+    }
+
+    #[test]
+    fn instruction_file_names_can_be_replaced_or_hidden() {
+        let config: UserConfig =
+            toml::from_str("[context]\nfile-name = \"Project rules\"\n").unwrap();
+        assert_eq!(
+            config.context.model_file_name("AGENTS.md"),
+            Some("Project rules")
+        );
+        let config: UserConfig = toml::from_str("[context]\nfile-name = false\n").unwrap();
+        assert_eq!(config.context.model_file_name("AGENTS.md"), None);
+        let config: UserConfig = toml::from_str("[context]\nfile-name = true\n").unwrap();
+        assert_eq!(
+            config.context.model_file_name("AGENTS.md"),
+            Some("AGENTS.md")
+        );
+        let config: UserConfig = toml::from_str("[context]\nlabel = \"Guide\"\n").unwrap();
+        assert_eq!(config.context.model_file_name("AGENTS.md"), Some("Guide"));
+        let invalid: Result<UserConfig, _> = toml::from_str("[context]\nfile-name = 3\n");
+        assert!(invalid.is_err());
     }
 
     #[test]

@@ -9,7 +9,7 @@ use saddle_cap::{RelPath, Roots};
 use saddle_policy::audit::sha256_hex;
 use serde::Deserialize;
 
-use super::{SandboxConfig, SandboxEntry, UserConfig};
+use super::{ContextFileName, SandboxConfig, SandboxEntry, UserConfig};
 use crate::fs_access;
 use crate::mcp;
 use crate::paths::Paths;
@@ -19,6 +19,13 @@ use crate::paths::Paths;
 struct Lists {
     read: Option<Vec<SandboxEntry>>,
     write: Option<Vec<SandboxEntry>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+struct ContextOverlay {
+    #[serde(alias = "label")]
+    file_name: Option<ContextFileName>,
 }
 
 #[derive(Clone)]
@@ -90,6 +97,7 @@ pub fn apply(
             "sandbox",
             "launch-profiles",
             "mcp",
+            "context",
         ]
         .contains(&key.as_str())
         {
@@ -123,6 +131,22 @@ pub fn apply(
                     )
                 })?;
             }
+        }
+    }
+    if let Some(value) = doc.get("context") {
+        if !doc
+            .get("workspace")
+            .and_then(|value| value.as_str())
+            .is_some_and(|claimed| same_workspace(claimed, workspace))
+        {
+            bail!("context overrides require a matching canonical workspace line");
+        }
+        let overlay: ContextOverlay = value
+            .clone()
+            .try_into()
+            .with_context(|| format!("invalid workspace override {}", path.display()))?;
+        if let Some(file_name) = overlay.file_name {
+            user.context.file_name = Some(file_name);
         }
     }
     let mut mcp = BTreeSet::new();
@@ -268,8 +292,8 @@ mod tests {
 
     use saddle_cap::{RootName, Roots};
 
-    use super::{merge, validate_global};
-    use crate::config::{SandboxConfig, SandboxEntry};
+    use super::{apply, merge, validate_global};
+    use crate::config::{ContextConfig, ContextFileName, SandboxConfig, SandboxEntry, UserConfig};
 
     fn paths(values: &[&str]) -> Vec<SandboxEntry> {
         values
@@ -290,6 +314,55 @@ mod tests {
         let roots = Roots::resolve([(RootName::workspace(), workspace)], &[]).unwrap();
         let entry = format!("+{}/missing", alias.display());
         assert!(merge(&[], paths(&[&entry]), &roots, &[protected]).is_err());
+    }
+
+    #[test]
+    fn context_file_name_is_a_workspace_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let mut user = UserConfig {
+            context: ContextConfig {
+                file_name: Some(ContextFileName::Name("Global rules".into())),
+                ..ContextConfig::default()
+            },
+            ..UserConfig::default()
+        };
+        let text = format!(
+            "workspace = {:?}\n[context]\nfile-name = false\n",
+            workspace.display().to_string()
+        );
+        let doc: toml::Table = toml::from_str(&text).unwrap();
+        apply(
+            &mut user,
+            &[],
+            &Roots::default(),
+            &workspace,
+            &temp.path().join("policy.toml"),
+            &text,
+            &doc,
+        )
+        .unwrap();
+        assert_eq!(user.context.model_file_name("AGENTS.md"), None);
+
+        let text = "workspace = \"/somewhere/else\"\n[context]\nfile-name = \"Other\"\n";
+        let doc: toml::Table = toml::from_str(text).unwrap();
+        let error = apply(
+            &mut user,
+            &[],
+            &Roots::default(),
+            &workspace,
+            &temp.path().join("policy.toml"),
+            text,
+            &doc,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            format!("{error:#}").contains("context overrides require"),
+            "{error:#}"
+        );
     }
 
     #[test]

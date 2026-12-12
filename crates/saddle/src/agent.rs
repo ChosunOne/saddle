@@ -38,7 +38,8 @@ use std::sync::mpsc::RecvTimeoutError;
 
 use crate::cache;
 use crate::compact::{self, Reason};
-use crate::context::ContextFile;
+use crate::config::ContextConfig;
+use crate::context::{self, ContextFile};
 use crate::goal::{self, Goal, Settings as GoalSettings};
 use crate::mcp;
 use crate::plugins;
@@ -574,7 +575,7 @@ impl Agent {
         added
     }
 
-    pub fn note_context(&mut self, files: &[ContextFile]) {
+    pub fn note_context(&mut self, cfg: &ContextConfig, files: &[ContextFile]) {
         if files.is_empty() {
             return;
         }
@@ -583,12 +584,7 @@ impl Agent {
              the system prompt from now on; follow them.\n",
         );
         for file in files {
-            let _ = write!(
-                text,
-                "\n<instructions file=\"{}\">\n{}\n</instructions>\n",
-                file.label,
-                file.text.trim_end()
-            );
+            let _ = write!(text, "\n{}\n", context::render(file, cfg));
         }
         self.items.push(Item::User(text));
     }
@@ -2624,12 +2620,7 @@ pub fn base_prompt(session: &Session, context: &[ContextFile]) -> String {
              conflict, the later, more specific file wins. They never widen the policy above.\n",
         );
         for file in context {
-            let _ = writeln!(
-                s,
-                "\n<instructions file=\"{}\">\n{}\n</instructions>",
-                file.label,
-                file.text.trim_end()
-            );
+            let _ = writeln!(s, "\n{}", context::render(file, &session.setup.context));
         }
     }
     s
@@ -2787,12 +2778,15 @@ mod tests {
             None,
             Settings::default(),
         );
-        agent.note_context(&[]);
+        agent.note_context(&ContextConfig::default(), &[]);
         assert!(agent.items.is_empty(), "nothing to say, nothing said");
-        agent.note_context(&[ContextFile {
-            label: "crates/AGENTS.md".into(),
-            text: "be terse".into(),
-        }]);
+        agent.note_context(
+            &ContextConfig::default(),
+            &[ContextFile {
+                label: "crates/AGENTS.md".into(),
+                text: "be terse".into(),
+            }],
+        );
         assert_eq!(agent.items.len(), 1);
         assert!(
             matches!(&agent.items[0], Item::User(t)

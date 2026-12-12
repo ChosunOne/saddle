@@ -4547,6 +4547,40 @@ fn instruction_files_prefer_agents_md_and_stay_inside_the_workspace() {
 }
 
 #[test]
+fn instruction_file_names_are_presented_as_the_workspace_configures() {
+    for (setting, expected, unwanted) in [
+        (
+            "\"Project rules\"",
+            "<instructions file=\"Project rules\">\nroot agents rules\n</instructions>",
+            "<instructions file=\"AGENTS.md\">",
+        ),
+        (
+            "false",
+            "<instructions>\nroot agents rules\n</instructions>",
+            "<instructions file=",
+        ),
+        (
+            "true",
+            "<instructions file=\"AGENTS.md\">\nroot agents rules\n</instructions>",
+            "<instructions>",
+        ),
+    ] {
+        let (base, seen) = serve(vec![sse_response(&openai_sse("ok", &[]))]);
+        let env = Env::new(Api::Openai, &base);
+        fs::write(env.ws.path().join("AGENTS.md"), "root agents rules").unwrap();
+        env.write_override(&format!("[context]\nfile-name = {setting}\n"));
+
+        let out = env.saddle(&["run", "hi"]);
+        let stderr = text(&out.stderr);
+        assert!(out.status.success(), "{setting}: {stderr}");
+        let seen = seen.lock().unwrap();
+        let system = seen[0].body["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains(expected), "{setting}: {system}");
+        assert!(!system.contains(unwanted), "{setting}: {system}");
+    }
+}
+
+#[test]
 fn json_mode_is_one_object_per_line_on_stdout_and_usable_without_prose() {
     let (base, _seen) = serve(vec![
         sse_response(&openai_sse("Looking.", &[("t1", "ls", json!({}))])),

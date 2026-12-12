@@ -510,7 +510,7 @@ pub(crate) fn work(
                 let notes = match context::load(&mut session, &cfg, &paths) {
                     Ok((files, refused)) => {
                         let added = agent.rebuild_prompt(&session, files.clone());
-                        agent.note_context(&added);
+                        agent.note_context(&cfg, &added);
                         let mut notes = refused;
                         if !added.is_empty() {
                             let labels: Vec<&str> =

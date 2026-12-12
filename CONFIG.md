@@ -405,7 +405,7 @@ display or spending problem rather than a permission one.
   {quota} {tasks} {workspace}`), and math scale.
 - `[keys]` — only the moves with no printable default: the ends of the branches in `/tree`.
 - `[themes.<name>]` — colours by role, `extends` a built-in, `vars` for shared values.
-- `[context]` — which instruction files load (`AGENTS.md`, `AGENTS.local.md`, `CLAUDE.md` fallback).
+- `[context]` — which instruction files load (`AGENTS.md`, `AGENTS.local.md`, `CLAUDE.md` fallback), and the `file-name` the model sees in their tags, which a protected workspace file can replace or hide (D252).
 - `[skills]` — discovery on/off and how many are advertised. A skill is *instructions, never
   authority*: its `allowed-tools` line is ignored, and loading one is an ordinary `read` through the
   policy.

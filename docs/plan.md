@@ -5709,6 +5709,15 @@ seccomp user notification and network/mount namespaces are not emulated. Where a
 no honest macOS equivalent, the backend either refuses it or records the narrower behavior rather
 than silently claiming parity.
 
+**D252.** The name in an `<instructions file="...">` tag is presentation, not a second name for
+the file or a change to what D32 loads. `[context] file-name` replaces the source label with one
+configured name, `false` omits the attribute so the tag is `<instructions>`, and `true` restores
+the source labels. The base config may set it, and the protected per-workspace override file may
+set `[context] file-name` with its canonical `workspace` line; that section accepts nothing else
+and inherits when absent. Discovery, precedence, the policy read, user-facing notes and the audit's
+source path and content hash are unchanged: the model may see a chosen label while the person and
+the log keep the real one.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

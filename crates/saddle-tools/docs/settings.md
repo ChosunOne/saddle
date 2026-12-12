@@ -20,7 +20,7 @@ Saddle keeps two directories, both outside every root:
 | --- | --- |
 | `$XDG_CONFIG_HOME/saddle/config.toml` | every setting below, in one file; `~/.config/saddle` when the variable is unset |
 | `$XDG_CONFIG_HOME/saddle/AGENTS.md` | the global instruction file, until `[context] global` names another (D32) |
-| `$XDG_CONFIG_HOME/saddle/policies/--<path>--.toml` | one protected overrides file per workspace: grants, sandbox lists, launch profiles and MCP servers (D63, D158, D184, D228) |
+| `$XDG_CONFIG_HOME/saddle/policies/--<path>--.toml` | one protected overrides file per workspace: grants, sandbox lists, launch profiles, MCP servers and instruction-file presentation (D63, D158, D184, D228, D252) |
 | `$XDG_STATE_HOME/saddle/sessions.db` | the saved conversations, as a tree per workspace (D53) |
 | `$XDG_STATE_HOME/saddle/auth.json` | the keys and OAuth tokens `/login` stores (D85) |
 | `$XDG_STATE_HOME/saddle/models.json` | each endpoint's model list, context windows and prices (D34) |
@@ -29,7 +29,8 @@ Saddle keeps two directories, both outside every root:
 The workspace file's name is a readable encoding of the directory and is allowed to be approximate:
 the `workspace = "..."` line inside it is what counts, and a session refuses a file naming a
 different directory. It holds `[agent]` grants, `[plugin.<id>]` grants, `[sandbox]` lists,
-`[launch-profiles.<name>]` definitions and `[mcp.<name>]` servers; what it does not mention is taken
+`[launch-profiles.<name>]` definitions, `[mcp.<name>]` servers and the `[context] file-name`
+presentation setting; what it does not mention is taken
 from the base, and what it does mention replaces that scope for this directory, wider or narrower. It
 can also override individual [launch-profile fields](#launch-profiles) and individual
 [mcp fields](#mcp). Nothing in it is reachable by the agent: the file is person-written, and only a
@@ -631,6 +632,21 @@ steps, not the loop.
 down to the starting directory each directory's `AGENTS.md` (or `CLAUDE.md`), then its
 `AGENTS.local.md`. `global` names another file and an empty string turns the global one off;
 `claude-fallback` (default `true`) reads `CLAUDE.md` where there is no `AGENTS.md`.
+
+`file-name` controls only the name the model sees in the instruction tag (D252). The default is
+the source label. A string uses that name for every instruction file, `false` omits the `file`
+attribute, and `true` restores the source labels:
+
+```toml
+[context]
+file-name = "Project instructions"
+# file-name = false
+```
+
+This does not change which files are read, their order, the user-facing notes or the source path
+and hash in the audit record. The protected workspace override file may set `[context] file-name`
+with its canonical `workspace` line; it accepts no other `[context]` field and inherits the setting
+when it says nothing. `label` is accepted as an alias for `file-name`.
 
 ## skills
 

@@ -812,7 +812,7 @@ fn line_turn(
             let paths = session.setup.paths.clone();
             let (files, refused) = context::load(session, &cfg, &paths)?;
             let added = agent.rebuild_prompt(session, files);
-            agent.note_context(&added);
+            agent.note_context(&cfg, &added);
             for file in &added {
                 out.info(&format!("instructions reloaded: {}", file.label));
             }

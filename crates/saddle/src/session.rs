@@ -73,8 +73,8 @@ pub fn workspace_header(workspace: &Path) -> String {
     )
 }
 
-pub const WORKSPACE_POLICY_HEADER: &str = r#"# This workspace's overrides, laid over config.toml (grants, sandbox paths, launch profiles and
-# mcp servers).
+pub const WORKSPACE_POLICY_HEADER: &str = r#"# This workspace's overrides, laid over config.toml (grants, sandbox paths, launch profiles,
+# mcp servers and the name shown to the model for instruction files).
 #
 # The `workspace` line above is the directory this file governs. The name is only a readable
 # encoding of that path and is allowed to be approximate; this line is what counts, and a session
@@ -90,6 +90,8 @@ pub const WORKSPACE_POLICY_HEADER: &str = r#"# This workspace's overrides, laid 
 # [launch-profiles.NAME] and [mcp.NAME] define what this directory alone runs, or tune a name
 # config.toml already declares; an inherited name keeps the executable or URL it was given, so
 # run something else under a new name. [mcp] here needs the `workspace` line above.
+# [context] file-name changes or hides the name in <instructions file="..."> tags; false hides
+# the attribute and true restores the source labels. It changes presentation, not what is read.
 "#;
 
 pub fn profile_report(setup: &Setup) -> String {
