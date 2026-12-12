@@ -118,6 +118,71 @@ fn open_pty() -> io::Result<(File, File)> {
     Ok(unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) })
 }
 
+#[derive(Default)]
+struct FrameLog {
+    bytes: Vec<u8>,
+    cursor_replies: usize,
+}
+
+impl FrameLog {
+    fn pump(&mut self, master: &mut File, wait_ms: i32) -> bool {
+        let mut poll = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let count = unsafe { libc::poll(&mut poll, 1, wait_ms) };
+        if count <= 0 || poll.revents & libc::POLLIN == 0 {
+            return false;
+        }
+        let mut chunk = [0; 8192];
+        let read = master.read(&mut chunk).unwrap();
+        if read == 0 {
+            return false;
+        }
+        self.bytes.extend_from_slice(&chunk[..read]);
+        let queries = self
+            .bytes
+            .windows(4)
+            .filter(|window| *window == b"\x1b[6n")
+            .count();
+        while self.cursor_replies < queries {
+            master.write_all(b"\x1b[1;1R").unwrap();
+            self.cursor_replies += 1;
+        }
+        true
+    }
+
+    fn drain(&mut self, master: &mut File) {
+        while self.pump(master, 20) {}
+    }
+
+    fn wait(&mut self, child: &mut Attached, master: &mut File, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let start = self.bytes.len();
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "waiting for {text:?}: {}",
+                String::from_utf8_lossy(&self.bytes)
+            );
+            self.pump(master, 30);
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "dashboard exited early: {}",
+                String::from_utf8_lossy(&self.bytes)
+            );
+            let needle = text.as_bytes();
+            if self.bytes[start..]
+                .windows(needle.len())
+                .any(|window| window == needle)
+            {
+                return;
+            }
+        }
+    }
+}
+
 fn switch_and_detach(mut command: Command, mut master: File, slave: File) {
     command
         .stdin(slave.try_clone().unwrap())
@@ -132,46 +197,30 @@ fn switch_and_detach(mut command: Command, mut master: File, slave: File) {
         });
     }
     let mut child = Attached(command.spawn().unwrap());
-    wait_for_frame(&mut child, &mut master, "Saddle sessions");
-    master.write_all(b"\r").unwrap();
-    wait_for_frame(&mut child, &mut master, "ctrl+]");
-    master.write_all(b"preserved-native-draft").unwrap();
-    wait_for_frame(&mut child, &mut master, "preserved-native-draft");
-    master.write_all(b"\x1d").unwrap();
-    wait_for_frame(&mut child, &mut master, "Saddle sessions");
-    master.write_all(b"\r").unwrap();
-    wait_for_frame(&mut child, &mut master, "preserved-native-draft");
-    master.write_all(b"\x1d").unwrap();
-    wait_for_frame(&mut child, &mut master, "Saddle sessions");
-    master.write_all(b"q").unwrap();
+    let mut frames = FrameLog::default();
+    frames.wait(&mut child, &mut master, "Saddle sessions");
+    for (input, expected) in [
+        (&b"\r"[..], "ctrl+]"),
+        (&b"preserved-native-draft"[..], "preserved-native-draft"),
+        (&b"\x1d"[..], "Saddle sessions"),
+        (&b"\r"[..], "preserved-native-draft"),
+        (&b"\x1d"[..], "Saddle sessions"),
+    ] {
+        frames.drain(&mut master);
+        master.write_all(input).unwrap();
+        frames.wait(&mut child, &mut master, expected);
+    }
+    let mut next_quit = Instant::now();
     until(|| {
+        frames.pump(&mut master, 0);
+        if Instant::now() >= next_quit {
+            master.write_all(b"q").unwrap();
+            next_quit = Instant::now() + Duration::from_millis(500);
+        }
         child.0.try_wait().unwrap().is_some_and(|status| {
             assert!(status.success(), "dashboard failed to detach: {status}");
             true
         })
-    });
-}
-
-fn wait_for_frame(child: &mut Attached, master: &mut File, text: &str) {
-    let mut rendered = Vec::new();
-    until(|| {
-        let mut poll = libc::pollfd {
-            fd: master.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let count = unsafe { libc::poll(&mut poll, 1, 30) };
-        if count > 0 && poll.revents & libc::POLLIN != 0 {
-            let mut chunk = [0; 8192];
-            let read = master.read(&mut chunk).unwrap();
-            rendered.extend_from_slice(&chunk[..read]);
-        }
-        assert!(
-            child.0.try_wait().unwrap().is_none(),
-            "dashboard exited early: {}",
-            String::from_utf8_lossy(&rendered)
-        );
-        String::from_utf8_lossy(&rendered).contains(text)
     });
 }
 

@@ -61,6 +61,17 @@ pub fn read(paths: &Paths, path: &Path) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
+pub(crate) fn same_workspace(claimed: &str, workspace: &Path) -> bool {
+    let claimed = Path::new(claimed);
+    if claimed == workspace {
+        return true;
+    }
+    matches!(
+        (claimed.canonicalize(), workspace.canonicalize()),
+        (Ok(claimed), Ok(workspace)) if claimed == workspace
+    )
+}
+
 pub fn apply(
     user: &mut UserConfig,
     protected: &[PathBuf],
@@ -89,7 +100,11 @@ pub fn apply(
         }
     }
     if let Some(value) = doc.get("sandbox") {
-        if doc.get("workspace").and_then(|value| value.as_str()) != workspace.to_str() {
+        if !doc
+            .get("workspace")
+            .and_then(|value| value.as_str())
+            .is_some_and(|claimed| same_workspace(claimed, workspace))
+        {
             bail!("sandbox overrides require a matching canonical workspace line");
         }
         let lists: Lists = value
@@ -112,7 +127,11 @@ pub fn apply(
     }
     let mut mcp = BTreeSet::new();
     if let Some(value) = doc.get("mcp") {
-        if doc.get("workspace").and_then(|value| value.as_str()) != workspace.to_str() {
+        if !doc
+            .get("workspace")
+            .and_then(|value| value.as_str())
+            .is_some_and(|claimed| same_workspace(claimed, workspace))
+        {
             bail!("mcp overrides require a matching canonical workspace line");
         }
         mcp = mcp::overlay(&mut user.mcp, value, path)?;

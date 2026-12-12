@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::{File, OpenOptions as StdOpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::OpenOptionsExt as StdOpenOptionsExt;
@@ -12,7 +13,9 @@ use saddle_cap::RelPath;
 
 #[cfg(target_os = "linux")]
 const PATH_HANDLE: i32 = O_PATH;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+const PATH_HANDLE: i32 = libc::O_SEARCH;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const PATH_HANDLE: i32 = 0;
 
 fn options(directory: bool) -> OpenOptions {
@@ -35,6 +38,7 @@ pub fn root(path: &Path) -> io::Result<Dir> {
             "root is not absolute",
         ));
     }
+    let path = platform_path(path);
     let anchor = StdOpenOptions::new()
         .read(true)
         .custom_flags(PATH_HANDLE | O_DIRECTORY | O_NOFOLLOW)
@@ -55,6 +59,25 @@ pub fn root(path: &Path) -> io::Result<Dir> {
         }
     }
     Ok(dir)
+}
+
+#[cfg(target_os = "macos")]
+fn platform_path(path: &Path) -> Cow<'_, Path> {
+    for (alias, target) in [
+        ("/var", "/private/var"),
+        ("/tmp", "/private/tmp"),
+        ("/etc", "/private/etc"),
+    ] {
+        if let Ok(rest) = path.strip_prefix(alias) {
+            return Cow::Owned(Path::new(target).join(rest));
+        }
+    }
+    Cow::Borrowed(path)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn platform_path(path: &Path) -> Cow<'_, Path> {
+    Cow::Borrowed(path)
 }
 
 pub fn file(root: &Dir, rel: &RelPath) -> io::Result<File> {
@@ -97,6 +120,27 @@ mod tests {
     use std::fs;
     use std::io::Read;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_write_only_directory_can_be_traversed_without_being_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("nested")).unwrap();
+        fs::set_permissions(
+            temp.path().join("nested"),
+            fs::Permissions::from_mode(0o300),
+        )
+        .unwrap();
+        let root = root(temp.path()).unwrap();
+        let nested = directory(&root, &RelPath::new("nested").unwrap()).unwrap();
+        nested.create_dir("created").unwrap();
+        let _created = directory(&nested, &RelPath::new("created").unwrap()).unwrap();
+        fs::set_permissions(
+            temp.path().join("nested"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+    }
 
     #[test]
     fn pinning_rejects_a_replaced_final_or_intermediate_link() {

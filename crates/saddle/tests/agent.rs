@@ -61,6 +61,9 @@ fn model_request(listener: &TcpListener) -> (TcpStream, BufReader<TcpStream>, St
             }
             head.push_str(&line.to_ascii_lowercase());
         }
+        if head.is_empty() {
+            continue;
+        }
         if head.starts_with("get ") {
             let path = head.split_whitespace().nth(1).unwrap();
             assert!(
@@ -424,7 +427,9 @@ fn assert_typesafe_request(server: &HttpServer, request_line: &str, expected: Op
     let [wire] = seen.as_slice() else {
         panic!("expected exactly one TypeSafe request, got {}", seen.len())
     };
-    let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+    let (head, body) = wire
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("malformed request: {wire:?}"));
     assert_eq!(head.lines().next(), Some(request_line));
     let header = |name: &str| {
         head.lines().find_map(|line| {
@@ -593,7 +598,9 @@ fn decisions_send_one_json_request_and_preserve_answers() {
     let [wire] = seen.as_slice() else {
         panic!("expected exactly one request: {seen:?}")
     };
-    let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+    let (head, body) = wire
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("malformed request: {wire:?}"));
     let head = head.to_ascii_lowercase();
     assert!(
         head.starts_with("post /v1/decisions http/1.1\r\n"),
@@ -637,7 +644,9 @@ fn decisions_report_input_and_provider_errors_without_retrying() {
     );
     let seen = server.seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
-    let (_, body) = seen[0].split_once("\r\n\r\n").unwrap();
+    let (_, body) = seen[0]
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("malformed request: {:?}", seen[0]));
     assert_eq!(
         serde_json::from_str::<Value>(body).unwrap()["model"],
         "explicit-model"
@@ -778,7 +787,9 @@ fn shipped_decide_requires_opt_in_and_a_model_invoke_budget() {
     let [wire] = seen.as_slice() else {
         panic!("expected exactly one Decisions request: {seen:?}");
     };
-    let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+    let (head, body) = wire
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("malformed request: {wire:?}"));
     let head = head.to_ascii_lowercase();
     assert!(
         head.starts_with("post /v1/decisions http/1.1\r\n"),
@@ -1403,6 +1414,11 @@ fn background_network_is_attributed_or_fails_closed_during_model_and_input_waits
         http_reply(200, "", "IDLE-NETWORK"),
     ]);
     let url = source.url.clone();
+    let curl = if cfg!(target_os = "macos") {
+        format!("curl -fsS --max-time 5 {url}")
+    } else {
+        format!("curl -fsS --max-time 5 --noproxy '' {url}")
+    };
     let marker = Arc::new(Mutex::new(PathBuf::new()));
     let done = marker.clone();
     let (base, _) = serve_dynamic(2, move |index, _| {
@@ -1412,7 +1428,7 @@ fn background_network_is_attributed_or_fails_closed_during_model_and_input_waits
                 &[(
                     "start",
                     "bash",
-                    json!({"command":format!("curl -fsS --max-time 5 --noproxy '' {url} > fetched 2> curl-error; printf ready > ready; while [ ! -f go ]; do sleep 0.01; done; curl -fsS --max-time 5 --noproxy '' {url} > idle-fetched 2> idle-error; printf ready > idle-ready; sleep 30"),"background":true,"timeout_secs":10}),
+                    json!({"command":format!("{curl} > fetched 2> curl-error; printf ready > ready; while [ ! -f go ]; do sleep 0.01; done; {curl} > idle-fetched 2> idle-error; printf ready > idle-ready; sleep 30"),"background":true,"timeout_secs":10}),
                 )],
             ))
         } else {
@@ -3796,7 +3812,8 @@ fn standard_search_keeps_credentials_private_and_snapshots_principal_scoped_acro
     assert!(
         requests
             .iter()
-            .all(|request| request.contains(&format!("Bearer {KEY}")))
+            .all(|request| request.contains(&format!("Bearer {KEY}"))),
+        "{requests:?}"
     );
     let audit = fs::read_to_string(env.audit_log()).unwrap();
     assert!(!audit.contains(KEY));
@@ -4313,10 +4330,15 @@ fn the_prompt_and_tool_descriptions_explain_policy_checked_command_networking() 
     let body = &seen[0].body;
     let system = body["messages"][0]["content"].as_str().unwrap();
     if !system.contains("bash is unavailable in this session") {
+        let network_fallback = if cfg!(target_os = "macos") {
+            "If the network relay cannot start"
+        } else {
+            "If the network namespace or relay cannot start"
+        };
         for required in [
             "proxy checked against the same net grants as fetch",
             "builds may download dependencies",
-            "If the network namespace or relay cannot start",
+            network_fallback,
             "commands run with no network instead",
             "A command inherits its delegated filesystem roots",
         ] {

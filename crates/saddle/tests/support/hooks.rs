@@ -487,7 +487,12 @@ fn workspace_sandbox_overrides_enable_revoke_and_keep_invalid_reloads_atomic() {
     let output = child.wait_with_output().unwrap();
     assert_success(&output);
     assert!(!output_file.exists());
-    assert!(text(&output.stdout).contains("cannot mix prefixed and unprefixed"));
+    assert!(
+        text(&output.stdout).contains("cannot mix prefixed and unprefixed"),
+        "stdout: {}\nstderr: {}",
+        text(&output.stdout),
+        text(&output.stderr)
+    );
     assert_eq!(seen.lock().unwrap().len(), 7);
     assert_eq!(
         fs::read(

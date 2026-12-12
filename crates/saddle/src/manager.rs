@@ -929,6 +929,7 @@ fn serve(
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
+                stream.set_nonblocking(false)?;
                 let answer = match handle(&mut stream, manager, token) {
                     Ok(Some(answer)) => answer,
                     Ok(None) => continue,

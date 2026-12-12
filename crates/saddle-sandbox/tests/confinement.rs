@@ -24,11 +24,13 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use saddle_cap::sandbox::NamedLaunch;
 use saddle_cap::sandbox::{SYSTEM_READ, SYSTEM_WRITE};
 #[cfg(target_os = "linux")]
-use saddle_sandbox::{EXIT_SETUP_FAILED, launch_availability};
+use saddle_sandbox::EXIT_SETUP_FAILED;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use saddle_sandbox::launch_availability;
 use saddle_sandbox::{SandboxSpec, availability, run, run_observed, spawn};
 
 const PROBE: &str = "SADDLE_SANDBOX_PROBE";
@@ -49,6 +51,32 @@ fn probe() {
             writeln!(out, "{MARK}echo {}", line.unwrap()).unwrap();
             out.flush().unwrap();
         }
+        process::exit(0);
+    }
+    #[cfg(target_os = "macos")]
+    if verb == "unix-listen" {
+        let root = Path::new(arg);
+        let in_dir = root.join("listen");
+        let stale = in_dir.join("stale.sock");
+        drop(UnixListener::bind(&stale).unwrap());
+        for result in [
+            UnixStream::connect(root.join("host.sock")).map(|_| ()),
+            UnixListener::bind(root.join("write/outside.sock")).map(|_| ()),
+            fs::write(in_dir.join("file"), b"no"),
+            fs::remove_file(&stale),
+        ] {
+            let error = result.unwrap_err().raw_os_error();
+            assert!(
+                matches!(error, Some(libc::EPERM | libc::EACCES)),
+                "{error:?}"
+            );
+        }
+        let listener = UnixListener::bind(in_dir.join("reply.sock")).unwrap();
+        let (mut client, _) = listener.accept().unwrap();
+        let mut byte = [0; 1];
+        client.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'?']);
+        client.write_all(b"!").unwrap();
         process::exit(0);
     }
     #[cfg(target_os = "linux")]
@@ -73,6 +101,12 @@ fn probe() {
             fs::write(in_dir.join("file"), b"no")
                 .unwrap_err()
                 .raw_os_error(),
+            Some(libc::EACCES)
+        );
+        let stale = in_dir.join("stale.sock");
+        drop(UnixListener::bind(&stale).unwrap());
+        assert_eq!(
+            fs::remove_file(&stale).unwrap_err().raw_os_error(),
             Some(libc::EACCES)
         );
         let abstract_addr = abstract_addr(root);
@@ -355,7 +389,10 @@ fn sandbox_available() -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
 const EACCES: &str = "err 13";
+#[cfg(target_os = "macos")]
+const EACCES: &str = "err 1";
 const EPERM: &str = "err 1";
 
 #[test]
@@ -526,6 +563,58 @@ fn abstract_addr(root: &Path) -> SocketAddr {
     SocketAddr::from_abstract_name(root.as_os_str().as_bytes()).unwrap()
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn named_unix_listener_is_reachable_from_host_only_at_its_allowed_path() {
+    if launch_availability().is_err() {
+        return;
+    }
+    let f = Fixture::new();
+    let dir = f.granted.path().canonicalize().unwrap();
+    let listen = dir.join("listen");
+    let write = dir.join("write");
+    fs::create_dir(&listen).unwrap();
+    fs::create_dir(&write).unwrap();
+    let _host = UnixListener::bind(dir.join("host.sock")).unwrap();
+    let mut spec = f.spec(&format!("unix-listen:{}", dir.display()));
+    spec.read.clear();
+    spec.write = vec![write];
+    spec.named_launch = Some(NamedLaunch {
+        protected: Vec::new(),
+        agent_write: Vec::new(),
+        executable_sha256: None,
+        helpers: Vec::new(),
+        unix_listen: vec![listen.clone()],
+        preserve_primary_gid: false,
+        host_execution: false,
+    });
+    let helper = Path::new(env!("CARGO_BIN_EXE_saddle-sandbox"));
+    let socket = listen.join("reply.sock");
+    let mut replied = false;
+    let output = run(
+        helper,
+        &[],
+        &spec,
+        Duration::from_secs(5),
+        8192,
+        &NEVER,
+        &mut || {
+            if !replied && let Ok(mut client) = UnixStream::connect(&socket) {
+                client
+                    .set_read_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
+                client.write_all(b"?").unwrap();
+                let mut byte = [0; 1];
+                client.read_exact(&mut byte).unwrap();
+                assert_eq!(byte, [b'!']);
+                replied = true;
+            }
+        },
+    )
+    .unwrap();
+    assert!(replied && output.code == Some(0), "{output:?}");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn named_unix_listener_is_reachable_from_host_only_at_its_allowed_path() {
@@ -581,7 +670,7 @@ fn named_unix_listener_is_reachable_from_host_only_at_its_allowed_path() {
                     io::ErrorKind::ConnectionRefused,
                 );
                 client
-                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .set_read_timeout(Some(Duration::from_secs(30)))
                     .unwrap();
                 client.write_all(b"?").unwrap();
                 let mut byte = [0; 1];

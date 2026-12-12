@@ -6,14 +6,20 @@ use saddle_cap::validate_unix_socket_path;
 
 #[cfg(target_os = "linux")]
 use std::ffi::CString;
+#[cfg(target_os = "macos")]
+use std::ffi::{CStr, OsStr};
 #[cfg(target_os = "linux")]
 use std::fs::File;
+#[cfg(target_os = "macos")]
+use std::mem::zeroed;
 #[cfg(target_os = "linux")]
 use std::mem::{offset_of, size_of, zeroed};
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd};
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::FileTypeExt;
+#[cfg(target_os = "macos")]
+use std::path::Component;
 
 #[cfg(target_os = "linux")]
 #[repr(C)]
@@ -87,22 +93,154 @@ impl PinnedSocket {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+use saddle_cap::validate_unix_socket_path;
+#[cfg(target_os = "macos")]
+use std::ffi::CString;
+#[cfg(target_os = "macos")]
+use std::fs::File;
+#[cfg(target_os = "macos")]
+use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(target_os = "macos")]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "macos")]
+use std::path::{Path, PathBuf};
+
+#[cfg(target_os = "macos")]
+pub(super) struct PinnedSocket {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl PinnedSocket {
+    pub(super) fn open(path: &str) -> io::Result<Self> {
+        validate_unix_socket_path(path).map_err(io::Error::other)?;
+        let path = platform_path(Path::new(path));
+        let path = path.as_path();
+        let (directory, name) = socket_directory(path)?;
+        let directory = open_directory(directory)?;
+        let name = CString::new(name.as_bytes())?;
+        let metadata = socket_metadata(directory.as_raw_fd(), &name)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            device: metadata.st_dev as u64,
+            inode: metadata.st_ino as u64,
+        })
+    }
+
+    pub(super) fn connect(self) -> io::Result<UnixStream> {
+        let stream = UnixStream::connect(&self.path)?;
+        let (directory, name) = socket_directory(&self.path)?;
+        let directory = open_directory(directory)?;
+        let name = CString::new(name.as_bytes())?;
+        let metadata = socket_metadata(directory.as_raw_fd(), &name)?;
+        if (metadata.st_dev as u64, metadata.st_ino as u64) != (self.device, self.inode) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Unix socket changed while connecting",
+            ));
+        }
+        Ok(stream)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn platform_path(path: &Path) -> PathBuf {
+    for (alias, target) in [
+        ("/var", "/private/var"),
+        ("/tmp", "/private/tmp"),
+        ("/etc", "/private/etc"),
+    ] {
+        if let Ok(rest) = path.strip_prefix(alias) {
+            return Path::new(target).join(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(target_os = "macos")]
+fn socket_directory(path: &Path) -> io::Result<(&Path, &OsStr)> {
+    let directory = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Unix socket has no parent directory",
+        )
+    })?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid Unix socket path"))?;
+    Ok((directory, name))
+}
+
+#[cfg(target_os = "macos")]
+fn open_directory(path: &Path) -> io::Result<File> {
+    let mut directory = open_at(libc::AT_FDCWD, c"/", libc::O_SEARCH)?;
+    for component in path.components() {
+        if let Component::Normal(part) = component {
+            let part = CString::new(part.as_bytes())?;
+            directory = open_at(directory.as_raw_fd(), &part, libc::O_SEARCH)?;
+        }
+    }
+    Ok(directory)
+}
+
+#[cfg(target_os = "macos")]
+fn open_at(directory: libc::c_int, name: &CStr, flags: libc::c_int) -> io::Result<File> {
+    let fd = unsafe {
+        libc::openat(
+            directory,
+            name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn socket_metadata(directory: libc::c_int, name: &CStr) -> io::Result<libc::stat> {
+    let mut metadata = unsafe { zeroed::<libc::stat>() };
+    if unsafe {
+        libc::fstatat(
+            directory,
+            name.as_ptr(),
+            &mut metadata,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if metadata.st_mode & libc::S_IFMT != libc::S_IFSOCK {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a Unix socket",
+        ));
+    }
+    Ok(metadata)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) struct PinnedSocket;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl PinnedSocket {
     pub(super) fn open(_path: &str) -> io::Result<Self> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "pinned Unix socket connects require Linux",
+            "pinned Unix socket connects require Linux or macOS",
         ))
     }
 
     pub(super) fn connect(self) -> io::Result<UnixStream> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "pinned Unix socket connects require Linux",
+            "pinned Unix socket connects require Linux or macOS",
         ))
     }
 }
@@ -156,5 +294,41 @@ mod tests {
         let mut data = [0; 4];
         service.read_exact(&mut data).unwrap();
         assert_eq!(&data, b"ping");
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::PinnedSocket;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn a_pinned_unix_socket_connects() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("socket");
+        let _listener = UnixListener::bind(&path).unwrap();
+        let socket = PinnedSocket::open(path.to_str().unwrap()).unwrap();
+        let _client = socket.connect().unwrap();
+    }
+
+    #[test]
+    fn links_and_non_sockets_are_refused() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let path = real.join("socket");
+        let _listener = UnixListener::bind(&path).unwrap();
+        let link = dir.path().join("link");
+        symlink(&real, &link).unwrap();
+        assert!(PinnedSocket::open(link.join("socket").to_str().unwrap()).is_err());
+        let leaf = dir.path().join("leaf");
+        symlink(&path, &leaf).unwrap();
+        assert!(PinnedSocket::open(leaf.to_str().unwrap()).is_err());
+        let regular = dir.path().join("regular");
+        fs::write(&regular, []).unwrap();
+        assert!(PinnedSocket::open(regular.to_str().unwrap()).is_err());
     }
 }

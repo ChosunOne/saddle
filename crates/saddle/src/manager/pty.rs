@@ -79,7 +79,9 @@ fn open_slave(master: &File) -> io::Result<File> {
     use std::sync::Mutex;
 
     static PTSNAME: Mutex<()> = Mutex::new(());
-    let _guard = PTSNAME.lock().map_err(io::Error::other)?;
+    let _guard = PTSNAME
+        .lock()
+        .map_err(|_| io::Error::other("ptsname lock poisoned"))?;
     let name = unsafe { libc::ptsname(master.as_raw_fd()) };
     if name.is_null() {
         return Err(io::Error::last_os_error());

@@ -1,4 +1,6 @@
 use std::convert::Infallible;
+use std::fmt;
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -19,19 +21,39 @@ use std::time::{Duration, Instant};
 
 pub use saddle_cap::sandbox::SandboxSpec;
 
+#[cfg(target_os = "linux")]
 mod dns;
 #[cfg(target_os = "linux")]
 mod launch;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+mod macos_launch;
 #[cfg(target_os = "linux")]
 mod namespaces;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod relay;
 
 pub const REQUIRED_LANDLOCK_ABI: i32 = 3;
 
 pub const EXIT_SETUP_FAILED: i32 = 125;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sandbox {
+    Landlock(i32),
+    Seatbelt,
+}
+
+impl fmt::Display for Sandbox {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Sandbox::Landlock(abi) => write!(formatter, "landlock ABI {abi}"),
+            Sandbox::Seatbelt => formatter.write_str("seatbelt"),
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
@@ -39,6 +61,8 @@ pub enum SandboxError {
     Unavailable(String),
     #[error("landlock: {0}")]
     Landlock(String),
+    #[error("seatbelt: {0}")]
+    Seatbelt(String),
     #[error("seccomp: {0}")]
     Seccomp(String),
     #[error("bad sandbox spec: {0}")]
@@ -73,23 +97,42 @@ pub fn landlock_abi() -> Option<i32> {
     }
 }
 
-pub fn availability() -> Result<i32, String> {
-    if !cfg!(target_os = "linux") {
-        return Err("the exec sandbox is Linux-only in v1".into());
+pub fn availability() -> Result<Sandbox, String> {
+    #[cfg(target_os = "linux")]
+    {
+        match landlock_abi() {
+            Some(abi) if abi >= REQUIRED_LANDLOCK_ABI => Ok(Sandbox::Landlock(abi)),
+            Some(abi) => Err(format!(
+                "landlock ABI {abi} is below the required {REQUIRED_LANDLOCK_ABI} (Linux 6.2)"
+            )),
+            None => Err("landlock is not enabled in this kernel".into()),
+        }
     }
-    match landlock_abi() {
-        Some(abi) if abi >= REQUIRED_LANDLOCK_ABI => Ok(abi),
-        Some(abi) => Err(format!(
-            "landlock ABI {abi} is below the required {REQUIRED_LANDLOCK_ABI} (Linux 6.2)"
-        )),
-        None => Err("landlock is not enabled in this kernel".into()),
+    #[cfg(target_os = "macos")]
+    {
+        macos::availability()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Err("the exec sandbox supports Linux and macOS only".into())
     }
 }
 
 pub fn launch_availability() -> Result<(), String> {
-    match landlock_abi() {
-        Some(abi) if abi >= 6 => Ok(()),
-        _ => Err("named launches require Linux with Landlock ABI 6 for signal and abstract socket isolation".into()),
+    #[cfg(target_os = "linux")]
+    {
+        match landlock_abi() {
+            Some(abi) if abi >= 6 => Ok(()),
+            _ => Err("named launches require Linux with Landlock ABI 6 for signal and abstract socket isolation".into()),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        availability().map(|_| ())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Err("named launches support Linux and macOS only".into())
     }
 }
 
@@ -98,34 +141,47 @@ pub fn launch_digest(path: &Path) -> Result<[u8; 32], SandboxError> {
     {
         launch::digest(path)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_launch::digest(path)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = path;
         Err(SandboxError::Unavailable(
-            "named launches require Linux".into(),
+            "named launches support Linux and macOS only".into(),
         ))
     }
 }
 
 pub fn network_availability() -> Result<String, String> {
-    if !cfg!(target_os = "linux") {
-        return Err("a command's network is Linux-only in v1".into());
-    }
-    if let Ok(value) = fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone")
-        && value.trim() == "0"
+    #[cfg(target_os = "linux")]
     {
-        return Err("unprivileged user namespaces are disabled".into());
+        if let Ok(value) = fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone")
+            && value.trim() == "0"
+        {
+            return Err("unprivileged user namespaces are disabled".into());
+        }
+        let resolvers = namespaces::system_resolvers();
+        if resolvers.is_empty() {
+            return Ok(
+                "its own namespace; no resolver on loopback, so only the proxy variables work"
+                    .into(),
+            );
+        }
+        Ok(format!(
+            "its own namespace, and DNS answered for {} resolver(s) on loopback",
+            resolvers.len()
+        ))
     }
-    let resolvers = namespaces::system_resolvers();
-    if resolvers.is_empty() {
-        return Ok(
-            "its own namespace; no resolver on loopback, so only the proxy variables work".into(),
-        );
+    #[cfg(target_os = "macos")]
+    {
+        macos::network_availability()
     }
-    Ok(format!(
-        "its own namespace, and DNS answered for {} resolver(s) on loopback",
-        resolvers.len()
-    ))
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Err("a command's network supports Linux and macOS only".into())
+    }
 }
 
 pub fn helper_main() -> ! {
@@ -235,10 +291,15 @@ pub fn enter(spec: &SandboxSpec) -> Result<Infallible, SandboxError> {
     {
         linux::enter(spec)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
+        macos::enter(spec)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = spec;
         Err(SandboxError::Unavailable(
-            "the exec sandbox is Linux-only in v1".into(),
+            "the exec sandbox supports Linux and macOS only".into(),
         ))
     }
 }

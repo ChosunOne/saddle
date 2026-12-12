@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::filesystem;
-use crate::file_read::resolve_beneath;
+use crate::file_read::{exists_beneath, resolve_beneath, symlink_metadata_beneath};
 use crate::session::{Session, session_id};
 use crate::{cancel, fs_access};
 
@@ -92,13 +92,8 @@ fn path(session: &Session, value: &str) -> Result<Location> {
     };
     let absolute = normalize(&absolute);
     session
-        .roots()
-        .locate(&absolute)
-        .or_else(|| {
-            let root = session.tool_root_for(&absolute)?;
-            let relative = RelPath::new(absolute.strip_prefix(&root.dir).ok()?).ok()?;
-            Some(Location::new(root.name.clone(), relative))
-        })
+        .locate_root_path(&absolute)
+        .or_else(|| session.tool_location_for(&absolute))
         .ok_or_else(|| {
             anyhow!("mutation path is outside every policy root or configured tool directory")
         })
@@ -127,7 +122,7 @@ fn precondition_gate(
 
 fn expected(plan: &Planned, deadline: Instant) -> Result<()> {
     check_time(deadline)?;
-    let metadata = match plan.root.symlink_metadata(plan.loc.rel.to_path()) {
+    let metadata = match symlink_metadata_beneath(&plan.root, &plan.loc.rel.to_path()) {
         Ok(metadata) if metadata.is_file() => Some(metadata),
         Ok(_) => return Err(anyhow!("mutation target is not a regular file")),
         Err(error) if error.kind() == ErrorKind::NotFound => None,
@@ -332,7 +327,9 @@ pub fn apply(
         }
         let mut staged = Vec::new();
         for plan in &plans {
-            if plan.change.content.is_none() && !plan.root.try_exists(plan.loc.rel.to_path())? {
+            if plan.change.content.is_none()
+                && !exists_beneath(&plan.root, &plan.loc.rel.to_path())?
+            {
                 staged.push(None);
             } else {
                 staged.push(Some(stage(plan, deadline)?));

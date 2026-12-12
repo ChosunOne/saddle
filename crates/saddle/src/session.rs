@@ -44,6 +44,7 @@ use saddle_cap::sandbox::SandboxExtras;
 use saddle_cap::{Location, PluginId, Policy, Principal, RootName, Roots, Scope, names_host};
 use saddle_policy::audit::sha256_hex;
 use saddle_policy::{AuditLog, Decision, Engine, Kind, Request, net_decision};
+use saddle_sandbox::Sandbox;
 use serde_json::{Value, json};
 
 use crate::auth::AuthStore;
@@ -227,7 +228,7 @@ impl Setup {
             let doc: toml::Table = toml::from_str(&own_text)
                 .with_context(|| format!("reading {}", own_path.display()))?;
             if let Some(claimed) = doc.get("workspace").and_then(|w| w.as_str())
-                && Path::new(claimed) != workspace
+                && !sandbox_overrides::same_workspace(claimed, &workspace)
             {
                 anyhow::bail!(
                     "{} is for {}, not {}: two directories cannot share one grants file, so move \
@@ -263,7 +264,7 @@ impl Setup {
                 && !doc
                     .get("workspace")
                     .and_then(toml::Value::as_str)
-                    .is_some_and(|claimed| Some(claimed) == workspace.to_str())
+                    .is_some_and(|claimed| sandbox_overrides::same_workspace(claimed, &workspace))
             {
                 bail!("launch profile overrides require a matching canonical workspace line");
             }
@@ -555,6 +556,13 @@ impl Setup {
     }
 }
 
+fn parent_resolved(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let name = path.file_name()?;
+    let parent = resolve_missing_tool_path(parent, 0).ok()?;
+    Some(parent.join(name))
+}
+
 fn resolve_missing_tool_path(path: &Path, depth: usize) -> IoResult<PathBuf> {
     if depth > 128 {
         return Err(Error::new(
@@ -604,7 +612,11 @@ pub struct PrivateTmp(PathBuf);
 
 impl PrivateTmp {
     pub fn create(id: &str) -> Result<Self> {
-        let path = env::temp_dir().join(format!("saddle-{id}"));
+        #[cfg(target_os = "macos")]
+        let base = PathBuf::from("/tmp");
+        #[cfg(not(target_os = "macos"))]
+        let base = env::temp_dir();
+        let path = base.join(format!("saddle-{id}"));
         DirBuilder::new()
             .mode(0o700)
             .create(&path)
@@ -626,6 +638,7 @@ impl Drop for PrivateTmp {
 pub struct ToolRoot {
     pub name: RootName,
     pub dir: PathBuf,
+    pub lexical: PathBuf,
     pub tools: Vec<String>,
     pub written: String,
     pub handle: Option<Dir>,
@@ -663,10 +676,11 @@ fn configured_tool_roots(setup: &Setup) -> Vec<ToolRoot> {
         let actual = base.canonicalize().unwrap_or_else(|_| base.clone());
         roots.push(ToolRoot {
             name,
-            dir: base.clone(),
+            dir: actual.clone(),
+            lexical: base.clone(),
             tools: path.tools.clone(),
             written: path.written.clone(),
-            handle: fs_access::root(&base).ok(),
+            handle: fs_access::root(&actual).ok(),
             protected: protected.iter().any(|secret| {
                 [&base, &actual]
                     .iter()
@@ -699,7 +713,7 @@ pub struct Session {
     pub launch_baselines: LaunchBaselines,
     pub engine: Engine,
     pub audit: AuditLog,
-    pub sandbox: Result<i32, String>,
+    pub sandbox: Result<Sandbox, String>,
     pub host_env: Vec<(String, String)>,
     pub skills: Vec<Skill>,
     pub skill_notes: Vec<String>,
@@ -759,7 +773,11 @@ impl Session {
                     "sha256": setup.policy_sha256,
                 },
                 "sandbox-config": setup.sandbox_audit(),
-                "sandbox": match &sandbox { Ok(abi) => json!({ "landlock-abi": abi }), Err(e) => json!({ "unavailable": e }) },
+                "sandbox": match &sandbox {
+                    Ok(Sandbox::Landlock(abi)) => json!({ "backend": "landlock", "landlock-abi": abi }),
+                    Ok(Sandbox::Seatbelt) => json!({ "backend": "seatbelt" }),
+                    Err(e) => json!({ "unavailable": e }),
+                },
                 "open-files": match resources::open_files() { Ok(f) => json!({ "soft": f.soft, "hard": f.hard }), Err(e) => json!({ "unreadable": e.to_string() }) },
                 "open-files-per-command": command_open_files(),
             }),
@@ -1047,17 +1065,22 @@ impl Session {
         } else {
             self.setup.workspace.join(path)
         };
-        if let Some(loc) = self.roots().locate(&abs) {
+        if let Some(loc) = self.locate_root_path(&abs) {
             return Ok(Ok(loc));
         }
         if let Some(root) = self.tool_root_for(&abs) {
             if root.tools.iter().any(|t| t == tool) {
-                let rel = match saddle_cap::RelPath::new(
-                    abs.strip_prefix(&root.dir).unwrap_or(Path::new("")),
-                ) {
-                    Ok(rel) => rel,
-                    Err(e) => return Ok(Err(format!("{raw}: {e}"))),
+                let base = if abs.starts_with(&root.lexical) {
+                    &root.lexical
+                } else {
+                    &root.dir
                 };
+                let rel =
+                    match saddle_cap::RelPath::new(abs.strip_prefix(base).unwrap_or(Path::new("")))
+                    {
+                        Ok(rel) => rel,
+                        Err(e) => return Ok(Err(format!("{raw}: {e}"))),
+                    };
                 let loc = Location::new(root.name.clone(), rel);
                 let explanation = format!(
                     "`{tool}` on {} is allowed by protected [sandbox] settings",
@@ -1104,12 +1127,38 @@ impl Session {
         Ok(Err(explanation))
     }
 
+    pub(crate) fn locate_root_path(&self, abs: &Path) -> Option<Location> {
+        let abs = roots::normalize(abs);
+        self.roots()
+            .locate(&abs)
+            .or_else(|| self.roots().locate(&parent_resolved(&abs)?))
+    }
+
     pub(crate) fn tool_root_for(&self, abs: &Path) -> Option<&ToolRoot> {
         let abs = roots::normalize(abs);
         self.tool_roots
             .iter()
-            .filter(|r| abs.starts_with(&r.dir))
-            .max_by_key(|r| r.dir.components().count())
+            .filter(|root| abs.starts_with(&root.lexical) || abs.starts_with(&root.dir))
+            .max_by_key(|root| root.dir.components().count())
+    }
+
+    pub(crate) fn tool_location_for(&self, abs: &Path) -> Option<Location> {
+        let abs = roots::normalize(abs);
+        let resolved = parent_resolved(&abs);
+        [&abs, resolved.as_ref().unwrap_or(&abs)]
+            .into_iter()
+            .find_map(|path| self.tool_location_exact(path))
+    }
+
+    fn tool_location_exact(&self, abs: &Path) -> Option<Location> {
+        let root = self.tool_root_for(abs)?;
+        let base = if abs.starts_with(&root.lexical) {
+            &root.lexical
+        } else {
+            &root.dir
+        };
+        let rel = saddle_cap::RelPath::new(abs.strip_prefix(base).ok()?).ok()?;
+        Some(Location::new(root.name.clone(), rel))
     }
 
     pub fn resolve_tool(&self, loc: &Location) -> IoResult<Location> {

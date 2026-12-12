@@ -172,31 +172,36 @@ does not apply to native code.
 ### exec
 
 **D18.** The host runs every command through a helper process. It starts itself as `saddle __sandbox`
-and writes a sandbox spec to the helper's stdin. The helper reopens stdin as `/dev/null`, sets
-`no_new_privs`, applies landlock and a seccomp filter to itself, and calls `execve`. A helper process
-avoids the async-signal-safety limits of `pre_exec`. Landlock ABI 3 (Linux 6.2) is a hard requirement,
-because earlier ABIs cannot restrict `truncate(2)`; on an older kernel every exec request fails with
-that reason. The `landlock` crate runs with `CompatLevel::HardRequirement`, since its default
-best-effort mode drops rules on older kernels without reporting it. ABI 6 signal scoping is applied
-when the kernel supports it. `exec` is unavailable on macOS in v1.
+and writes a sandbox spec to the helper's stdin. The helper reopens stdin as `/dev/null`, applies
+its platform sandbox, and calls `execve`. A helper process avoids the async-signal-safety limits of
+`pre_exec`. On Linux it sets `no_new_privs`, applies landlock and a seccomp filter, and requires
+Landlock ABI 3 (Linux 6.2), because earlier ABIs cannot restrict `truncate(2)`; on an older kernel
+every exec request fails with that reason. The `landlock` crate runs with
+`CompatLevel::HardRequirement`, since its default best-effort mode drops rules on older kernels
+without reporting it. ABI 6 signal scoping is applied when the kernel supports it. On macOS the
+same spec is lowered to Seatbelt (D251). Other platforms have no exec sandbox.
 
 **D19.** The child sandbox contains:
 
 - Filesystem: the principal's `fs-read` roots read-only, its `fs-write` roots read-write, the extra
-  sandbox roots from the user's `config.toml`, `/usr`, `/bin`, `/sbin`, `/lib*`, `/etc` and `/proc`
-  read and execute, and a few `/dev` nodes. `$HOME` is not granted. `TMPDIR` points at the `tmp` root.
-  These decide what a path may be *opened* for. Landlock has no right for metadata, so a command can
-  still `stat` a path no grant names, and change the mode or times of any file it owns (§9).
-- Network: none. seccomp blocks `socket()` for `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_NETLINK` and
-  `AF_PACKET`, and blocks `io_uring_setup`, `io_uring_enter` and `io_uring_register`, since io_uring
-  can open sockets without calling `socket`. `socketpair` stays allowed. Blocking `AF_UNIX` keeps the
-  child away from `/var/run/docker.sock` and `$SSH_AUTH_SOCK`; the child also can't reach gpg-agent or
-  ssh-agent.
+  sandbox roots from the user's `config.toml`, the platform's system runtime paths, and a few `/dev`
+  nodes. `$HOME` is not granted. `TMPDIR` points at the `tmp` root. These decide what a path may be
+  *opened* for. Landlock has no right for metadata, so a command can still `stat` a path no grant
+  names, and change the mode or times of any file it owns (§9). Seatbelt has no such right either;
+  the macOS profile leaves metadata and existence visible deliberately to match (D251).
+- Network: none by default. On Linux seccomp blocks `socket()` for `AF_INET`, `AF_INET6`, `AF_UNIX`,
+  `AF_NETLINK` and `AF_PACKET`, and blocks `io_uring_setup`, `io_uring_enter` and
+  `io_uring_register`, since io_uring can open sockets without calling `socket`. `socketpair` stays
+  allowed. Blocking `AF_UNIX` keeps the child away from `/var/run/docker.sock` and
+  `$SSH_AUTH_SOCK`; the child also can't reach gpg-agent or ssh-agent. On macOS Seatbelt denies
+  direct network operations and permits only the per-command loopback proxy when `net` is granted
+  (D251).
 - Environment: an allowlist of `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LANGUAGE`, `LC_*`, `TERM`
   and `TZ`, plus the names the `exec` grant lists. The host sets `TMPDIR`. The provider API key held
   by the host is never passed.
 - uid: the user's own. Landlock blocks ptrace of processes outside the sandbox, and ABI 6 blocks
-  signals to them.
+  signals to them. macOS has no user namespace; uid and primary GID are inherited, and Seatbelt
+  restricts signals to the command's own process group.
 - Process: cwd is the workspace root, stdin is `/dev/null`, the child leads its own process group, and
   the host kills the group when the command exits, when its wall-clock timeout passes, or when the
   user cancels the turn.
@@ -5664,11 +5669,51 @@ runner or one still stopping. It persists the removal from the catalog, or resto
 if persistence fails. The operation touches only the manager catalog: saved transcripts remain
 available in their workspace and can be brought under management again.
 
+**D251.** macOS has a Seatbelt backend, not a claim of Linux parity. `SandboxSpec` remains the
+enforcement boundary and the grants remain the authority; the backend only lowers that spec. The
+helper forks a probe that applies a generated profile with `sandbox_init`, and the session records
+`backend: "seatbelt"` in its audit/startup record and `saddle check` prints it. `sandbox_init` is
+deprecated and fails for a process that is already sandboxed, so availability is probed, never
+assumed. The generated profile imports Apple's `system.sb` for process startup, then denies file
+reads, writes, executable mappings and execs broadly and re-allows only the spec's canonical paths.
+Paths are canonicalized, control characters rejected, and SBPL strings escaped; directories use
+`subpath`, files `literal`. A separate macOS system runtime list covers `/usr`, `/bin`, `/sbin`,
+`/System`, the Apple library/toolchain locations, Homebrew/Nix prefixes, and the needed `/dev` nodes.
+Metadata, existence, xattrs, mode/owner/time changes and ioctls are left available deliberately, the
+same limitation Landlock has; this is not a claim that Seatbelt can hide a path's existence.
+
+The network lowering is proxy-only because macOS has no network namespace. Seatbelt denies direct
+`network-outbound`, `network-inbound` and `network-bind`, and allows only an ephemeral loopback port
+for the command's relay, which forwards to the existing `NetBridge` Unix socket. The command's proxy
+environment names that port; there is no shared fixed port 3128. Direct network stays denied when
+the relay cannot start. The loopback listener is on the host's shared loopback, not a private
+namespace, so this is a different exposure from Linux; the relay is a byte copier and every
+connection is still decided and audited by the same engine. Host-bound TCP listeners declared by an
+`exec` grant are passed as descriptors and described with `LISTEN_FDS`/`LISTEN_PID`/`LISTEN_FDNAMES`
+as on Linux. A named launch's `unix-listen` permits socket-node creation only in its declared
+directories, using `network-bind`/`network-inbound` and a `file-write-create` rule restricted to
+`vnode-type SOCKET`; stale sockets and ordinary file writes still need an ordinary write claim.
+`preserve-primary-gid` is accepted without a mapping because there is no user namespace and the
+launch inherits the primary GID.
+
+Named launches use component-by-component `openat` traversal with `O_SEARCH`/`O_NOFOLLOW`, reject
+script entry points because macOS has no usable `fexecve` path here, verify native Mach-O bytes and
+the optional session SHA-256 baseline, refuse protected overlap for claimed paths, and refuse
+protected or agent-writable overlap for the executable, helpers and runtime paths before exec.
+`execution = "host"` uses the same exact profile/grant/literal argv and pinned executable, but no
+Seatbelt profile. `unix-sockets` tunnels are brokered through the same named proxy. macOS has no
+`openat2` or `/proc/self/fd`, so `PinnedSocket` rejects symlink components with
+`O_SEARCH`/`O_NOFOLLOW`, verifies the socket node, connects, and revalidates its device/inode; the
+profile ceiling still refuses agent-writable and protected paths. Linux-only abstract sockets,
+seccomp user notification and network/mount namespaces are not emulated. Where a Linux feature has
+no honest macOS equivalent, the backend either refuses it or records the narrower behavior rather
+than silently claiming parity.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |
 | --- | --- | --- | --- |
-| `exec` | running commands and session-owned tasks | `saddle:host/exec`, `saddle:host/exec-tasks` imports | sandbox helper (D18, D19); the network it reaches is `net` (D79) |
+| `exec` | running commands and session-owned tasks | `saddle:host/exec`, `saddle:host/exec-tasks` imports | sandbox helper (D18, D19, D251); the network it reaches is `net` (D79) |
 | `run-binary` | permission for an exact launch profile name | `saddle:host/run-binary` import (D184) | per-call policy and strict named-launch sandbox |
 | `unix-sockets` | outbound Unix stream connections to exact host paths | named-launch proxy (D207) | per-connection policy and launch profile ceiling |
 | `fs-read` | reading files under granted roots | `saddle:host/fs-read` import | policy per call |
@@ -5777,7 +5822,6 @@ read bindings under a write capability must never let that principal read a file
 - Long-lived plugin instances (`lifetime = "session"`, D13).
 - Isolating component compilation under independent time/memory limits before automatic loading
   of untrusted artifacts; D127 caps input bytes but fuel/epochs bound execution, not the compiler.
-- `exec` on macOS through Seatbelt.
 - A mount namespace with empty mounts over excluded paths, making `exclude` bind `exec`, and with
   read-only bind mounts for any path a workspace grant should not carry — the form D178 refused to
   fake with a snapshot. The same view is the only way to hide a path no sandbox list names, and with
@@ -5822,6 +5866,14 @@ read bindings under a write capability must never let that principal read a file
   silently holds it back, which is the trade D201 makes.
 - The sandbox depends on a list of system paths (D19). A tool that needs a path outside the list fails
   with a permission error that looks like a bug in the tool.
+- **Seatbelt's profile language is private and versioned by Apple.** `system.sb` is imported only
+  for process startup, then broad file/network denials are applied before the spec's allows, so a
+  future profile cannot silently widen a command's file reach. `sandbox_init` is deprecated and the
+  backend is unsuitable for an App-Sandbox-distributed helper; the probe reports it unavailable
+  rather than pretending another process is confined. The macOS loopback proxy is on shared host
+  loopback, so it is not the isolation boundary a Linux network namespace is; Seatbelt is what
+  restricts the command to its own proxy, and the proxy is what keeps policy and audit on every
+  connection.
 - **Landlock does not decide metadata, so a command can look at paths no grant names.** Its
   filesystem rights cover opening, creating, removing, renaming, linking, executing, truncating and
   device ioctls; `stat(2)` and the rest of the metadata family are outside every ABI, and so are

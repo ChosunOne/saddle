@@ -192,6 +192,7 @@ pub enum RootError {
 #[derive(Debug, Clone, Default)]
 pub struct Roots {
     entries: BTreeMap<RootName, PathBuf>,
+    aliases: Vec<(PathBuf, RootName)>,
 }
 
 impl Roots {
@@ -201,6 +202,7 @@ impl Roots {
     ) -> Result<Self, RootError> {
         let protected: Vec<PathBuf> = protected.iter().map(|p| resolve_missing(p)).collect();
         let mut out = BTreeMap::new();
+        let mut aliases = Vec::new();
         for (name, path) in entries {
             let canonical = path
                 .canonicalize()
@@ -209,6 +211,10 @@ impl Roots {
                     path: path.clone(),
                     source,
                 })?;
+            let alias = normalize(&path);
+            if alias != canonical {
+                aliases.push((alias, name.clone()));
+            }
             if !canonical.is_dir() {
                 return Err(RootError::NotDir {
                     name,
@@ -227,7 +233,10 @@ impl Roots {
             }
             out.insert(name, canonical);
         }
-        Ok(Self { entries: out })
+        Ok(Self {
+            entries: out,
+            aliases,
+        })
     }
 
     pub fn get(&self, name: &RootName) -> Option<&Path> {
@@ -258,6 +267,7 @@ impl Roots {
         let path = normalize(path);
         self.entries
             .iter()
+            .chain(self.aliases.iter().map(|(base, name)| (name, base)))
             .filter(|(_, base)| path.starts_with(base))
             .max_by_key(|(_, base)| base.components().count())
             .and_then(|(name, base)| {
@@ -349,9 +359,10 @@ mod tests {
             [(RootName::workspace(), real.clone())],
             &[link.join("saddle")],
         );
+        let expected = real.canonicalize().unwrap().join("saddle");
         assert!(matches!(
             roots,
-            Err(RootError::ContainsProtected { protected, .. }) if protected == real.join("saddle")
+            Err(RootError::ContainsProtected { protected, .. }) if protected == expected
         ));
     }
 

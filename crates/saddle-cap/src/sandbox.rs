@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::policy::Grants;
 use crate::roots::{Location, RootName, Roots};
 
+#[cfg(not(target_os = "macos"))]
 pub const SYSTEM_READ: &[&str] = &[
     "/usr",
     "/bin",
@@ -19,7 +20,47 @@ pub const SYSTEM_READ: &[&str] = &[
     "/dev/urandom",
     "/dev/random",
 ];
+#[cfg(target_os = "macos")]
+pub const SYSTEM_READ: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/System",
+    "/Library/Apple",
+    "/Library/Developer",
+    "/Library/Filesystems",
+    "/Library/GPUBundles",
+    "/Library/Preferences/Logging",
+    "/Applications/Xcode.app",
+    "/private/etc",
+    "/private/var/db/dyld",
+    "/private/var/db/timezone",
+    "/private/var/select",
+    "/opt/homebrew",
+    "/usr/local",
+    "/nix/store",
+    "/nix/var",
+    "/run/current-system",
+    "/dev/urandom",
+    "/dev/random",
+    "/dev/null",
+    "/dev/zero",
+    "/dev/full",
+    "/dev/tty",
+    "/dev/ptmx",
+    "/dev/fd",
+];
+#[cfg(not(target_os = "macos"))]
 pub const SYSTEM_WRITE: &[&str] = &["/dev/null", "/dev/zero", "/dev/full"];
+#[cfg(target_os = "macos")]
+pub const SYSTEM_WRITE: &[&str] = &[
+    "/dev/null",
+    "/dev/zero",
+    "/dev/full",
+    "/dev/tty",
+    "/dev/ptmx",
+    "/dev/fd",
+];
 pub const BASE_ENV: &[&str] = &[
     "PATH", "HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "TERM", "TZ",
 ];
@@ -80,7 +121,7 @@ pub struct Include {
 }
 
 pub fn enumerate(include: &Include, protected: &[PathBuf]) -> Vec<PathBuf> {
-    let base = include.base.canonicalize().unwrap_or(include.base.clone());
+    let base = include.base.clone();
     let protected: Vec<PathBuf> = protected
         .iter()
         .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
@@ -125,6 +166,7 @@ pub fn enumerate(include: &Include, protected: &[PathBuf]) -> Vec<PathBuf> {
 
 struct Entry {
     path: PathBuf,
+    canonical: PathBuf,
     rel: String,
     is_dir: bool,
 }
@@ -133,7 +175,7 @@ impl Entry {
     fn is_excluded(&self, except: &[regex::Regex], protected: &[PathBuf]) -> bool {
         protected
             .iter()
-            .any(|p| self.path == *p || self.path.starts_with(p))
+            .any(|p| self.canonical == *p || self.canonical.starts_with(p))
             || except.iter().any(|re| re.is_match(&self.rel))
     }
 }
@@ -150,6 +192,7 @@ fn walk(dir: &Path, base: &Path, depth: usize, out: &mut Vec<Entry>) {
         .map(|r| r.to_string_lossy().replace('\\', "/"))
         .unwrap_or_default();
     out.push(Entry {
+        canonical: dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()),
         path: dir.to_path_buf(),
         rel,
         is_dir: true,
@@ -175,6 +218,7 @@ fn walk(dir: &Path, base: &Path, depth: usize, out: &mut Vec<Entry>) {
             .map(|r| r.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
         out.push(Entry {
+            canonical: path.canonicalize().unwrap_or_else(|_| path.clone()),
             path,
             rel,
             is_dir: false,

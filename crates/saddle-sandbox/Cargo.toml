@@ -1,6 +1,6 @@
 [package]
 name = "saddle-sandbox"
-description = "Applies a sandbox spec (landlock + seccomp) to the current process and execs the target"
+description = "Applies a sandbox spec with Landlock or Seatbelt to the current process and execs the target"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -21,6 +21,9 @@ thiserror.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock.workspace = true
 seccompiler.workspace = true
+sha2.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
 sha2.workspace = true
 
 [dev-dependencies]

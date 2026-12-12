@@ -320,6 +320,9 @@ impl Bridge {
                 };
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        if stream.set_nonblocking(false).is_err() {
+                            continue;
+                        }
                         let connection = if let Some(all) = &thread_connections {
                             let Ok(connection) = all.start(&stream) else {
                                 continue;
@@ -656,8 +659,11 @@ fn resolve_as(
 
 #[cfg(test)]
 mod tests {
-    use super::{InFlight, NamedCeiling, Net, exhausted, unix_ceiling, within_launch_ceiling};
+    use super::{InFlight, Net, within_launch_ceiling};
+    #[cfg(target_os = "linux")]
+    use super::{NamedCeiling, exhausted, unix_ceiling};
     use saddle_cap::{Policy, Principal, Roots};
+    #[cfg(target_os = "linux")]
     use std::path::Path;
 
     #[cfg(target_os = "linux")]
@@ -695,6 +701,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn unix_ceiling_is_exact_and_never_overrides_write_reach() {
         let bridge = Path::new("/tmp/bridge.sock");

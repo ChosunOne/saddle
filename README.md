@@ -14,7 +14,9 @@ its boundaries are. `docs/settings.md` is the key-by-key reference (also returne
 
 Requirements:
 
-- Linux for the command sandbox (landlock ABI 3+; named launch profiles need ABI 6).
+- Linux for the Landlock command sandbox (ABI 3+; named launch profiles need ABI 6), or macOS for
+  the Seatbelt backend. macOS has no network namespace, seccomp or mount-namespace view; the
+  command gets proxy-only networking and the platform differences are documented in `docs/plan.md`.
 - Rust 1.100 or newer with the `wasm32-unknown-unknown` target, which builds the shipped WASI tools.
 
 ```sh
@@ -24,7 +26,8 @@ install -m 0755 target/release/saddle ~/.cargo/bin/saddle
 ```
 
 `cargo build` builds, componentizes and precompiles the standard tools automatically; nothing else
-needs preparing. `cargo nextest run` runs the test suite. Changing a standard tool also changes the
+needs preparing. `cargo nextest run` runs the test suite. On macOS the helper applies a generated
+Seatbelt profile; `saddle check` reports the active backend and what its network can reach. Changing a standard tool also changes the
 committed snapshot a `cargo install` build compiles from: the build says so, and
 `SADDLE_STANDARD_SNAPSHOT=write cargo build -p saddle-standard` refreshes it.
 

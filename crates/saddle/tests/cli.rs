@@ -8,6 +8,7 @@ use std::fs;
 use std::fs::Permissions;
 use std::io::BufRead as _;
 use std::io::BufReader;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Write;
@@ -16,7 +17,7 @@ use std::net::TcpStream;
 use std::os::unix::fs as unix_fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::path::PathBuf;
@@ -414,6 +415,7 @@ fn fetch_total_timeout_cuts_off_host_io_and_keeps_the_audit_chain_valid() {
         let mut streams = Vec::new();
         while !done.load(Ordering::Relaxed) {
             if let Ok((stream, _)) = listener.accept() {
+                stream.set_nonblocking(false).unwrap();
                 streams.push(stream);
                 accepted.store(true, Ordering::Relaxed);
             }
@@ -931,7 +933,10 @@ fn bash_runs_sandboxed_and_vcs_metadata_is_the_workspace_s_own() {
         "bash",
         serde_json::json!({"command": format!("cat {}", secret.display())}),
     );
-    assert!(!ok && text.contains("Permission denied"), "{text}");
+    assert!(
+        !ok && (text.contains("Permission denied") || text.contains("Operation not permitted")),
+        "{text}"
+    );
 
     let (ok, text) = env.tool(
         "bash",
@@ -1424,6 +1429,7 @@ fn mock_http_mcp_with_slow_call(
                 }
             };
             count.fetch_add(1, Ordering::SeqCst);
+            stream.set_nonblocking(false).unwrap();
             let mut stream = stream;
             let mut raw = Vec::new();
             let mut buf = [0u8; 4096];
@@ -1648,6 +1654,7 @@ fn mock_auth_server() -> (String, Arc<AtomicBool>, JoinHandle<()>) {
                     continue;
                 }
             };
+            stream.set_nonblocking(false).unwrap();
             let mut stream = stream;
             let mut raw = Vec::new();
             let mut buf = [0u8; 4096];
@@ -1732,6 +1739,7 @@ fn mock_token_mcp() -> (String, SeenHeaders, Arc<AtomicBool>, JoinHandle<()>) {
                     continue;
                 }
             };
+            stream.set_nonblocking(false).unwrap();
             let mut stream = stream;
             let mut raw = Vec::new();
             let mut buf = [0u8; 4096];
@@ -3845,7 +3853,7 @@ fn mcp_stdio_bridge_dispatches_only_exported_tools_through_policy() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn claude_code_streams_and_dispatches_in_the_current_session() {
     let env = Env::new();
     let mock = env.outside.path().join("claude-mock");

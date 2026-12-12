@@ -1283,7 +1283,7 @@ fn check(dir: &Path, overrides: &config::Overrides) -> Result<ExitCode> {
         println!("note       {note}");
     }
     match saddle_sandbox::availability() {
-        Ok(abi) => println!("exec       available (landlock ABI {abi})"),
+        Ok(sandbox) => println!("exec       available ({sandbox})"),
         Err(reason) => println!("exec       unavailable: {reason}"),
     }
     let raised = resources::raise_open_files();

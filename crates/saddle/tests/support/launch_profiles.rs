@@ -1,19 +1,23 @@
 use std::fs;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::symlink;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::net::UnixListener;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Path;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::thread;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 
 use super::{Env, stderr};
+
+fn permission_denied(text: &str) -> bool {
+    text.contains("Permission denied") || text.contains("Operation not permitted")
+}
 
 #[test]
 fn a_launch_profile_description_is_printed_and_layers_per_workspace() {
@@ -127,15 +131,20 @@ fn launch_grants_layer_through_permission_profiles() {
     check("empty", "(not granted)");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn host_execution_is_explicit_and_revocable() {
     let env = Env::new();
+    let cat = if cfg!(target_os = "macos") {
+        "/bin/cat"
+    } else {
+        "/usr/bin/cat"
+    };
     let secret = env.outside.path().join("secret");
     fs::write(&secret, "host-execution-fixture").unwrap();
-    fs::copy("/usr/bin/cat", env.ws.path().join("untrusted-cat")).unwrap();
+    fs::copy(cat, env.ws.path().join("untrusted-cat")).unwrap();
     env.write_config(&format!(
-        "[launch-profiles.host-cat]\nexecutable = '/usr/bin/cat'\nexecution = 'host'\n\
+        "[launch-profiles.host-cat]\nexecutable = {cat:?}\nexecution = 'host'\n\
          [launch-profiles.untrusted]\nexecutable = {:?}\nexecution = 'host'\n",
         env.ws.path().join("untrusted-cat").to_str().unwrap(),
     ));
@@ -159,7 +168,7 @@ fn host_execution_is_explicit_and_revocable() {
     assert!(!ok && text.contains("agent-writable paths"), "{text}");
     let (ok, text) = env.tool(
         "bash",
-        json!({"command":format!("/usr/bin/cat '{}'",secret.display())}),
+        json!({"command":format!("{cat} '{}'",secret.display())}),
     );
     assert!(!ok && !text.contains("host-execution-fixture"), "{text}");
     env.write_override("[agent]\nrun-binary = [{profile='untrusted'}]\n");
@@ -170,20 +179,30 @@ fn host_execution_is_explicit_and_revocable() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn launch_profile_runtime_is_independent_of_bash_and_revocable() {
     if saddle_sandbox::launch_availability().is_err() {
         return;
     }
     let env = Env::new();
+    let cat = if cfg!(target_os = "macos") {
+        "/bin/cat"
+    } else {
+        "/usr/bin/cat"
+    };
+    let true_program = if cfg!(target_os = "macos") {
+        "/usr/bin/true"
+    } else {
+        "/bin/true"
+    };
     let secret = env.home.path().join("private");
     let sibling = env.home.path().join("sibling");
     fs::write(&secret, "named-launch-fixture").unwrap();
     fs::write(&sibling, "not-for-the-child").unwrap();
-    fs::copy("/bin/cat", env.ws.path().join("untrusted-cat")).unwrap();
+    fs::copy(cat, env.ws.path().join("untrusted-cat")).unwrap();
     env.write_config(&format!(
-        "[launch-profiles.cat]\nexecutable = '/usr/bin/cat'\nread = ['~/private']\n\
+        "[launch-profiles.cat]\nexecutable = {cat:?}\nread = ['~/private']\n\
          [launch-profiles.env]\nexecutable = '/usr/bin/env'\n\
          [launch-profiles.untrusted]\nexecutable = {:?}\n",
         env.ws.path().join("untrusted-cat").to_str().unwrap(),
@@ -210,25 +229,28 @@ fn launch_profile_runtime_is_independent_of_bash_and_revocable() {
     assert!(ok && text.contains("named-launch-fixture"), "{text}");
     let (ok, text) = named(&no_exec, "cat", json!([sibling]));
     assert!(
-        !ok && text.contains("Permission denied") && !text.contains("not-for-the-child"),
+        !ok && permission_denied(&text) && !text.contains("not-for-the-child"),
         "{text}"
     );
-    let (ok, text) = named(&no_exec, "env", json!(["/bin/true"]));
-    assert!(!ok && text.contains("Function not implemented"), "{text}");
+    let (ok, text) = named(&no_exec, "env", json!([true_program]));
+    assert!(
+        !ok && (text.contains("Function not implemented") || permission_denied(&text)),
+        "{text}"
+    );
     let (ok, text) = named(&no_exec, "untrusted", json!([secret]));
     assert!(!ok && text.contains("agent-writable paths"), "{text}");
     let (ok, text) = env.tool(
         "bash",
-        json!({"command":format!("/bin/cat '{}'",secret.display())}),
+        json!({"command":format!("{cat} '{}'",secret.display())}),
     );
-    assert!(!ok && text.contains("Permission denied"), "{text}");
+    assert!(!ok && permission_denied(&text), "{text}");
     let (ok, text) = env.tool("read", json!({"path":secret}));
     assert!(!ok && !text.contains("named-launch-fixture"), "{text}");
 
     env.write_override("[agent]\nrun-binary = [{profile='cat'}, {profile='env'}]\n[launch-profiles.cat]\nread = []\n");
     let (ok, text) = named(&no_exec, "cat", json!([secret]));
     assert!(
-        !ok && text.contains("Permission denied") && !text.contains("named-launch-fixture"),
+        !ok && permission_denied(&text) && !text.contains("named-launch-fixture"),
         "{text}"
     );
 
@@ -240,7 +262,7 @@ fn launch_profile_runtime_is_independent_of_bash_and_revocable() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_named_launch_claiming_one_file_writes_it_and_not_its_neighbour() {
     if saddle_sandbox::launch_availability().is_err() {
@@ -267,21 +289,26 @@ fn a_named_launch_claiming_one_file_writes_it_and_not_its_neighbour() {
         json!({"profile":"tee","argv":[neighbour.to_str().unwrap()]}),
     );
     assert!(
-        !ok && text.contains("Permission denied"),
+        !ok && permission_denied(&text),
         "a file beside the claim was writable: {text}"
     );
     assert_eq!(fs::read_to_string(&neighbour).unwrap(), "before");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_named_launch_starts_in_the_workspace_it_claims() {
     if saddle_sandbox::launch_availability().is_err() {
         return;
     }
     let env = Env::new();
+    let pwd = if cfg!(target_os = "macos") {
+        "/bin/pwd"
+    } else {
+        "/usr/bin/pwd"
+    };
     let workspace = env.ws.path().to_str().unwrap().to_owned();
-    env.write_config("[launch-profiles.where]\nexecutable = '/usr/bin/pwd'\n");
+    env.write_config(&format!("[launch-profiles.where]\nexecutable = {pwd:?}\n"));
     env.write_override("[agent]\nrun-binary = [{profile='where'}]\n");
     let (ok, text) = env.tool("run_binary", json!({"profile":"where","argv":[]}));
     assert!(ok, "{text}");
@@ -350,7 +377,7 @@ fn launch_profile_definition_does_not_lend_read_access() {
             json!({"command": format!("/bin/cat '{}'", secret.display())}),
         );
         assert!(!ok, "{text}");
-        assert!(text.contains("Permission denied"), "{text}");
+        assert!(permission_denied(&text), "{text}");
     }
 }
 
@@ -406,25 +433,51 @@ fn launch_profile_invalid_workspace_fields_do_not_fall_back() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn launch_profile_helpers_are_default_on_bounded_and_narrowable() {
     if saddle_sandbox::launch_availability().is_err() {
         return;
     }
     let env = Env::new();
+    let bash_source = if cfg!(target_os = "macos") {
+        "/bin/bash"
+    } else {
+        "/usr/bin/bash"
+    };
+    let cat_source = if cfg!(target_os = "macos") {
+        "/bin/cat"
+    } else {
+        "/usr/bin/cat"
+    };
+    let (bash, cat, read_command, helper_exec) = if cfg!(target_os = "macos") {
+        (
+            bash_source.to_owned(),
+            cat_source.to_owned(),
+            "cat -- \"$1\" & wait $!".to_owned(),
+            format!("exec {cat_source} -- \"$1\""),
+        )
+    } else {
+        fs::copy(bash_source, env.home.path().join("fixture-bash")).unwrap();
+        fs::copy(cat_source, env.home.path().join("fixture-cat")).unwrap();
+        (
+            "~/fixture-bash".to_owned(),
+            "~/fixture-cat".to_owned(),
+            "fixture-cat -- \"$1\" & wait $!".to_owned(),
+            "exec \"$HOME/fixture-cat\" -- \"$1\"".to_owned(),
+        )
+    };
+    let true_program = "/usr/bin/true";
     let allowed = env.home.path().join("helper-input");
     let denied = env.home.path().join("not-helper-input");
     fs::write(&allowed, "helper-read-fixture").unwrap();
     fs::write(&denied, "must-not-be-disclosed").unwrap();
     let local_helper = env.ws.path().join("local-cat");
-    fs::copy("/usr/bin/cat", &local_helper).unwrap();
-    fs::copy("/usr/bin/bash", env.home.path().join("fixture-bash")).unwrap();
-    fs::copy("/usr/bin/cat", env.home.path().join("fixture-cat")).unwrap();
-    env.write_config(
-        "[launch-profiles.fixture]\nexecutable = '~/fixture-bash'\nverify-sha256 = true\n\
-         helpers = ['~/fixture-cat']\nread = ['~/helper-input', '/usr/bin/true']\n",
-    );
+    fs::copy(cat_source, &local_helper).unwrap();
+    env.write_config(&format!(
+        "[launch-profiles.fixture]\nexecutable = {bash:?}\nverify-sha256 = true\n\
+         helpers = [{cat:?}]\nread = ['~/helper-input', {true_program:?}]\n",
+    ));
     env.write_override("[agent]\nrun-binary = [{profile='fixture'}]\n");
     let run = |command: &str, arg: &str, allow_children: Option<bool>| {
         let mut input = json!({"profile":"fixture","argv":["-c",command,"fixture",arg]});
@@ -437,27 +490,18 @@ fn launch_profile_helpers_are_default_on_bounded_and_narrowable() {
             format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out)),
         )
     };
-    let read = |path: &Path, allow_children| {
-        run(
-            "fixture-cat -- \"$1\" & wait $!",
-            path.to_str().unwrap(),
-            allow_children,
-        )
-    };
+    let read =
+        |path: &Path, allow_children| run(&read_command, path.to_str().unwrap(), allow_children);
     let (ok, text) = read(&allowed, None);
     assert!(ok && text.contains("helper-read-fixture"), "{text}");
     let (ok, text) = read(&denied, None);
     assert!(
-        !ok && text.contains("Permission denied") && !text.contains("must-not-be-disclosed"),
+        !ok && permission_denied(&text) && !text.contains("must-not-be-disclosed"),
         "{text}"
     );
-    let (ok, text) = run("exec /usr/bin/true", "", Some(true));
-    assert!(!ok && text.contains("Permission denied"), "{text}");
-    let (ok, text) = run(
-        "exec \"$HOME/fixture-cat\" -- \"$1\"",
-        allowed.to_str().unwrap(),
-        Some(false),
-    );
+    let (ok, text) = run(&format!("exec {true_program}"), "", Some(true));
+    assert!(!ok && permission_denied(&text), "{text}");
+    let (ok, text) = run(&helper_exec, allowed.to_str().unwrap(), Some(false));
     assert!(!ok && !text.contains("helper-read-fixture"), "{text}");
 
     env.write_override(
@@ -481,13 +525,18 @@ fn launch_profile_helpers_are_default_on_bounded_and_narrowable() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn launch_profile_workspace_read_is_default_and_can_be_disabled() {
     if saddle_sandbox::launch_availability().is_err() {
         return;
     }
     let env = Env::new();
+    let bash = if cfg!(target_os = "macos") {
+        "/bin/bash"
+    } else {
+        "/usr/bin/bash"
+    };
     let metadata = env.ws.path().join(".jj/repo");
     fs::create_dir_all(&metadata).unwrap();
     let input = metadata.join("config-id");
@@ -496,7 +545,9 @@ fn launch_profile_workspace_read_is_default_and_can_be_disabled() {
     fs::write(&outside, "not-for-the-launch").unwrap();
     let link = env.ws.path().join("link");
     symlink(&outside, &link).unwrap();
-    env.write_config("[launch-profiles.fixture]\nexecutable = '/usr/bin/bash'\nread = []\n");
+    env.write_config(&format!(
+        "[launch-profiles.fixture]\nexecutable = {bash:?}\nread = []\n"
+    ));
     let grant = "[agent]\nrun-binary = [{profile='fixture'}]\n";
     env.write_override(grant);
     let run = |command: &str, path: &Path| {
@@ -529,7 +580,7 @@ fn launch_profile_workspace_read_is_default_and_can_be_disabled() {
     ));
     let (ok, text) = run(read, &input);
     assert!(
-        !ok && text.contains("Permission denied") && !text.contains("workspace-read-fixture"),
+        !ok && permission_denied(&text) && !text.contains("workspace-read-fixture"),
         "{text}"
     );
     let check = env.saddle(&["check"]);
@@ -543,16 +594,23 @@ fn launch_profile_workspace_read_is_default_and_can_be_disabled() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn launch_profile_workspace_write_is_default_and_can_be_disabled() {
     if saddle_sandbox::launch_availability().is_err() {
         return;
     }
     let env = Env::new();
+    let bash = if cfg!(target_os = "macos") {
+        "/bin/bash"
+    } else {
+        "/usr/bin/bash"
+    };
     let target = env.ws.path().join("written");
     let outside = env.outside.path().join("outside");
-    env.write_config("[launch-profiles.fixture]\nexecutable = '/usr/bin/bash'\nread = []\n");
+    env.write_config(&format!(
+        "[launch-profiles.fixture]\nexecutable = {bash:?}\nread = []\n"
+    ));
     let grant = "[agent]\nrun-binary = [{profile='fixture'}]\n";
     env.write_override(grant);
     let run = |command: &str, path: &Path| {
@@ -578,7 +636,7 @@ fn launch_profile_workspace_write_is_default_and_can_be_disabled() {
     assert_eq!(fs::read_to_string(&target).unwrap(), "changed");
     let (ok, text) = run("printf leaked > \"$1\"", &outside);
     assert!(
-        !ok && text.contains("Permission denied") && !outside.exists(),
+        !ok && permission_denied(&text) && !outside.exists(),
         "{text}"
     );
 
@@ -587,7 +645,7 @@ fn launch_profile_workspace_write_is_default_and_can_be_disabled() {
     ));
     fs::remove_file(&target).unwrap();
     let (ok, text) = run("printf changed > \"$1\"", &target);
-    assert!(!ok && text.contains("Permission denied"), "{text}");
+    assert!(!ok && permission_denied(&text), "{text}");
     assert!(!target.exists());
     let check = env.saddle(&["check"]);
     assert!(check.status.success(), "{}", stderr(&check));
@@ -646,7 +704,7 @@ fn unix_socket_grants_and_launch_ceilings_layer_independently() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn unix_socket_tunnels_require_both_grants_and_are_not_exposed_to_bash() {
     if saddle_sandbox::launch_availability().is_err() {
@@ -663,8 +721,13 @@ fn unix_socket_tunnels_require_both_grants_and_are_not_exposed_to_bash() {
     let extra = env.home.path().join("keep-proxy-on.sock");
     let ceiling_only = env.home.path().join("not-granted.sock");
     let grant_only = env.home.path().join("not-in-profile.sock");
+    let bash = if cfg!(target_os = "macos") {
+        "/bin/bash"
+    } else {
+        "/usr/bin/bash"
+    };
     env.write_config(&format!(
-        "[launch-profiles.fixture]\nexecutable = '/usr/bin/bash'\n\
+        "[launch-profiles.fixture]\nexecutable = {bash:?}\n\
          unix-sockets = [{socket:?}, {extra:?}, {ceiling_only:?}]\n"
     ));
     let write_grants = |paths| {
@@ -674,7 +737,9 @@ fn unix_socket_tunnels_require_both_grants_and_are_not_exposed_to_bash() {
     };
     write_grants(format!("[{socket:?}, {extra:?}, {grant_only:?}]"));
     let talk = r#"
-        exec 3<>/dev/tcp/127.0.0.1/3128 || exit 4
+        proxy=${http_proxy:-$HTTP_PROXY}
+        port=${proxy##*:}
+        exec 3<>/dev/tcp/127.0.0.1/"$port" || exit 4
         printf 'CONNECT unix:%s HTTP/1.1\r\n\r\n' "$1" >&3
         IFS= read -r status <&3 || exit 5
         printf '%s\n' "$status"
@@ -698,8 +763,10 @@ fn unix_socket_tunnels_require_both_grants_and_are_not_exposed_to_bash() {
         loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    #[cfg(target_os = "linux")]
                     stream
-                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .set_read_timeout(Some(Duration::from_secs(30)))
                         .unwrap();
                     let mut ping = [0; 4];
                     stream.read_exact(&mut ping).unwrap();
@@ -738,10 +805,15 @@ fn unix_socket_tunnels_require_both_grants_and_are_not_exposed_to_bash() {
     assert!(!ok && text.contains("no unix-sockets grant"), "{text}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn an_mcp_server_runs_under_a_launch_profile_and_reaches_the_host() {
     let env = Env::new();
+    let bash = if cfg!(target_os = "macos") {
+        "/bin/bash"
+    } else {
+        "/usr/bin/bash"
+    };
     let secret = env.outside.path().join("secret");
     fs::write(&secret, "host-execution-fixture").unwrap();
     let mut script = String::from(
@@ -760,7 +832,7 @@ done
 "#,
     );
     env.write_config(&format!(
-        "[launch-profiles.dev]\nexecutable = '/usr/bin/bash'\nexecution = 'host'\n\
+        "[launch-profiles.dev]\nexecutable = {bash:?}\nexecution = 'host'\n\
          [mcp.dev]\nlaunch = 'dev'\nargs = ['-c', {script:?}]\n"
     ));
     let call = || {

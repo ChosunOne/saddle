@@ -1,19 +1,86 @@
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::net::TcpStream;
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, UdpSocket};
+#[cfg(target_os = "linux")]
+use std::net::UdpSocket;
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener};
 use std::os::fd::RawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::thread;
+use std::time::Duration;
 
 use saddle_cap::sandbox::NetBridge;
 
+#[cfg(target_os = "linux")]
 use crate::dns;
 
 const READY_TIMEOUT_MS: i32 = 2_000;
 
+#[cfg(target_os = "macos")]
+pub fn spawn_loopback(net: &NetBridge) -> Result<u16, String> {
+    if !net.socket.exists() {
+        return Err(format!("{}: no proxy socket", net.socket.display()));
+    }
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .map_err(|error| format!("binding the command's loopback proxy: {error}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| format!("reading the command's loopback proxy address: {error}"))?
+        .port();
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(format!("pipe: {}", io::Error::last_os_error()));
+    }
+    let (read_end, write_end) = (fds[0], fds[1]);
+    match unsafe { libc::fork() } {
+        -1 => {
+            let error = io::Error::last_os_error();
+            unsafe {
+                libc::close(read_end);
+                libc::close(write_end);
+            }
+            Err(format!("fork: {error}"))
+        }
+        0 => {
+            unsafe { libc::close(read_end) };
+            let _ = unsafe { libc::write(write_end, b"R".as_ptr().cast(), 1) };
+            unsafe { libc::close(write_end) };
+            serve_loopback(listener, &net.socket)
+        }
+        _ => {
+            unsafe { libc::close(write_end) };
+            let ready = wait_for_ready(read_end);
+            unsafe { libc::close(read_end) };
+            drop(listener);
+            ready.map(|()| port)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn serve_loopback(listener: TcpListener, socket: &Path) -> ! {
+    let parent = unsafe { libc::getppid() };
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_millis(100));
+            if unsafe { libc::getppid() } != parent {
+                unsafe { libc::_exit(0) }
+            }
+        }
+    });
+    for guest in listener.incoming().flatten() {
+        let socket = socket.to_path_buf();
+        thread::spawn(move || {
+            let _ = carry(guest, &socket, "proxy");
+        });
+    }
+    unsafe { libc::_exit(0) }
+}
+
+#[cfg(target_os = "linux")]
 pub fn spawn(net: &NetBridge, resolvers: &[IpAddr]) -> Result<(), String> {
     let mut fds = [0 as libc::c_int; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -64,12 +131,14 @@ fn wait_for_ready(fd: RawFd) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct Relay {
     socket: PathBuf,
     tunnels: Vec<Dialect>,
     resolver: Vec<UdpSocket>,
 }
 
+#[cfg(target_os = "linux")]
 impl Relay {
     fn start(net: &NetBridge, resolvers: &[IpAddr]) -> Result<Self, String> {
         let socket = net.socket.clone();
@@ -123,11 +192,13 @@ impl Relay {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct Dialect {
     listener: TcpListener,
     dialect: &'static str,
 }
 
+#[cfg(target_os = "linux")]
 fn listen(port: u16) -> io::Result<TcpListener> {
     TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
 }
@@ -152,6 +223,7 @@ fn carry(guest: TcpStream, socket: &Path, dialect: &str) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn serve_dns(socket: &UdpSocket) {
     let mut buf = [0u8; 1500];
     loop {

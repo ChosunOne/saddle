@@ -274,13 +274,9 @@ pub fn resolve_path(
         session.setup.workspace.join(&value)
     };
     let path = normalize(&path);
-    let loc = match (session.roots().locate(&path), managed) {
+    let loc = match (session.locate_root_path(&path), managed) {
         (Some(loc), false) => Some(loc),
-        (None, _) => session.tool_root_for(&path).and_then(|root| {
-            RelPath::new(path.strip_prefix(&root.dir).ok()?)
-                .ok()
-                .map(|rel| Location::new(root.name.clone(), rel))
-        }),
+        (None, _) => session.tool_location_for(&path),
         (Some(_), true) => None,
     };
     let Some(loc) = loc else {

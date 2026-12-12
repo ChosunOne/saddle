@@ -69,8 +69,8 @@ pub fn report(session: &Session) -> String {
         let _ = writeln!(out, "  {name}: {}", names(scopes, "no scopes"));
     }
     match &session.sandbox {
-        Ok(abi) => {
-            let _ = writeln!(out, "exec       available (landlock ABI {abi})");
+        Ok(sandbox) => {
+            let _ = writeln!(out, "exec       available ({sandbox})");
         }
         Err(reason) => {
             let _ = writeln!(out, "exec       unavailable: {reason}");

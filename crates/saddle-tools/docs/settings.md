@@ -206,9 +206,9 @@ runs later, outside the sandbox (D62).
 
 ## sandbox
 
-`[sandbox]` is what a **command** reaches beyond the built-in list, under landlock. It is not a
-grant: it widens no tool, it is one allow-list per child process, and exclusions inside a grant do
-not narrow it (D20).
+`[sandbox]` is what a **command** reaches beyond the built-in list, under Landlock on Linux or
+Seatbelt on macOS. It is not a grant: it widens no tool, it is one allow-list per child process,
+and exclusions inside a grant do not narrow it (D20).
 
 | key | what it is |
 | --- | --- |
@@ -285,8 +285,9 @@ repository metadata such as `.jj` and `.git`. These are separate from the `read`
 `read = []` clears only extra paths. Set `read-workspace = false` or `write-workspace = false` in
 the profile or its protected workspace override to opt out of either; a write claim implies
 reading the workspace, so removing both needs both set to false. The claims cover the
-workspace tree without applying file-tool exclusions, because landlock cannot carve a path out of
-a granted directory; a `write` claim therefore reaches paths such as `.env` that the file tools
+workspace tree without applying file-tool exclusions, because neither Landlock nor Seatbelt can
+carve a path out of a granted directory; a `write` claim therefore reaches paths such as `.env`
+that the file tools
 may not. A write claim never grants execution, so a file written there is still refused as an executable.
 Neither claim extends outside the tree through symlinks, and neither changes permissions
 for other tools or for `bash`. A program that can read a credential can copy it into the
@@ -353,8 +354,9 @@ shows the result independently of `exec`. This grant does not give `bash` any ne
 In an existing configuration, select the shipped tool with
 `run_binary = ["run-binary", "net"]` in `[standard-tools]`. Network is optional: list exact
 HTTPS hosts on port 443 in the profile's `net` field, and grant those hosts in the usual `[agent]`
-`net` list. Both are required. If the command proxy cannot start in an isolated namespace, the
-binary runs without network. Omit `net` at both levels for a purely local profile.
+`net` list. Both are required. If the command proxy cannot start, the binary runs without network.
+Linux starts it inside an isolated network namespace; macOS starts an ephemeral loopback relay and
+Seatbelt denies every other route. Omit `net` at both levels for a purely local profile.
 
 ```sh
 saddle --profile github tool run_binary '{"profile":"gh","argv":["api","user","--jq",".login"]}'
@@ -396,12 +398,12 @@ default, by read (D190) or write (D193) — so a repository tool finds its check
 a path; a profile that sets both `read-workspace = false` and `write-workspace = false` starts in a
 private launch directory instead. It has no writable files or directories beyond those claims, and
 the system `/dev/null` device can be opened read-write (D191). Workflows that update local refs or files are not supported.
-The entry point and helpers can be user-installed native ELF binaries (D188). Whitelist only files
-and directories whose contents
-and updates you trust; paths overlapping agent write access and scripts are refused. Write
-real paths for all profile paths (for example `/usr/bin/cat` instead of `/bin/cat` where `/bin` is a
-symlink). Named launches require Linux with Landlock ABI 6; the initial-executable-only mode
-also requires seccomp user notification.
+The entry point and helpers can be user-installed native binaries: ELF on Linux, Mach-O on macOS
+(D188, D251). Whitelist only files and directories whose contents and updates you trust; paths
+overlapping agent write access and scripts are refused. Write real paths for all profile paths (for
+example `/usr/bin/cat` instead of `/bin/cat` where `/bin` is a symlink). Named launches require
+Linux with Landlock ABI 6 or macOS with Seatbelt; the initial-executable-only mode also requires
+seccomp user notification and is Linux-only.
 
 ### Unix sockets for named launches
 
@@ -422,8 +424,9 @@ unix-sockets = ["/run/example/service.sock"]
 ```
 
 The client sends `CONNECT unix:/run/example/service.sock HTTP/1.1` followed by a blank line to the
-launch proxy at `127.0.0.1:3128`. Once the proxy responds with `200`, the connection carries stream
-bytes in both directions. The client must support this transport; its own `AF_UNIX` calls remain
+launch proxy. On Linux that proxy is at `127.0.0.1:3128`; on macOS it is an ephemeral loopback port
+and the command's `http_proxy`/`https_proxy` variables name it. Once the proxy responds with `200`,
+the connection carries stream bytes in both directions. The client must support this transport; its own `AF_UNIX` calls remain
 blocked. This does not expose sockets to `bash`, grant `bind`/`listen`, use `net` grants, or fall back
 to direct socket access if the proxy cannot start. Paths must be absolute, without spaces, wildcards,
 `.` or `..` components, or symlinks. Put the socket outside the agent's writable roots and sandbox
@@ -456,19 +459,21 @@ a plain `write` claim cannot create sockets outside `unix-listen`.
 
 Use the existing exact `run-binary` grant for the profile; no new `[agent]` key is required.
 `unix-listen = []` clears it. It cannot be combined with nonempty `net`, `ssh-hosts`, or
-`unix-sockets` lists. A private Linux network namespace is required and setup fails if it
-cannot be created. Host clients connect to the pathname directly; sandbox privilege and
-executable restrictions are unchanged.
+`unix-sockets` lists. On Linux a private network namespace is required and setup fails if it cannot
+be created. On macOS Seatbelt allows socket-node creation only in the declared directories, with no
+network namespace. Host clients connect to the pathname directly; sandbox privilege and executable
+restrictions are unchanged.
 
 For a server that needs its caller's numeric primary group, set `preserve-primary-gid = true`
-in the same launch profile. The private namespace maps just the existing primary GID to itself
-instead of to 0. It cannot select another group or map another user's UID, and it does not
-enable setuid elevation. The default is `false`; `true` requires a nonempty `unix-listen` list.
+in the same launch profile. On Linux the private namespace maps just the existing primary GID to
+itself instead of to 0. It cannot select another group or map another user's UID, and it does not
+enable setuid elevation. The default is `false`; `true` requires a nonempty `unix-listen` list. macOS
+has no user namespace, so it already inherits the primary GID and the field adds nothing.
 
 ### Opting a named launch into host execution
 
 The default is `execution = "sandbox"`. A protected profile can explicitly opt into normal
-host execution on Linux, for example:
+host execution on Linux or macOS, for example:
 
 ```toml
 [launch-profiles.example]
@@ -476,11 +481,12 @@ executable = "/usr/local/bin/example"
 execution = "host"
 ```
 
-The caller still needs the exact `run-binary` grant. Saddle verifies the named ELF and passes
-literal arguments, a minimal environment, and a private working directory. There is no separate
-helper installation. The program and its descendants have the host's normal filesystem, socket,
-and OS privilege rules; Saddle doesn't add a namespace, `no_new_privs`, or a sandbox. Only grant
-this mode if you trust the executable with caller-supplied arguments. Plugin instances and `bash`
+The caller still needs the exact `run-binary` grant. Saddle verifies the named native executable
+(ELF on Linux, Mach-O on macOS) and passes literal arguments, a minimal environment, and a private
+working directory. There is no separate helper installation. The program and its descendants have
+the host's normal filesystem, socket, and OS privilege rules; Saddle doesn't add a namespace,
+`no_new_privs`, or a sandbox. Only grant this mode if you trust the executable with caller-supplied
+arguments. Plugin instances and `bash`
 stay sandboxed. Host profiles reject sandbox claims and `helpers`; `allow_children: false` isn't
 supported. Cancellation and timeout can't guarantee cleanup of elevated or detached descendants.
 To migrate an experimental `unix-listen-identity = "host"` profile, remove that field,
@@ -733,7 +739,8 @@ profile is defined. The exact `run-binary` grant is decided at each start, like 
 so revoking it stops the server without the policy failing to load. `execution = "host"` is D213's
 mode: the program and its children have the host's normal access, including binding sockets and
 elevating, and only a person should write it. A profile that stays `execution = "sandbox"` keeps
-landlock, its net namespace and its own read, write and `unix-listen` bounds; it does not inherit the
+the platform sandbox and its own read, write and `unix-listen` bounds: Landlock and the private
+network namespace on Linux, Seatbelt with proxy-only networking on macOS. It does not inherit the
 agent's grants, and it cannot bind TCP — an inbound port belongs to a host-executed server or to
 `exec`'s declared `listen` endpoints (D225).
 
@@ -781,7 +788,7 @@ most often wants:
 | `read-page-bytes`, `read-page-lines` | one `read` page |
 | `text-bytes`, `list-entries`, `grep-matches` | how much one tool result carries |
 | `exec-seconds` | how long one command may run |
-| `open-files` | the open-file ceiling a sandboxed command runs under, set as `RLIMIT_NOFILE` before it starts (default 4096); it bounds descriptors, never paths — landlock still decides every one — and it must be at least 256 so a declared listener can be moved to descriptor 200 |
+| `open-files` | the open-file ceiling a sandboxed command runs under, set as `RLIMIT_NOFILE` before it starts (default 4096); it bounds descriptors, never paths — the platform sandbox still decides every one — and it must be at least 256 so a declared listener can be moved to descriptor 200 |
 | `task-max-seconds` | whether a background task may ask for no deadline: `0` (the default) allows it, and the task then runs until it is cancelled or the session closes; a nonzero value refuses that request and names this key (D224) |
 | `exec-capture-bytes`, `exec-present-bytes` | how much of a command's output is captured, and how much is shown |
 | `mutation-bytes`, `diff-bytes` | the size of one write batch, and of the diff shown |

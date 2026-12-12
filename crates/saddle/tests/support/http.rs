@@ -31,8 +31,9 @@ impl Server {
                         continue;
                     }
                 };
+                stream.set_nonblocking(false).unwrap();
                 stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .set_read_timeout(Some(Duration::from_secs(30)))
                     .unwrap();
                 let mut bytes = Vec::new();
                 let mut byte = [0];
@@ -41,6 +42,9 @@ impl Server {
                         break;
                     }
                     bytes.push(byte[0]);
+                }
+                if bytes.is_empty() {
+                    continue;
                 }
                 let head = String::from_utf8_lossy(&bytes);
                 let length = head

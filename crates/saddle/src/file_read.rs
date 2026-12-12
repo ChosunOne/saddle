@@ -1,11 +1,12 @@
+use crate::fs_access;
 use crate::session::Session;
 use crate::tools::ToolOutput;
 use anyhow::Result;
-use cap_std::fs::Dir;
+use cap_std::fs::{Dir, Metadata};
 use saddle_cap::{Location, Principal, RelPath, Scope};
 use saddle_policy::Request;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub fn gate_read(session: &mut Session, path: &str) -> Result<Result<Location, ToolOutput>> {
     gate(session, "read", Scope::FsRead, path)
@@ -121,13 +122,13 @@ pub(crate) fn resolve_beneath(dir: &Dir, rel: &RelPath) -> io::Result<RelPath> {
             _ => {}
         }
         resolved.push(&part);
-        match dir.symlink_metadata(&resolved) {
+        match symlink_metadata_beneath(dir, &resolved) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 hops += 1;
                 if hops > MAX_HOPS {
                     return Err(io::Error::other("too many levels of symlinks"));
                 }
-                let target = dir.read_link_contents(&resolved)?;
+                let target = read_link_beneath(dir, &resolved)?;
                 resolved.pop();
                 if target.is_absolute() {
                     return Err(io::Error::new(
@@ -147,6 +148,43 @@ pub(crate) fn resolve_beneath(dir: &Dir, rel: &RelPath) -> io::Result<RelPath> {
         }
     }
     RelPath::new(resolved).map_err(io::Error::other)
+}
+
+fn parent_beneath(root: &Dir, path: &Path) -> io::Result<(Dir, String)> {
+    let mut parts = path.components();
+    let name = parts
+        .next_back()
+        .and_then(|part| match part {
+            Component::Normal(name) => name.to_str().map(str::to_owned),
+            _ => None,
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
+    let mut dir = root.try_clone()?;
+    for part in parts {
+        if let Component::Normal(part) = part {
+            let rel = RelPath::new(part).map_err(io::Error::other)?;
+            dir = fs_access::directory(&dir, &rel)?;
+        }
+    }
+    Ok((dir, name))
+}
+
+pub(crate) fn symlink_metadata_beneath(root: &Dir, path: &Path) -> io::Result<Metadata> {
+    let (parent, name) = parent_beneath(root, path)?;
+    parent.symlink_metadata(name)
+}
+
+pub(crate) fn exists_beneath(root: &Dir, path: &Path) -> io::Result<bool> {
+    match symlink_metadata_beneath(root, path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_link_beneath(root: &Dir, path: &Path) -> io::Result<PathBuf> {
+    let (parent, name) = parent_beneath(root, path)?;
+    parent.read_link_contents(name)
 }
 
 fn push_components(stack: &mut Vec<String>, path: &Path) -> io::Result<()> {

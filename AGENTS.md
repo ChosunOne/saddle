@@ -34,7 +34,7 @@ because it is followed.
 | `crates/saddle-sdk` | guest bindings generated from the same WIT, so a guest can call only the host services it imports; no `std::fs` authority, no ambient filesystem or socket (D12, D127, D140) |
 | `crates/saddle-tools` | standard guest tools: text/image reads, pagination, listing, traversal/search, transcript queries, write/edit/patch, shell and background-task workflows, HTTP/search, and the configuration reference compiled from `docs/settings.md` (D171) and the plugin guide compiled from `docs/plugins.md` (D204) — both files live in this crate so a published tarball can build the guests that embed them (D205); uses runtime-gated SDK services, not native filesystem/database access. Mutations and reads cover policy roots and delegated D66 directories; guests emit minimal human-only hunks and guarded preimages (D131–D147) |
 | `crates/saddle-ignore` | authority-free ignore-file parsing, shared by skill discovery, the editor's file-name completion and the guest search components (D68, D133) |
-| `crates/saddle-sandbox` | applies a sandbox spec to the current process and execs the target, including the command's own network namespace and the relay in it (D79); starts a long-lived child whose stdin and stdout belong to the caller, with the spec on fd 3 (D106); also builds the `saddle-sandbox` helper binary used by its own tests |
+| `crates/saddle-sandbox` | applies a sandbox spec to the current process and execs the target: Landlock, a network namespace and seccomp on Linux, Seatbelt with a per-command loopback proxy on macOS (D79, D251); starts a long-lived child whose stdin and stdout belong to the caller, with the spec on fd 3 (D106); also builds the `saddle-sandbox` helper binary used by its own tests |
 | `crates/saddle` | the binary, package `saddle-cli` and binary `saddle` (D203): tool dispatch, model providers, the model loop, the TUI |
 
 `lints/qualified-paths` is outside the workspace: a Dylint library holding the source style lints
@@ -204,7 +204,7 @@ Descriptors are bounded the same way (D226). A session raises Saddle's own soft 
 the machine's hard limit, clamped to 65536, before it opens the audit log or the saved
 conversations — `check` prints it — so the host's own work is never starved by a command's fan-out. A
 command is capped at `[tool-limits] open-files` (default 4096) by `setrlimit` in the helper before
-landlock and seccomp, and the proxy carries at most `net-connections` (default 64) at once across the
+the platform sandbox is applied, and the proxy carries at most `net-connections` (default 64) at once across the
 session and its workers, throttling by not accepting rather than by refusing: a spent budget is not
 a decision, so it writes no audit record and fabricates no denial. `accept` failing with `EMFILE`,
 `ENFILE`, `ENOBUFS` or `ENOMEM` is back-pressure and the listener keeps serving; it never ends the
@@ -544,8 +544,9 @@ exists to prevent. Two concrete consequences worth restating, because they are t
   decide over `roots` (the workspace, `tmp`, `[roots]`): a path is mapped to the root containing it
   and the grant on that root decides, so a path outside every root is refused as unaddressable.
   `[sandbox] read`/`write` and the include rules are what a **child process** reaches under
-  landlock — one list per process, no per-call decision and no record per access — so they must
-  never widen `read`, `ls` or `grep`: that would be a second source of authority for a decision.
+  the platform sandbox — one list per process, no per-call decision and no record per access — so
+  they must never widen `read`, `ls` or `grep`: that would be a second source of authority for a
+  decision.
   `bash` therefore reaches more than the tools (`~` minus the withheld stores), which the prompt
   states in those words. Shared read-only content (`~/.agents`, a toolchain) must not become a root,
   because a root is nameable by any workspace policy. Content the harness chooses — the global
@@ -622,7 +623,8 @@ implementation is wrong.
   tests need `socket()`/`bind()` to be permitted. A bind permission error is environmental; other
   failures still need investigation. They use a throwaway home as well as config and state.
 - `crates/saddle-sandbox/tests/confinement.rs` re-executes its own test binary as the probe
-  (`SADDLE_SANDBOX_PROBE`). It needs real landlock, and skips or fails on kernels below ABI 3.
+  (`SADDLE_SANDBOX_PROBE`). It needs real Landlock on Linux, and skips or fails on kernels below ABI
+  3; on macOS it needs Seatbelt and exercises the profile, proxy, listener and named-launch paths.
 
 ## Rules with security consequences
 
@@ -639,9 +641,10 @@ rather than loosening it.
   session refuses one that names a different directory, since the filename encoding is lossy. A `saddle.toml` in the repository is not read and a session
   says so once. A workspace file may narrow or widen a base grant: it is the authority for that
   directory, and only a person can write it. `--grant` and `--revoke` change the grants for one run
-  without writing anything. Never move authority back into the workspace: landlock cannot carve
-  a path out of a granted root, so a policy file there would be writable by any command — which is
-  why D42 put it in the config directory, where no root contains it and the kernel protects it. A
+  without writing anything. Never move authority back into the workspace: neither Landlock nor
+  Seatbelt can carve a path out of a granted root, so a policy file there would be writable by any
+  command — which is why D42 put it in the config directory, where no root contains it and the
+  kernel protects it. A
   `saddle.toml` in the tree is not read, and D178 deleted the snapshot/restore that once guarded it.
 - **Nothing inside a root is reserved: a grant is a grant** (D178). `.git/config`, `.git/hooks` and
   jj's in-tree config are ordinary files in the workspace, and `git` and `jj` write them as ordinary
@@ -654,18 +657,21 @@ rather than loosening it.
 - **Symlinks.** A path is decided on both the requested path and the resolved one, including dangling
   links; either denial refuses the call. A link to an absolute path is refused. Resolution goes
   through cap-std (`openat2` + `RESOLVE_BENEATH`), so `..` and symlink escapes are closed.
-- **`exec` writes what its grants reach.** Landlock cannot exclude a path beneath a granted root, so
-  a command writes everything under the roots and `[sandbox] write` entries its grants name, `.git`
-  included (D178). There is no restore afterwards; a command's effects are its own.
+- **`exec` writes what its grants reach.** Neither Landlock nor Seatbelt can exclude a path beneath
+  a granted root, so a command writes everything under the roots and `[sandbox] write` entries its
+  grants name, `.git` included (D178). There is no restore afterwards; a command's effects are its
+  own.
 - **Exclusions do not bind `exec`.** An `exclude` pattern narrows built-in tools and plugin host
   calls only. A secret that must stay unreadable belongs outside every root.
 - **A command can look at a path it cannot open.** Landlock decides what a path may be opened,
   created, removed, renamed, executed or truncated for; `stat`, `chmod`, `utime` and `setxattr` are
-  outside every ABI (plan D19, §9). A sandboxed command can therefore tell that an ungranted file
-  exists and change the mode or times of one it owns, so a secret has to be somewhere the user
-  cannot traverse at all, not merely outside every root. The fix is the deferred mount-namespace
-  view, and it must be built before the landlock ruleset is applied; do not try to block `stat` in
-  seccomp.
+  outside every ABI (plan D19, §9). The macOS Seatbelt profile deliberately leaves the same metadata
+  operations available so the platforms agree. A sandboxed command can therefore tell that an
+  ungranted file exists and change the mode or times of one it owns, so a secret has to be somewhere
+  the user cannot traverse at all, not merely outside every root. On Linux the fix is the deferred
+  mount-namespace view, and it must be built before the landlock ruleset is applied; do not try to
+  block `stat` in seccomp. On macOS a mount-namespace equivalent is also deferred; Seatbelt is not
+  being asked to hide metadata.
 - **Provider keys never reach a child.** Every variable that may hold a key is stripped from the
   environment a sandboxed command inherits, even if the `exec` grant names it.
 - **State and config directories are outside every root**, so neither the agent nor a sandboxed
@@ -741,21 +747,28 @@ rather than loosening it.
   (D207). The separate `unix-listen` profile field grants socket-node creation under existing
   directories, with Unix stream and sequenced-packet listeners in a private network namespace
   (D209). It adds no outbound connects, descriptor passing or ordinary writes, cannot be combined
-  with outbound proxy lists, and changes neither ordinary `exec` nor `no_new_privs`. A listening
-  profile can set `preserve-primary-gid = true` to keep the launch’s existing primary GID number
-  inside the namespace without mapping any extra identities (D210). A protected profile can instead set `execution = "host"`
+  with outbound proxy lists, and changes neither ordinary `exec` nor `no_new_privs`. On macOS the
+  same declaration is enforced by Seatbelt socket-node rules in those directories, with no network
+  namespace. A listening profile can set `preserve-primary-gid = true` to keep the launch’s existing
+  primary GID number inside the Linux namespace without mapping any extra identities (D210); macOS
+  has no user namespace and already inherits the primary GID. A protected profile can instead set
+  `execution = "host"`
   (D213): exact grant and literal argv still apply but the program and descendants have normal
   host access. This is not a sandbox claim and does not change the scope of any plugin or `exec`.
-- **`exec` is Linux-only** and needs landlock ABI 3 as a hard requirement. A command now has a network
-  of its own (D79): a user and network namespace with no route out, a relay on its loopback, and a proxy
-  in this process that decides every connection with the same engine, audit log and `net` grants as
-  `fetch`. The name is read from the bytes a client sends (server name extension, `Host` header,
-  `CONNECT` line) and a connection that names no host is refused, because a grant names a host and an
-  address is not a name. `AF_UNIX`, `AF_PACKET`, io_uring and `setns` stay refused for the command —
-  a network namespace does not confine `docker.sock`. If the namespace cannot be made the command gets
-  no network at all, which is the pre-D79 behaviour and is strictly narrower. Do not add hosts or paths
-  to the sandbox allowlist to make a test pass, and do not let the relay learn a protocol: it copies
-  bytes so that a new protocol needs no new code there.
+- **`exec` is Linux or macOS**, never a second source of authority (D251). Linux needs landlock ABI
+  3 as a hard requirement. A command there has a network of its own (D79): a user and network
+  namespace with no route out, a relay on its loopback, and a proxy in this process that decides every
+  connection with the same engine, audit log and `net` grants as `fetch`. The name is read from the
+  bytes a client sends (server name extension, `Host` header, `CONNECT` line) and a connection that
+  names no host is refused, because a grant names a host and an address is not a name. `AF_UNIX`,
+  `AF_PACKET`, io_uring and `setns` stay refused for the command — a network namespace does not
+  confine `docker.sock`. If the namespace cannot be made the command gets no network at all, which
+  is the pre-D79 behaviour and is strictly narrower. On macOS Seatbelt denies direct network
+  operations and allows only a per-command ephemeral loopback relay to the same proxy; there is no
+  network namespace, so the relay's port is on shared host loopback and the Seatbelt rule is what
+  confines the command to it. Do not add hosts or paths to the sandbox allowlist to make a test pass,
+  and do not let the relay learn a protocol: it copies bytes so that a new protocol needs no new code
+  there.
 - **Every allow and every deny is audited** (D10) with the resolved arguments: a path as
   `root:relpath`, a command as `argv` plus `cwd`, a request as method and a URL whose query values
   are replaced with `key=…`. D24 also lists byte count and content hash for a write, so check both

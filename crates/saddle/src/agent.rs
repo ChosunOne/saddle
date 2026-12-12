@@ -19,7 +19,6 @@ use std::mem;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process;
 use std::slice;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -2133,8 +2132,9 @@ impl Agent {
         } else {
             Some(LocalBridge::new(&path, protocol)?)
         };
+        let helper = env::current_exe().context("locating saddle for Claude Code")?;
         let config = json!({"mcpServers": {"saddle": {
-            "command": format!("/proc/{}/exe", process::id()),
+            "command": helper,
             "args": ["__claude_mcp", path]
         }}});
         let system = match session.goal.as_ref() {
@@ -2445,7 +2445,9 @@ pub fn grants_section(session: &Session) -> String {
     }
     let extras = &session.setup.extras;
     let names = |list: &[PathBuf]| {
-        let home = env::var_os("HOME").map(PathBuf::from);
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|home| home.canonicalize().unwrap_or(home));
         list.iter()
             .map(|p| match &home {
                 Some(home) => match p.strip_prefix(home) {
@@ -2585,8 +2587,8 @@ pub fn base_prompt(session: &Session, context: &[ContextFile]) -> String {
             "\nCommands run in a sandbox and are killed when their time limit passes. Their network \
              requests go through a proxy checked against the same net grants as fetch, so builds \
              may download dependencies and commands may reach web services where those grants \
-             allow it. If the network namespace or relay cannot start, commands run with no \
-             network instead; saddle check reports network availability. A \
+             allow it. If the network relay cannot start, commands run with no network instead; \
+             saddle check reports network availability. A \
              command inherits its delegated filesystem roots and can also read configured toolchain/include \
              paths, while read, ls, find, grep, write and edit use the roots and declared tool \
              directories below. So when a tool refuses a path that a command can read, \

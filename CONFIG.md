@@ -86,8 +86,8 @@ fs-write = [{ root = "workspace", exclude = [".env*"], why = "edits the project"
   root contains it means no answer but "unaddressable". Both the requested path and the resolved one
   are decided, including dangling links; a link to an absolute path is refused.
 - **Exclusions** are glob patterns inside the grant. They narrow the file tools and plugin host
-  calls. They do **not** narrow `exec` or a launch profile's workspace claim — landlock cannot carve
-  a path out of a granted directory.
+  calls. They do **not** narrow `exec` or a launch profile's workspace claim — neither Landlock nor
+  Seatbelt can carve a path out of a granted directory.
 - **Nothing inside a root is reserved.** `.git/config` and `.git/hooks` are ordinary files; a root
   grant reaches them, from the file tools and from commands, because version control writes them as
   ordinary work. If a path must stay unwritable it has to be outside every root.
@@ -102,8 +102,9 @@ exec = { why = "runs builds and tests", env = ["EDITOR"], timeout-secs = 300 }
 ```
 
 - **Boundary.** `exec` is permission to run a command, not to reach files: what the command may read
-  and write comes from the granted roots plus `[sandbox]`. A principal without `net` gets a namespace
-  with no route out, even from `curl`.
+  and write comes from the granted roots plus `[sandbox]`. A principal without `net` gets no route
+  out, even from `curl`: on Linux that is a network namespace with no route, and on macOS Seatbelt
+  denies direct network access and no proxy is started for the command.
 - **Environment.** A child inherits a minimal environment. Any variable that may hold a provider key
   is stripped even if `env` names it. `env` only ever adds names back.
 - **Deadline.** `timeout-secs` caps one command; every tool also accepts a per-call `timeout_secs`,
@@ -113,9 +114,11 @@ exec = { why = "runs builds and tests", env = ["EDITOR"], timeout-secs = 300 }
   another's.
 - **Overlap.** Independent commands may run at the same time. Saddle no longer serializes the
   workspace; sequencing commands that share files or build outputs is the caller's job.
-- **Boundary that surprises people.** `stat`, `chmod`, `utime` and `setxattr` are outside what
-  landlock controls, so a command can notice that an ungranted file exists. A secret has to be
-  somewhere the user cannot traverse at all, not merely outside every root.
+- **Boundary that surprises people.** `stat`, `chmod`, `utime` and `setxattr` are outside what the
+  platform sandbox's file-open rights control. Landlock has no rights for them, and the Seatbelt
+  profile leaves them available to match. A command can therefore notice that an ungranted file
+  exists. A secret has to be somewhere the user cannot traverse at all, not merely outside every
+  root.
 
 ### `net`
 
@@ -130,9 +133,11 @@ net = [
 
 - **Boundary.** A grant is a host name (or `*.suffix`, or `*`), a scheme and a port. `*` covers
   public addresses only: loopback and private space need a grant that names the address itself.
-- A command's network is its own namespace with one door: a proxy in this process, which reads the
-  name out of the bytes the client sends and decides it against these same grants. A connection that
-  names no host is refused.
+- A command's network has one door: a proxy in this process, which reads the name out of the bytes
+  the client sends and decides it against these same grants. A connection that names no host is
+  refused. On Linux the child gets its own network namespace with only that door. On macOS there is
+  no network namespace: Seatbelt denies direct networking and permits only an ephemeral loopback
+  proxy started for that command, on the host's shared loopback.
 - `fetch` may send headers — a secret belongs there, never in a query string — and the audit log
   records header names but never values.
 - `ssh` is not HTTP. It is only usable from a named launch whose profile lists `ssh-hosts`, and only
@@ -253,8 +258,8 @@ timeout-secs = 30
 | `net` | exact HTTPS hosts on port 443. Effective only when the caller also holds a matching `net` grant. |
 | `ssh-hosts` | exact hosts for port-22 tunnels. Effective only with a matching `scheme = "ssh"` grant, and only through an HTTP CONNECT proxy the program's SSH client is told about. |
 | `unix-sockets` | exact host Unix stream socket paths. The named-launch proxy requires the same path in the delegated `unix-sockets` grant; direct `AF_UNIX` stays blocked. See [the Unix socket setup](docs/settings.md#unix-sockets-for-named-launches). |
-| `unix-listen` | existing directories in which the program may create pathname Unix stream or sequenced-packet listeners. No outgoing connects or ordinary file writes are added. Incompatible with outbound proxy lists. See [the listener setup](docs/settings.md#listening-on-unix-sockets-from-a-named-launch). |
-| `preserve-primary-gid` | for `unix-listen` only, map the existing primary GID to its host number instead of 0. Off by default; adds no group membership or UID mappings. |
+| `unix-listen` | existing directories in which the program may create pathname Unix stream or sequenced-packet listeners. No outgoing connects or ordinary file writes are added. Incompatible with outbound proxy lists. Linux uses a private network namespace; macOS uses Seatbelt socket-node rules in those directories. See [the listener setup](docs/settings.md#listening-on-unix-sockets-from-a-named-launch). |
+| `preserve-primary-gid` | for `unix-listen` only, map the existing primary GID to its host number instead of 0 on Linux. Off by default; adds no group membership or UID mappings. macOS has no user namespace, so the launch already inherits the primary GID. |
 | `read-workspace` / `write-workspace` | on by default. The claims cover the whole workspace, including `.jj`/`.git` metadata, without file-tool exclusions. A write claim never grants execution, so files written there cannot become helpers. |
 | `timeout-secs` | the profile's own ceiling; the request's deadline can only shorten it. |
 
@@ -266,9 +271,9 @@ surface.
 
 **Host execution.** Opt in only for executables you trust with caller-supplied arguments and
 normal host access. Saddle pins the executable and supplies a private working directory and
-minimal environment. It does not constrain the program or its descendants with Landlock,
-seccomp, network proxies or `no_new_privs`; any OS-granted setuid or file capabilities can take
-effect. Host profiles cannot mix in sandbox claims or `helpers`, and calls cannot set
+minimal environment. It does not constrain the program or its descendants with Landlock and
+seccomp on Linux, or Seatbelt and the loopback proxy on macOS, nor with `no_new_privs`; any
+OS-granted setuid or file capabilities can take effect. Host profiles cannot mix in sandbox claims or `helpers`, and calls cannot set
 `allow_children: false`. The exact launch grant and plugin sandbox remain in place. Timeout and
 cancellation stop waiting and try to kill the process group; they cannot guarantee cleanup of
 elevated or detached descendants. See [named launches](docs/settings.md#launch-profiles).
@@ -282,8 +287,8 @@ updating the link. Ordinary `run_binary` profiles and helpers do not follow syml
 
 **Unix listener peer IDs.** By default, Linux maps only the launch user's UID and primary GID
 into the private user namespace. Programs that authorize clients using `SO_PEERCRED` must account
-for namespace-local IDs and unmapped peers.
-Use filesystem permissions on a dedicated directory to limit who can reach the socket.
+for namespace-local IDs and unmapped peers. macOS has no user namespace, so peers carry the host
+IDs. Use filesystem permissions on a dedicated directory to limit who can reach the socket.
 
 **Trust model.** The entry point and helpers are trusted by exact path in protected configuration,
 not by Unix ownership, so a user-installed binary is eligible (D188). `verify-sha256` closes the gap
@@ -294,8 +299,8 @@ it — grant a writable profile only the read reach its programs need.
 
 ## 6. The command sandbox (`[sandbox]`)
 
-`[sandbox]` is what a **child process** reaches under landlock. It is not a grant and it widens no
-tool.
+`[sandbox]` is what a **child process** reaches under the platform sandbox: Landlock on Linux,
+Seatbelt on macOS. It is not a grant and it widens no tool.
 
 | key | what it is |
 | --- | --- |
