@@ -1,5 +1,7 @@
 #[path = "support/launch_profiles.rs"]
 mod launch_profile_tests;
+#[path = "support/permission_stress.rs"]
+mod permission_stress;
 #[path = "support/sandbox_overrides.rs"]
 mod sandbox_override_tests;
 
