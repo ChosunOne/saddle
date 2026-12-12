@@ -10,7 +10,7 @@ use super::{
 };
 use super::{Cancelled, SUMMARY_INTRO, sse};
 
-pub const CLIENT_VERSION: &str = "0.169.0";
+pub const CLIENT_VERSION: &str = "0.177.1";
 
 pub fn complete(p: &Provider, conv: &Conversation<'_>, sink: &mut dyn Sink) -> Result<Reply> {
     let url = format!("{}/responses", p.config.base_url.trim_end_matches('/'));

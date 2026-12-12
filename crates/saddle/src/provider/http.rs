@@ -1253,8 +1253,8 @@ mod tests {
         assert!(parts.iter().all(|p| p.parse::<u32>().is_ok()), "{v}");
         let minor: u32 = parts[1].parse().unwrap();
         assert!(
-            minor >= 140,
-            "{v} predates the versions known to serve a full list"
+            minor >= 177,
+            "{v} predates the versions that serve GPT-6.3 Astra"
         );
     }
 
