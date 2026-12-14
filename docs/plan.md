@@ -5777,6 +5777,20 @@ against protected config/state and agent-writable locations, and the sandbox hel
 executes the resolved target with `O_NOFOLLOW`, native executable verification, and optional digest
 checking. Workspace file tools and non-executable profile paths stay no-follow.
 
+**D255.** Links in the transcript are clickable, extending D86's browser launch from the `/login`
+dialog to Markdown links and bare `http://`/`https://` URLs across the lead and worker transcripts.
+Because the TUI enables mouse capture so drags copy text (D35, D87), normal clicks reach Saddle
+rather than the terminal's URL opener. The renderer now carries link byte ranges on `Row`, styles
+bare web URLs in Markdown prose with the `mdLink` role, and lowers every link through `wrap` and
+shaded blocks into cell-accurate `Link` hits on `Seen` — so a long URL wrapped across several rows,
+a Markdown `[label](url)` link (both label and `<url>`), a table cell link, or a URL in tool output
+all resolve to the full address from any cell they occupy. A press still starts selection and only a
+release on the same cell with an empty selection opens the link via `Action::OpenUrl` and
+`browser::open_or_say` (still `http`/`https` only, with no shell); dragging across a link selects
+and copies it as before. Clicks outside the active surface, on a covered popup (`app.covered`), or
+while a modal dialog owns the surface never click through to transcript links underneath. This stays
+a person's own UI action and grants no tool authority (D86).
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |
