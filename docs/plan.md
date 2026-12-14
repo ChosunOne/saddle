@@ -1062,6 +1062,15 @@ works offline, so it reports what a session would open with.
   that straddled the fold: it kept the cells of its first placement while the text scrolled under it,
   and the `a=d,d=I` that takes a picture off the screen is a different escape and still obeyed — a
   picture that would not move and then vanished. The fields are now a list, joined once.
+- **A scaled band keeps the shape of its cell box.** Cropping only the height leaves a scaled
+  picture's source band with a different aspect ratio from the cell box whenever the fit rounded
+  to whole cells. Both protocols preserve aspect ratio when they fit the source into that box, so
+  the mismatch leaves a margin at the top and bottom that changes as the band scrolls: the picture
+  looks cut off before the screen edge and does not move with the text. For pictures that may be
+  cropped to fit, the source width is cut to the box's shape and centred, computed from the full
+  picture so it does not slide horizontally as the band changes. Formula pictures are already
+  rendered to their box's shape and are not width-cropped, so a rounding difference cannot cut off
+  a formula.
 - **A band of a picture that fits is cut by the cell, not by a fraction of the picture.** Without
   `c`/`r` one image pixel is one screen pixel, so screen row *n* of a picture is image pixel
   *n × the cell's height*; the source row was `from / rows × the picture's height`, which agrees only

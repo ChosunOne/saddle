@@ -298,6 +298,7 @@ pub struct Placed {
     pub box_: Fit,
     pub pixels: (u32, u32),
     pub data: String,
+    pub crop_to_fit: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

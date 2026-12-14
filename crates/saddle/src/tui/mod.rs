@@ -1003,7 +1003,14 @@ fn plan_images(
                 from: *from,
                 rows: *rows,
             };
-            if let Some(escape) = image::draw(protocol, &placed.data, placed.pixels, &window, id) {
+            if let Some(escape) = image::draw_with_crop(
+                protocol,
+                &placed.data,
+                placed.pixels,
+                &window,
+                id,
+                placed.crop_to_fit,
+            ) {
                 plan.place.push((*row, placed.column, escape));
             }
         }
@@ -3564,6 +3571,7 @@ mod tests {
             },
             pixels: (100, 80),
             data: "BwcHBwcHBwc=".to_owned(),
+            crop_to_fit: true,
         }
     }
 

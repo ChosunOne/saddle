@@ -98,6 +98,7 @@ pub fn transmit(protocol: Protocol, data: &str, id: u32) -> Option<String> {
     }
 }
 
+#[cfg(test)]
 pub fn draw(
     protocol: Protocol,
     data: &str,
@@ -105,15 +106,32 @@ pub fn draw(
     window: &Window,
     id: u32,
 ) -> Option<String> {
+    draw_with_crop(protocol, data, pixels, window, id, true)
+}
+
+pub fn draw_with_crop(
+    protocol: Protocol,
+    data: &str,
+    pixels: (u32, u32),
+    window: &Window,
+    id: u32,
+    crop_to_fit: bool,
+) -> Option<String> {
     match protocol {
-        Protocol::Kitty => Some(kitty_place(pixels, window, id)),
-        Protocol::Iterm2 => match crop_in(pixels, window, cell_px()) {
-            Some((y, height)) => {
-                let cropped = crop_png(data, y, height)?;
-                Some(iterm2(&cropped, window.full.cols, window.rows))
+        Protocol::Kitty => Some(kitty_place_with_crop(pixels, window, id, crop_to_fit)),
+        Protocol::Iterm2 => {
+            let cell = cell_px();
+            let band = crop_in(pixels, window, cell);
+            let rect = source_rect_in_with_crop(pixels, window, cell, crop_to_fit);
+            if band.is_none() && rect.width == pixels.0.max(1) {
+                return Some(iterm2(data, window.full.cols, window.rows));
             }
-            None => Some(iterm2(data, window.full.cols, window.rows)),
-        },
+            match crop_png(data, rect) {
+                Some(cropped) => Some(iterm2(&cropped, window.full.cols, window.rows)),
+                None if band.is_none() => Some(iterm2(data, window.full.cols, window.rows)),
+                None => None,
+            }
+        }
         Protocol::Text => None,
     }
 }
@@ -183,21 +201,89 @@ fn kitty_transmit(data: &str, id: u32) -> String {
 
 const PLACEMENT: u32 = 1;
 
+#[cfg(test)]
 fn kitty_place(pixels: (u32, u32), window: &Window, id: u32) -> String {
-    let geometry = source(pixels, window);
+    kitty_place_with_crop(pixels, window, id, true)
+}
+
+fn kitty_place_with_crop(
+    pixels: (u32, u32),
+    window: &Window,
+    id: u32,
+    crop_to_fit: bool,
+) -> String {
+    let geometry = source_in_with_crop(pixels, window, cell_px(), crop_to_fit);
     let comma = if geometry.is_empty() { "" } else { "," };
     format!("\x1b_Ga=p,i={id},p={PLACEMENT},q=2,C=1{comma}{geometry}\x1b\\")
 }
 
-fn source(pixels: (u32, u32), window: &Window) -> String {
-    source_in(pixels, window, cell_px())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
-pub fn source_in(pixels: (u32, u32), window: &Window, cell: (u32, u32)) -> String {
+#[cfg(test)]
+pub fn source_rect_in(pixels: (u32, u32), window: &Window, cell: (u32, u32)) -> SourceRect {
+    source_rect_in_with_crop(pixels, window, cell, true)
+}
+
+pub fn source_rect_in_with_crop(
+    pixels: (u32, u32),
+    window: &Window,
+    cell: (u32, u32),
+    crop_to_fit: bool,
+) -> SourceRect {
+    let full = SourceRect {
+        x: 0,
+        y: 0,
+        width: pixels.0.max(1),
+        height: pixels.1.max(1),
+    };
+    let mut rect = match crop_in(pixels, window, cell) {
+        Some((y, height)) => SourceRect { y, height, ..full },
+        None => full,
+    };
+    if !window.full.scaled || !crop_to_fit {
+        return rect;
+    }
+    let destination_width = u32::from(window.full.cols.max(1)).saturating_mul(cell.0.max(1));
+    let destination_height = u32::from(window.full.rows.max(1)).saturating_mul(cell.1.max(1));
+    let source_width = pixels.0.max(1);
+    let source_height = pixels.1.max(1);
+    if u64::from(source_width) * u64::from(destination_height)
+        <= u64::from(destination_width) * u64::from(source_height)
+    {
+        return rect;
+    }
+    let width = ((u64::from(source_height) * u64::from(destination_width)
+        + u64::from(destination_height) / 2)
+        / u64::from(destination_height))
+    .clamp(1, u64::from(source_width)) as u32;
+    if width < source_width {
+        rect.x = rect.x.saturating_add((source_width - width) / 2);
+        rect.width = width;
+    }
+    rect
+}
+
+pub fn source_in_with_crop(
+    pixels: (u32, u32),
+    window: &Window,
+    cell: (u32, u32),
+    crop_to_fit: bool,
+) -> String {
     let mut fields: Vec<String> = Vec::new();
     if window.full.scaled {
         fields.push(format!("c={}", window.full.cols.max(1)));
         fields.push(format!("r={}", window.rows.max(1)));
+    }
+    let rect = source_rect_in_with_crop(pixels, window, cell, crop_to_fit);
+    if rect.width < pixels.0.max(1) {
+        fields.push(format!("x={}", rect.x));
+        fields.push(format!("w={}", rect.width));
     }
     if let Some((y, h)) = crop_in(pixels, window, cell) {
         fields.push(format!("y={y}"));
@@ -228,27 +314,49 @@ pub fn crop_in(pixels: (u32, u32), window: &Window, cell: (u32, u32)) -> Option<
     Some((top, bottom.saturating_sub(top).max(1)))
 }
 
-fn crop_png(data: &str, y: u32, height: u32) -> Option<String> {
+fn crop_png(data: &str, rect: SourceRect) -> Option<String> {
+    if rect.width == 0 || rect.height == 0 {
+        return None;
+    }
     let bytes = STANDARD.decode(data).ok()?;
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND);
     let mut reader = decoder.read_info().ok()?;
     let mut buffer = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buffer).ok()?;
-    let line = info.line_size;
-    let top = (y as usize).checked_mul(line)?;
-    let len = (height as usize).checked_mul(line)?;
-    let end = top.checked_add(len)?;
-    if end > info.buffer_size() {
+    let width = usize::try_from(info.width).ok()?;
+    let height = usize::try_from(info.height).ok()?;
+    let bytes_per_pixel = info.line_size.checked_div(width)?;
+    if bytes_per_pixel == 0 || bytes_per_pixel.checked_mul(width)? != info.line_size {
         return None;
+    }
+    let x = usize::try_from(rect.x).ok()?;
+    let y = usize::try_from(rect.y).ok()?;
+    let crop_width = usize::try_from(rect.width).ok()?;
+    let crop_height = usize::try_from(rect.height).ok()?;
+    if x.checked_add(crop_width)? > width || y.checked_add(crop_height)? > height {
+        return None;
+    }
+    let row_bytes = crop_width.checked_mul(bytes_per_pixel)?;
+    let mut pixels = Vec::with_capacity(row_bytes.checked_mul(crop_height)?);
+    for row in 0..crop_height {
+        let start = y
+            .checked_add(row)?
+            .checked_mul(info.line_size)?
+            .checked_add(x.checked_mul(bytes_per_pixel)?)?;
+        let end = start.checked_add(row_bytes)?;
+        if end > info.buffer_size() {
+            return None;
+        }
+        pixels.extend_from_slice(&buffer[start..end]);
     }
     let mut out = Vec::new();
     {
-        let mut encoder = png::Encoder::new(&mut out, info.width, height);
+        let mut encoder = png::Encoder::new(&mut out, rect.width, rect.height);
         encoder.set_color(info.color_type);
         encoder.set_depth(info.bit_depth);
         let mut writer = encoder.write_header().ok()?;
-        writer.write_image_data(&buffer[top..end]).ok()?;
+        writer.write_image_data(&pixels).ok()?;
     }
     Some(STANDARD.encode(out))
 }
@@ -382,6 +490,37 @@ mod tests {
         assert_eq!(&cropped[..4], &[1, 0, 0, 255]);
         let last = cropped.len() - 4;
         assert_eq!(&cropped[last..], &[2, 0, 0, 255]);
+    }
+
+    #[test]
+    fn an_iterm_crop_can_take_the_middle_of_a_row() {
+        let mut rgba = Vec::new();
+        for color in [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 255, 255],
+        ] {
+            rgba.extend_from_slice(&color);
+        }
+        let data = STANDARD.encode(encode_rgba(4, 1, &rgba));
+        let cropped = crop_png(
+            &data,
+            SourceRect {
+                x: 1,
+                y: 0,
+                width: 2,
+                height: 1,
+            },
+        )
+        .unwrap();
+        let (width, height, pixels) = decode_rgba(&cropped);
+        assert_eq!((width, height), (2, 1));
+        assert_eq!(
+            pixels,
+            vec![0, 255, 0, 255, 0, 0, 255, 255],
+            "the middle columns, not the whole row"
+        );
     }
 
     #[test]
@@ -581,6 +720,61 @@ mod tests {
         );
         let out = draw(Protocol::Kitty, "BwcH", pixels, &band(1, 3), 1).unwrap();
         assert!(out.contains(",y=20,h=41"), "{out}");
+    }
+
+    #[test]
+    fn a_scaled_band_is_cropped_to_the_shape_of_its_cell_box() {
+        let pixels = (3024, 1964);
+        let full = fit_in(pixels, (80, 24), (10, 20));
+        assert_eq!((full.cols, full.rows, full.scaled), (73, 24, true));
+        for (from, rows) in [(0, 24), (0, 12), (6, 12), (23, 1)] {
+            let window = Window { full, from, rows };
+            let rect = source_rect_in(pixels, &window, (10, 20));
+            assert_eq!(
+                (rect.x, rect.width),
+                (18, 2987),
+                "the crop does not slide sideways as the band changes: {window:?}"
+            );
+            let destination_width = f64::from(full.cols) * 10.0;
+            let destination_height = f64::from(rows) * 20.0;
+            let scale = (destination_width / f64::from(rect.width))
+                .min(destination_height / f64::from(rect.height));
+            let drawn_height = f64::from(rect.height) * scale;
+            assert!(
+                (drawn_height - destination_height).abs() < 0.2,
+                "{window:?} is placed {drawn_height}px high instead of {destination_height}px: {rect:?}"
+            );
+            let out = draw(Protocol::Kitty, "BwcH", pixels, &window, 1).unwrap();
+            assert!(out.contains(&format!("c={},r={rows}", full.cols)), "{out}");
+            assert!(out.contains(&format!("w={}", rect.width)), "{out}");
+        }
+        let full_band = source_rect_in(pixels, &Window::all(full), (10, 20));
+        assert_eq!(
+            full_band,
+            SourceRect {
+                x: 18,
+                y: 0,
+                width: 2987,
+                height: 1964,
+            }
+        );
+    }
+
+    #[test]
+    fn a_picture_that_must_not_be_cropped_keeps_its_whole_width() {
+        let pixels = (3024, 1964);
+        let full = fit_in(pixels, (80, 24), (10, 20));
+        let window = Window {
+            full,
+            from: 0,
+            rows: 12,
+        };
+        let rect = source_rect_in_with_crop(pixels, &window, (10, 20), false);
+        assert_eq!(rect.width, pixels.0);
+        let out = draw_with_crop(Protocol::Kitty, "BwcH", pixels, &window, 1, false).unwrap();
+        assert!(!out.contains("x="), "{out}");
+        assert!(!out.contains("w="), "{out}");
+        assert!(out.contains("y=0,h=982"), "{out}");
     }
 
     #[test]

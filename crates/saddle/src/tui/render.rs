@@ -1747,7 +1747,15 @@ fn transcript_rows(
         rows.add_visible(start, &entry.lines, &viewport);
         rows.text.append(Arc::clone(&entry.text));
         if let (Some(cells), Entry::Image(image)) = (entry.attachment, &entries[index]) {
-            rows.place(start + 1, 0, picture_id(index, 0), cells, image, &viewport);
+            rows.place(
+                start + 1,
+                0,
+                picture_id(index, 0),
+                cells,
+                image,
+                &viewport,
+                true,
+            );
         }
         for at in &entry.pictures {
             rows.add_picture(start, at, &viewport);
@@ -1797,9 +1805,18 @@ impl TranscriptRows {
                 tex: Arc::clone(&source.tex),
             });
         }
-        self.place(line, column, at.id, *cells, image, viewport);
+        self.place(
+            line,
+            column,
+            at.id,
+            *cells,
+            image,
+            viewport,
+            at.source.is_none(),
+        );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn place(
         &mut self,
         line: usize,
@@ -1808,6 +1825,7 @@ impl TranscriptRows {
         cells: image::Fit,
         image: &Image,
         viewport: &Range<usize>,
+        crop_to_fit: bool,
     ) {
         if image::band(line, cells.rows, viewport.start, viewport.len()).is_some() {
             self.placed.push(Placed {
@@ -1817,6 +1835,7 @@ impl TranscriptRows {
                 box_: cells,
                 pixels: (image.width, image.height),
                 data: image.data.clone(),
+                crop_to_fit,
             });
         }
     }
@@ -4675,6 +4694,10 @@ mod tests {
             app.images
         );
         assert_ne!(app.images[0].id, app.images[1].id, "with different ids");
+        assert!(
+            app.images.iter().all(|picture| picture.crop_to_fit),
+            "attachments crop to the cell box"
+        );
         let area = Rect::new(0, 0, 80, 40);
         let plan = plan_images(
             image::Protocol::Kitty,
@@ -4794,7 +4817,7 @@ mod tests {
                 "an empty field refuses the whole placement: {escape:?}"
             );
             assert!(
-                ["i", "p", "q", "C", "c", "r", "y", "h"].contains(&key),
+                ["i", "p", "q", "C", "c", "r", "x", "y", "w", "h"].contains(&key),
                 "unknown field {key}: {escape:?}"
             );
         }
@@ -6271,6 +6294,22 @@ mod tests {
             panic!("a drag on the link must select it, got {copied:?}");
         };
         assert!(text.starts_with("http"), "{text}");
+    }
+
+    #[test]
+    fn a_formula_picture_is_not_cropped_to_its_cell_box() {
+        let mut app = bare_app();
+        app.protocol = image::Protocol::Kitty;
+        app.entries
+            .push(Entry::Assistant("$$\\frac{1}{3}$$".into()));
+        app.cache.push(None);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(!app.images.is_empty(), "the formula is placed");
+        assert!(
+            app.images.iter().all(|picture| !picture.crop_to_fit),
+            "a formula is already rendered to its box"
+        );
     }
 
     #[test]
