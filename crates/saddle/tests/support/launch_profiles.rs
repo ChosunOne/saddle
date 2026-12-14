@@ -914,3 +914,43 @@ done
     assert!(!refused.contains("host-execution-fixture"), "{refused}");
     assert!(refused.contains("denied"), "{refused}");
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn launch_profile_resolves_symlinked_executable_and_blocks_writable_targets() {
+    let env = Env::new();
+    let real = if cfg!(target_os = "macos") {
+        "/bin/echo"
+    } else {
+        "/usr/bin/echo"
+    };
+    let alias = env.outside.path().join("echo-link");
+    symlink(real, &alias).unwrap();
+    env.write_config(&format!(
+        "[launch-profiles.echo]\nexecutable = {alias:?}\nexecution = 'host'\nverify-sha256 = true\n"
+    ));
+    env.write_override("[agent]\nrun-binary = [{profile='echo'}]\n");
+    let run = || {
+        let out = env.saddle(&[
+            "tool",
+            "run_binary",
+            r#"{"profile":"echo","argv":["symlink-ok"]}"#,
+        ]);
+        (
+            out.status.success(),
+            format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out)),
+        )
+    };
+    let (ok, text) = run();
+    assert!(ok && text.contains("symlink-ok"), "{text}");
+
+    let writable = env.ws.path().join("copied-echo");
+    fs::copy(real, &writable).unwrap();
+    fs::remove_file(&alias).unwrap();
+    symlink(&writable, &alias).unwrap();
+    let (ok, text) = run();
+    assert!(
+        !ok && text.contains("overlaps protected or agent-writable paths"),
+        "{text}"
+    );
+}

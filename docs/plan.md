@@ -5767,6 +5767,16 @@ explicit `base-url` (no localhost fallback).
   LiteLLM's `cache_creation_input_tokens` / `cache_creation_tokens` out of `prompt_tokens`, and
   non-2xx responses carrying `x-litellm-call-id` include that call id in the error message.
 
+**D254.** Launch profiles resolve symlinked `executable` and `helpers` paths once per session
+before the no-follow launch, generalizing D223 from `claude-code` to every protected launch profile
+so package-manager shims such as Homebrew `/opt/homebrew/bin/*` work across upgrades without
+rewriting `config.toml`. Enrollment canonicalizes each configured path once per session and
+retains the target (and optional SHA-256 baseline) across `/reload`; a new session resolves updated
+links again. At launch time, both the configured alias path and the resolved target are checked
+against protected config/state and agent-writable locations, and the sandbox helper still opens and
+executes the resolved target with `O_NOFOLLOW`, native executable verification, and optional digest
+checking. Workspace file tools and non-executable profile paths stay no-follow.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |
