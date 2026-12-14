@@ -42,6 +42,7 @@ pub fn body_for(cfg: &ProviderConfig, underlying: Option<&str>, conv: &Conversat
         ),
     ]));
     set_prompt_cache_fields(&mut body, cfg, underlying, conv.session);
+    litellm::apply_openai_safety_identifier(&mut body, cfg, underlying);
     if !tools.is_empty() {
         body["tools"] = tools.into();
     }
@@ -737,10 +738,44 @@ mod tests {
             json!({"type": "ephemeral"})
         );
 
-        let openai_model = body_for(&litellm_cfg("gpt-5.6", CacheRetention::Long), None, &conv);
+        let openai_cfg = ProviderConfig {
+            litellm: Some(LitellmConfig {
+                safety_identifier: Some("hash-123".into()),
+                ..LitellmConfig::default()
+            }),
+            ..litellm_cfg("gpt-5.6", CacheRetention::Long)
+        };
+        let openai_model = body_for(&openai_cfg, None, &conv);
         assert_eq!(openai_model["prompt_cache_key"], "sess-12345678");
         assert_eq!(openai_model["prompt_cache_retention"], "24h");
+        assert_eq!(openai_model["safety_identifier"], "hash-123");
         assert_eq!(openai_model["messages"][0]["content"], "sys");
+
+        let claude_with_safety = ProviderConfig {
+            litellm: Some(LitellmConfig {
+                safety_identifier: Some("hash-123".into()),
+                ..LitellmConfig::default()
+            }),
+            ..litellm_cfg("claude-sonnet-5", CacheRetention::Short)
+        };
+        assert!(
+            body_for(&claude_with_safety, None, &conv)
+                .get("safety_identifier")
+                .is_none()
+        );
+
+        let aliased_openai = body_for(
+            &ProviderConfig {
+                litellm: Some(LitellmConfig {
+                    safety_identifier: Some("hash-123".into()),
+                    ..LitellmConfig::default()
+                }),
+                ..litellm_cfg("corp-gpt", CacheRetention::Short)
+            },
+            Some("openai/gpt-5.4"),
+            &conv,
+        );
+        assert_eq!(aliased_openai["safety_identifier"], "hash-123");
 
         let gemini = body_for(
             &litellm_cfg("gemini-2.5-pro", CacheRetention::Short),

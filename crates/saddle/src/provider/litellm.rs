@@ -41,6 +41,7 @@ pub struct LitellmTable {
     #[serde(default)]
     pub tags: Vec<String>,
     pub end_user: Option<String>,
+    pub safety_identifier: Option<String>,
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
     pub redact_messages: Option<bool>,
@@ -85,6 +86,10 @@ impl LitellmSetting {
                         m.tags.clone()
                     },
                     end_user: m.end_user.clone().or_else(|| b.end_user.clone()),
+                    safety_identifier: m
+                        .safety_identifier
+                        .clone()
+                        .or_else(|| b.safety_identifier.clone()),
                     metadata,
                     redact_messages: m.redact_messages.or(b.redact_messages),
                     prompt_caching: m.prompt_caching.or(b.prompt_caching),
@@ -118,9 +123,14 @@ impl LitellmSetting {
                     .end_user
                     .map(|u| u.trim().to_owned())
                     .filter(|u| !u.is_empty());
+                let safety_identifier = t
+                    .safety_identifier
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
                 Some(LitellmConfig {
                     tags,
                     end_user,
+                    safety_identifier,
                     metadata: t.metadata,
                     redact_messages: t.redact_messages.unwrap_or(false),
                     prompt_caching: t.prompt_caching.unwrap_or_default(),
@@ -140,6 +150,7 @@ impl LitellmSetting {
 pub struct LitellmConfig {
     pub tags: Vec<String>,
     pub end_user: Option<String>,
+    pub safety_identifier: Option<String>,
     pub metadata: BTreeMap<String, String>,
     pub redact_messages: bool,
     pub prompt_caching: PromptCaching,
@@ -156,6 +167,7 @@ impl Default for LitellmConfig {
         Self {
             tags: Vec::new(),
             end_user: None,
+            safety_identifier: None,
             metadata: BTreeMap::new(),
             redact_messages: false,
             prompt_caching: PromptCaching::Auto,
@@ -292,6 +304,23 @@ pub fn uses_explicit_cache_control(
     }
 }
 
+pub fn apply_openai_safety_identifier(
+    body: &mut Value,
+    cfg: &ProviderConfig,
+    underlying: Option<&str>,
+) {
+    let Some(id) = cfg
+        .litellm
+        .as_ref()
+        .and_then(|litellm| litellm.safety_identifier.as_deref())
+    else {
+        return;
+    };
+    if classify_model(&cfg.model, underlying) == ModelFamily::Openai {
+        body["safety_identifier"] = id.into();
+    }
+}
+
 pub fn cache_control_value(retention: CacheRetention) -> Value {
     match retention {
         CacheRetention::Short => json!({ "type": "ephemeral" }),
@@ -418,6 +447,7 @@ pub fn request_headers(
     };
     let mut headers = Vec::new();
     if routes_cache(config) && !session.is_empty() {
+        headers.push(("x-litellm-trace-id".to_owned(), session.to_owned()));
         headers.push(("x-litellm-session-id".to_owned(), session.to_owned()));
         if is_vendor_session_id(session) {
             headers.push(("x-saddle-session-id".to_owned(), session.to_owned()));
@@ -658,6 +688,11 @@ pub fn cache_summary(config: &ProviderConfig, underlying: Option<&str>) -> Optio
     } else if classify_model(&config.model, underlying) == ModelFamily::Gemini {
         parts.push("Gemini implicit caching".to_owned());
     }
+    if litellm.safety_identifier.is_some()
+        && classify_model(&config.model, underlying) == ModelFamily::Openai
+    {
+        parts.push("safety_identifier".to_owned());
+    }
     if litellm.include_cost {
         parts.push("streaming cost".to_owned());
     }
@@ -859,12 +894,9 @@ mod tests {
                 .find(|(k, _)| k == name)
                 .map(|(_, v)| v.as_str())
         };
+        assert_eq!(find("x-litellm-trace-id"), Some("sess-12345678"));
         assert_eq!(find("x-litellm-session-id"), Some("sess-12345678"));
         assert_eq!(find("x-saddle-session-id"), Some("sess-12345678"));
-        assert!(
-            find("x-litellm-trace-id").is_none(),
-            "trace-id is omitted so it never overrides session affinity"
-        );
         assert!(find("x-request-id").is_some_and(|v| v.starts_with("saddle-sess-12345678-")));
         let meta: Value =
             serde_json::from_str(find("x-litellm-spend-logs-metadata").unwrap()).unwrap();
@@ -991,6 +1023,7 @@ mod tests {
 [litellm]
 tags = [" dev ", "", "prod"]
 end-user = "alice"
+safety-identifier = "abc123"
 redact-messages = true
 prompt-caching = "explicit"
 include-cost = false
@@ -1003,6 +1036,7 @@ timeout = 90.0
                 .unwrap();
         assert_eq!(resolved.tags, ["dev", "prod"]);
         assert_eq!(resolved.end_user.as_deref(), Some("alice"));
+        assert_eq!(resolved.safety_identifier.as_deref(), Some("abc123"));
         assert!(resolved.redact_messages);
         assert_eq!(resolved.prompt_caching, PromptCaching::Explicit);
         assert!(!resolved.include_cost);

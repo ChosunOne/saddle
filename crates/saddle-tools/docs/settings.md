@@ -701,7 +701,7 @@ wire format it imitates (D84).
 | `auth` | `api-key` or `oauth`; an OAuth provider's token comes from `/login`, never this file (D85) |
 | `oauth` | the endpoints a sign-in talks to, as a preset or `[providers.<name>.oauth]` |
 | `pricing` | dollars per million tokens when the server states none: `input`, `output`, `cache-read`, `cache-write`, and `unit = "token"` if the table is priced per token (D36) |
-| `litellm` | `true`, `false`, or a `[providers.<name>.litellm]` table enabling LiteLLM Proxy headers, `/v1/model/info` discovery, `/key/info` quota, streaming cost, and model-family prompt caching (D253). Optional table keys: `tags`, `end-user`, `metadata`, `redact-messages`, `prompt-caching` (`auto`, `explicit`, `off`), `include-cost`, `timeout`, `stream-timeout`, `keepalive-seconds`, `num-retries`, `priority` |
+| `litellm` | `true`, `false`, or a `[providers.<name>.litellm]` table enabling LiteLLM Proxy headers, `/v1/model/info` discovery, `/key/info` quota, streaming cost, and model-family prompt caching (D253). Optional table keys: `tags`, `end-user`, `safety-identifier`, `metadata`, `redact-messages`, `prompt-caching` (`auto`, `explicit`, `off`), `include-cost`, `timeout`, `stream-timeout`, `keepalive-seconds`, `num-retries`, `priority` |
 
 Keys are never written to `config.toml`: `/login` stores them in `auth.json`, or they come from the
 environment variable named here. A kilobyte of `[mcp]`-style secret in a header belongs in

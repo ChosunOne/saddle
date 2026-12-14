@@ -4957,7 +4957,14 @@ metadata = {{ project = "demo" }}
         header_value(&posts[0].head, "x-client-request-id"),
         Some(sess0)
     );
-    assert!(header_value(&posts[0].head, "x-litellm-trace-id").is_none());
+    assert_eq!(
+        header_value(&posts[0].head, "x-litellm-trace-id"),
+        Some(sess0)
+    );
+    assert_eq!(
+        header_value(&posts[1].head, "x-litellm-trace-id"),
+        Some(sess1)
+    );
     let req0 = header_value(&posts[0].head, "x-request-id").unwrap();
     let req1 = header_value(&posts[1].head, "x-request-id").unwrap();
     assert_ne!(req0, req1, "each request gets its own x-request-id");

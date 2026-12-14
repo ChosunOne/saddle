@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use super::retry::{self, Transient};
 use super::{
     Api, Conversation, Image, Item, Part, Provider, ProviderConfig, Reply, Sink, Stop, ToolCall,
-    Usage, block_message, http, openai_account, set_prompt_cache_fields, ws,
+    Usage, block_message, http, litellm, openai_account, set_prompt_cache_fields, ws,
 };
 use super::{Cancelled, SUMMARY_INTRO, sse};
 
@@ -85,6 +85,7 @@ pub fn body_for(cfg: &ProviderConfig, underlying: Option<&str>, conv: &Conversat
         ("store".into(), false.into()),
     ]));
     set_prompt_cache_fields(&mut body, cfg, underlying, conv.session);
+    litellm::apply_openai_safety_identifier(&mut body, cfg, underlying);
     if !tools.is_empty() {
         body["tools"] = tools.into();
     }

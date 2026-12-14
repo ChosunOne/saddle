@@ -5736,16 +5736,16 @@ explicit `base-url` (no localhost fallback).
 - **Session and request identification.** Every LiteLLM model request sends a unique
   `x-request-id`, `x-litellm-spend-logs-metadata` carrying client, version, provider, session id
   and configured custom metadata, and `x-litellm-include-cost-in-streaming-usage: true` (when
-  `include-cost` is on). With cache affinity enabled, it sends `x-litellm-session-id` and
-  `x-saddle-session-id` (for vendor-header detection when the session id matches LiteLLM's format)
-  alongside the D100 `session-id` and `x-client-request-id` headers, so LiteLLM Router
-  `session_affinity`, Kubernetes `kubernetes_pod_discovery` cache-aware routing, multi-cluster
-  forwarding and SpendLogs session grouping all share one stable conversation key. `x-litellm-trace-id`
-  is left unset by default so it never overrides `metadata.session_id` across two-tier proxies or
-  collapses distinct per-call traces; explicit user `headers` always win. Optional config fields
-  emit `x-litellm-tags`, `x-litellm-end-user-id`, `x-litellm-enable-message-redaction`,
+  `include-cost` is on). With cache affinity enabled, it sends `x-litellm-trace-id`,
+  `x-litellm-session-id` and `x-saddle-session-id` (when the session id matches LiteLLM's vendor
+  header format) alongside the D100 `session-id` and `x-client-request-id` headers, all sharing the
+  same stable conversation session key so LiteLLM Router `session_affinity`, Kubernetes
+  `kubernetes_pod_discovery` cache-aware routing, multi-cluster forwarding and SpendLogs session
+  and trace grouping stay aligned. Explicit user `headers` always win. Optional config fields emit
+  `x-litellm-tags`, `x-litellm-end-user-id`, `x-litellm-enable-message-redaction`,
   `x-litellm-timeout`, `x-litellm-stream-timeout`, `x-litellm-keepalive-seconds`,
-  `x-litellm-num-retries` and `x-litellm-priority`.
+  `x-litellm-num-retries` and `x-litellm-priority`, and `safety-identifier` sets OpenAI's
+  `safety_identifier` body field on OpenAI-family models.
 - **Model-family prompt caching.** Under `prompt-caching = "auto"` (the default), Saddle resolves
   the underlying provider family from `/v1/model/info` (`litellm_params.model` /
   `model_info.litellm_provider`) or the model name: OpenAI-family models send `prompt_cache_key`
