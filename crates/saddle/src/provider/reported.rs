@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::Price;
 use super::http::ModelInfo;
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Entry {
     Window(u64),
@@ -18,6 +18,8 @@ pub enum Entry {
         window: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         price: Option<Price>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        underlying: Option<String>,
     },
 }
 
@@ -36,17 +38,32 @@ impl Entry {
         }
     }
 
-    fn update(&mut self, window: Option<u64>, price: Option<Price>) {
-        let (mut w, mut p) = (self.window(), self.price());
+    fn underlying(&self) -> Option<&str> {
+        match self {
+            Entry::Window(_) => None,
+            Entry::Full { underlying, .. } => underlying.as_deref(),
+        }
+    }
+
+    fn update(&mut self, window: Option<u64>, price: Option<Price>, underlying: Option<String>) {
+        let (mut w, mut p, mut u) = (
+            self.window(),
+            self.price(),
+            self.underlying().map(str::to_owned),
+        );
         if window.is_some() {
             w = window;
         }
         if price.is_some() {
             p = price;
         }
+        if underlying.is_some() {
+            u = underlying;
+        }
         *self = Entry::Full {
             window: w,
             price: p.filter(Price::is_known),
+            underlying: u,
         };
     }
 }
@@ -78,18 +95,23 @@ impl Reported {
         self.endpoints.get(base_url)?.get(model)?.price()
     }
 
+    pub fn underlying(&self, base_url: &str, model: &str) -> Option<&str> {
+        self.endpoints.get(base_url)?.get(model)?.underlying()
+    }
+
     pub fn record(&mut self, base_url: &str, models: &[ModelInfo]) {
         let seen = self.endpoints.entry(base_url.to_owned()).or_default();
         seen.retain(|id, _| models.iter().any(|m| &m.id == id));
         for m in models {
-            if m.context_window.is_none() && m.price.is_none() {
+            if m.context_window.is_none() && m.price.is_none() && m.underlying.is_none() {
                 continue;
             }
             seen.entry(m.id.clone())
-                .and_modify(|e| e.update(m.context_window, m.price))
+                .and_modify(|e| e.update(m.context_window, m.price, m.underlying.clone()))
                 .or_insert_with(|| Entry::Full {
                     window: m.context_window,
                     price: m.price,
+                    underlying: m.underlying.clone(),
                 });
         }
     }
@@ -114,6 +136,7 @@ mod tests {
             id: id.to_owned(),
             context_window,
             price: None,
+            underlying: None,
         }
     }
 
@@ -158,6 +181,7 @@ mod tests {
                 cache_read: None,
                 cache_write: None,
             }),
+            underlying: None,
         };
         r.record("https://a/v1", &[priced]);
         assert_eq!(r.window("https://a/v1", "kimi"), Some(262_144));

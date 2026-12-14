@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use super::retry::{self, Transient};
 use super::{
     Api, Conversation, Image, Item, Part, Provider, ProviderConfig, Reply, Sink, Stop, ToolCall,
-    Usage, block_message, http, openai_account, set_prompt_cache_fields, ws,
+    Usage, block_message, http, litellm, openai_account, set_prompt_cache_fields, ws,
 };
 use super::{Cancelled, SUMMARY_INTRO, sse};
 
@@ -26,7 +26,7 @@ fn complete_at(
     ws_url: Option<&str>,
 ) -> Result<Reply> {
     let headers = p.request_headers_for(conv.session);
-    let body = body(&p.config, conv);
+    let body = body_for(&p.config, p.underlying(), conv);
     retry::once(sink, |retry, sink| {
         if retry && !p.retry_requests {
             return Err(anyhow!(
@@ -58,7 +58,12 @@ fn complete_at(
     })
 }
 
+#[cfg(test)]
 pub fn body(cfg: &ProviderConfig, conv: &Conversation<'_>) -> Value {
+    body_for(cfg, None, conv)
+}
+
+pub fn body_for(cfg: &ProviderConfig, underlying: Option<&str>, conv: &Conversation<'_>) -> Value {
     let tools: Vec<Value> = conv
         .tools
         .iter()
@@ -79,7 +84,8 @@ pub fn body(cfg: &ProviderConfig, conv: &Conversation<'_>) -> Value {
         ("stream".into(), true.into()),
         ("store".into(), false.into()),
     ]));
-    set_prompt_cache_fields(&mut body, cfg, conv.session);
+    set_prompt_cache_fields(&mut body, cfg, underlying, conv.session);
+    litellm::apply_openai_safety_identifier(&mut body, cfg, underlying);
     if !tools.is_empty() {
         body["tools"] = tools.into();
     }
@@ -187,6 +193,7 @@ pub fn read_stream(mut events: impl sse::Events, sink: &mut dyn Sink) -> Result<
     let mut calls: BTreeMap<u64, Pending> = BTreeMap::new();
     let mut by_item: BTreeMap<String, u64> = BTreeMap::new();
     let mut usage = Usage::default();
+    let mut cost: Option<f64> = None;
     let mut reasoning_tokens = 0;
     let mut model = String::new();
     let mut status = String::new();
@@ -338,6 +345,11 @@ pub fn read_stream(mut events: impl sse::Events, sink: &mut dyn Sink) -> Result<
                 reasoning_tokens = u["output_tokens_details"]["reasoning_tokens"]
                     .as_u64()
                     .unwrap_or(0);
+                if let Some(reported_cost) =
+                    u["cost"].as_f64().filter(|c| c.is_finite() && *c >= 0.0)
+                {
+                    cost = Some(reported_cost);
+                }
                 dropped_reasoning = dropped(&response["input_transformations"]);
                 finished = true;
             }
@@ -416,6 +428,7 @@ pub fn read_stream(mut events: impl sse::Events, sink: &mut dyn Sink) -> Result<
         },
         model,
         usage,
+        cost: cost.or_else(|| events.header_cost()),
         reasoning_tokens,
         dropped_reasoning,
     })
@@ -950,6 +963,7 @@ mod tests {
             cache_affinity: false,
             auth: Auth::ApiKey,
             oauth: None,
+            litellm: None,
         }
     }
 

@@ -8,8 +8,10 @@ use crate::plugins::services::ModelUsage;
 use crate::plugins::services::panel::PanelView;
 use crate::provider::Contribution;
 use crate::provider::Image;
+use crate::provider::LitellmConfig;
 use crate::provider::Price;
 use crate::provider::Quota;
+use crate::provider::litellm;
 use crate::questions::{Asked, Outcome as QuestionOutcome, Questioner};
 use crate::session;
 use crate::skills;
@@ -123,6 +125,7 @@ pub(crate) enum Command {
     SetMaxSteps(Option<usize>),
     SetWindow(u64),
     SetPrice(Price),
+    SetUnderlying(String),
     ReloadPolicy,
     Reload,
     SetCompaction(Settings),
@@ -471,6 +474,7 @@ pub(crate) fn work(
             Command::SetMaxSteps(n) => agent.set_max_steps(n),
             Command::SetWindow(window) => agent.set_window(window),
             Command::SetPrice(price) => agent.set_price(price),
+            Command::SetUnderlying(underlying) => agent.set_underlying(underlying),
             Command::ReloadPolicy => match session.reload_policy() {
                 Ok(()) => {
                     agent.refresh_extensions(&session, &mut ChannelUi(events.clone()));
@@ -1683,10 +1687,16 @@ impl Controller {
                     (None, false, _, None) => "no key needed".into(),
                     (None, false, _, Some(_)) => String::new(),
                 };
+                let needs_base_url = entry
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty);
                 let detail = match (&entry.model, provider::key_page(&name), oauth) {
                     (Some(model), _, _) => model.clone(),
                     (None, _, true) => "with a ChatGPT plan".into(),
                     (None, Some(page), false) => format!("keys at {page}"),
+                    (None, None, false) if needs_base_url => "set base-url".into(),
                     (None, None, false) => entry.base_url.clone().unwrap_or_default(),
                 };
                 Choice {
@@ -1696,6 +1706,7 @@ impl Controller {
                     } else {
                         env.is_some() || stored
                     },
+                    needs_base_url,
                     model: entry.model.clone(),
                     name,
                     detail,
@@ -1727,6 +1738,7 @@ impl Controller {
                 status,
                 needs_key: true,
                 has_key: from_env || stored,
+                needs_base_url: false,
                 model: None,
                 custom: false,
                 oauth: false,
@@ -1739,6 +1751,7 @@ impl Controller {
             status: String::new(),
             needs_key: false,
             has_key: false,
+            needs_base_url: false,
             model: None,
             custom: true,
             oauth: false,
@@ -1858,12 +1871,13 @@ impl Controller {
     }
 
     fn check_models(&self, id: u64, draft: Draft) -> Result<()> {
+        let is_litellm_preset = draft.provider == litellm::PRESET_NAME;
         let config = match &draft.base_url {
             Some(url) => provider::ProviderConfig {
                 api: draft.api.unwrap_or(provider::Api::Openai),
                 base_url: url.trim_end_matches('/').to_owned(),
                 model: String::new(),
-                api_key_env: None,
+                api_key_env: is_litellm_preset.then(|| litellm::DEFAULT_KEY_ENV.to_owned()),
                 max_tokens: None,
                 context_window: None,
                 effort: None,
@@ -1873,9 +1887,10 @@ impl Controller {
                 headers: Default::default(),
                 key_header: None,
                 cache_retention: provider::CacheRetention::Short,
-                cache_affinity: false,
+                cache_affinity: is_litellm_preset,
                 auth: provider::Auth::ApiKey,
                 oauth: None,
+                litellm: is_litellm_preset.then(LitellmConfig::default),
             },
             None => {
                 let user = UserConfig::load(&self.paths.user_config())?;
@@ -1884,7 +1899,7 @@ impl Controller {
         };
         let key = match draft.key {
             Some(key) => Some(key),
-            None if draft.base_url.is_some() => None,
+            None if draft.base_url.is_some() && !is_litellm_preset => None,
             None => {
                 let auth = AuthStore::load(&self.paths.auth_store())?;
                 provider::available_key(&config, auth.key(&draft.provider))
@@ -1934,7 +1949,7 @@ impl Controller {
         let (choices, _) = self.login_choices(false)?;
         let ready: Vec<Choice> = choices
             .into_iter()
-            .filter(|c| !c.custom && (c.has_key || !c.needs_key))
+            .filter(|c| !c.custom && !c.needs_base_url && (c.has_key || !c.needs_key))
             .collect();
         if ready.is_empty() {
             if let Some(login) = &mut app.login {
@@ -2575,6 +2590,9 @@ impl Controller {
             app.header.priced = true;
             self.send(app, Command::SetPrice(price));
         }
+        if let Some(underlying) = reported.underlying(&config.base_url, &config.model) {
+            self.send(app, Command::SetUnderlying(underlying.to_owned()));
+        }
         Ok(())
     }
 
@@ -2603,12 +2621,20 @@ impl Controller {
         }
         if req.base_url.is_some() {
             let user = UserConfig::load(&self.paths.user_config())?;
-            if user.providers.contains_key(&req.provider)
-                || provider::builtin_names().contains(&req.provider)
+            let preset_needs_url = req.provider == litellm::PRESET_NAME
+                && user
+                    .providers
+                    .get(&req.provider)
+                    .and_then(|e| e.base_url.as_deref())
+                    .map(str::trim)
+                    .is_none_or(str::is_empty);
+            if !preset_needs_url
+                && (user.providers.contains_key(&req.provider)
+                    || provider::builtin_names().contains(&req.provider))
             {
                 bail!("a provider with that name already exists");
             }
-            if req.key.is_none() {
+            if !preset_needs_url && req.key.is_none() {
                 let auth = AuthStore::load(&self.paths.auth_store())?;
                 if auth.key(&req.provider).is_some() || auth.oauth(&req.provider).is_some() {
                     bail!(
@@ -2628,6 +2654,7 @@ impl Controller {
                 let table = config::provider_table(doc, &req.provider)?;
                 let api = match req.api {
                     Some(provider::Api::Anthropic) => "anthropic",
+                    Some(provider::Api::OpenaiResponses) => "openai-responses",
                     _ => "openai",
                 };
                 table["api"] = toml_edit::value(api);
@@ -2779,6 +2806,7 @@ fn claude_code_choice(model: Option<String>) -> Choice {
         .into(),
         needs_key: false,
         has_key: false,
+        needs_base_url: false,
         model,
         custom: false,
         oauth: false,
@@ -3100,6 +3128,7 @@ mod tests {
             status: String::new(),
             needs_key: !oauth,
             has_key: false,
+            needs_base_url: false,
             model: None,
             custom: false,
             oauth,
@@ -3415,6 +3444,7 @@ mod tests {
                 id: app.header.model.clone(),
                 context_window: Some(234_567),
                 price: None,
+                underlying: None,
             }],
         );
         reported.save(&c.paths.reported_windows()).unwrap();

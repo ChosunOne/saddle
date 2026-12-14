@@ -5,18 +5,23 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Api, Conversation, Image, Item, Part, Provider, ProviderConfig, Reply, Sink, Stop, ToolCall,
-    Usage, block_message, http, set_prompt_cache_fields,
+    Usage, block_message, http, litellm, set_prompt_cache_fields,
 };
 use super::{Cancelled, SUMMARY_INTRO, sse};
 
 pub fn complete(p: &Provider, conv: &Conversation<'_>, sink: &mut dyn Sink) -> Result<Reply> {
     let url = format!("{}/chat/completions", p.config.base_url);
     let headers = p.request_headers_for(conv.session);
-    let events = http::stream(p, url, headers, &body(&p.config, conv))?;
+    let events = http::stream(p, url, headers, &body_for(&p.config, p.underlying(), conv))?;
     read_stream(events, sink)
 }
 
+#[cfg(test)]
 pub fn body(cfg: &ProviderConfig, conv: &Conversation<'_>) -> Value {
+    body_for(cfg, None, conv)
+}
+
+pub fn body_for(cfg: &ProviderConfig, underlying: Option<&str>, conv: &Conversation<'_>) -> Value {
     let tools: Vec<Value> = conv
         .tools
         .iter()
@@ -36,7 +41,8 @@ pub fn body(cfg: &ProviderConfig, conv: &Conversation<'_>) -> Value {
             Value::Array(messages(conv.system, conv.items)),
         ),
     ]));
-    set_prompt_cache_fields(&mut body, cfg, conv.session);
+    set_prompt_cache_fields(&mut body, cfg, underlying, conv.session);
+    litellm::apply_openai_safety_identifier(&mut body, cfg, underlying);
     if !tools.is_empty() {
         body["tools"] = tools.into();
     }
@@ -45,6 +51,9 @@ pub fn body(cfg: &ProviderConfig, conv: &Conversation<'_>) -> Value {
     }
     if let Some(effort) = &cfg.effort {
         body["reasoning_effort"] = effort.as_str().into();
+    }
+    if litellm::uses_explicit_cache_control(cfg, underlying, Api::Openai) {
+        litellm::apply_openai_cache_control(&mut body, cfg.cache_retention);
     }
     body
 }
@@ -160,6 +169,7 @@ pub fn read_stream(mut events: impl sse::Events, sink: &mut dyn Sink) -> Result<
     let mut calls: BTreeMap<u64, PendingCall> = BTreeMap::new();
     let mut finish = String::new();
     let mut usage = Usage::default();
+    let mut cost: Option<f64> = None;
     let mut reasoning_tokens = 0;
     let mut model = String::new();
     let mut done = false;
@@ -191,16 +201,25 @@ pub fn read_stream(mut events: impl sse::Events, sink: &mut dyn Sink) -> Result<
             let cached = u["prompt_tokens_details"]["cached_tokens"]
                 .as_u64()
                 .or_else(|| u["prompt_cache_hit_tokens"].as_u64())
+                .or_else(|| u["cache_read_input_tokens"].as_u64())
                 .unwrap_or(0);
-            usage.input = prompt.saturating_sub(cached);
-            usage.cache_read = cached;
-            usage.cache_write = u["prompt_tokens_details"]["cache_write_tokens"]
+            let openai_write = u["prompt_tokens_details"]["cache_write_tokens"].as_u64();
+            let creation_write = u["prompt_tokens_details"]["cache_creation_tokens"]
                 .as_u64()
-                .unwrap_or(0);
+                .or_else(|| u["cache_creation_input_tokens"].as_u64());
+            usage.cache_read = cached;
+            usage.cache_write = openai_write.or(creation_write).unwrap_or(0);
+            usage.input = match (openai_write, creation_write) {
+                (None, Some(created)) => prompt.saturating_sub(cached).saturating_sub(created),
+                _ => prompt.saturating_sub(cached),
+            };
             usage.output = u["completion_tokens"].as_u64().unwrap_or(usage.output);
             reasoning_tokens = u["completion_tokens_details"]["reasoning_tokens"]
                 .as_u64()
                 .unwrap_or(0);
+            if let Some(reported_cost) = u["cost"].as_f64().filter(|c| c.is_finite() && *c >= 0.0) {
+                cost = Some(reported_cost);
+            }
         }
         let Some(choice) = chunk["choices"].get(0) else {
             continue;
@@ -281,6 +300,7 @@ pub fn read_stream(mut events: impl sse::Events, sink: &mut dyn Sink) -> Result<
         stop_raw: finish,
         model,
         usage,
+        cost: cost.or_else(|| events.header_cost()),
         reasoning_tokens,
         dropped_reasoning: 0,
     })
@@ -290,6 +310,8 @@ pub fn read_stream(mut events: impl sse::Events, sink: &mut dyn Sink) -> Result<
 mod tests {
     use super::*;
     use crate::provider::Image;
+    use crate::provider::LitellmConfig;
+    use crate::provider::ToolDef;
     use crate::provider::{Api, Auth, CacheRetention, ToolResult};
 
     #[test]
@@ -323,6 +345,7 @@ mod tests {
             cache_affinity: false,
             auth: Auth::ApiKey,
             oauth: None,
+            litellm: None,
         }
     }
 
@@ -634,5 +657,132 @@ mod tests {
             m[4],
             json!({"role":"tool","tool_call_id":"c2","content":"bad input"})
         );
+    }
+
+    #[test]
+    fn litellm_anthropic_usage_splits_cache_creation_and_reads_cost() {
+        let stream = sse(&[
+            json!({"choices":[{"index":0,"delta":{"content":"ok"}}]}),
+            json!({"choices":[], "usage":{
+                "prompt_tokens": 2006,
+                "completion_tokens": 300,
+                "prompt_tokens_details": {
+                    "cached_tokens": 1500,
+                    "cache_creation_tokens": 400
+                },
+                "cache_creation_input_tokens": 400,
+                "cache_read_input_tokens": 1500,
+                "cost": 0.01234
+            }}),
+        ]);
+        let reply = read_stream(
+            sse::Reader::new(stream.as_bytes()),
+            &mut Collect(String::new()),
+        )
+        .unwrap();
+        assert_eq!(reply.usage.input, 106);
+        assert_eq!(reply.usage.cache_read, 1500);
+        assert_eq!(reply.usage.cache_write, 400);
+        assert_eq!(reply.usage.output, 300);
+        assert_eq!(reply.cost, Some(0.01234));
+    }
+
+    #[test]
+    fn litellm_body_chooses_caching_by_model_family() {
+        let items = [Item::User("hello".into())];
+        let tools = [ToolDef {
+            name: "read".into(),
+            description: "d".into(),
+            schema: json!({"type":"object"}),
+        }];
+        let conv = Conversation {
+            system: "sys",
+            tools: &tools,
+            items: &items,
+            session: "sess-12345678",
+        };
+        let litellm_cfg = |model: &str, retention: CacheRetention| ProviderConfig {
+            model: model.into(),
+            cache_affinity: true,
+            cache_retention: retention,
+            litellm: Some(LitellmConfig::default()),
+            ..config("https://proxy.example.com/v1")
+        };
+
+        let claude = body_for(
+            &litellm_cfg("claude-sonnet-5", CacheRetention::Long),
+            None,
+            &conv,
+        );
+        assert!(claude.get("prompt_cache_key").is_none());
+        assert_eq!(
+            claude["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(
+            claude["tools"][0]["function"]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(
+            claude["messages"][1]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+
+        let aliased = body_for(
+            &litellm_cfg("corp-fast", CacheRetention::Short),
+            Some("bedrock/us.anthropic.claude-sonnet-5"),
+            &conv,
+        );
+        assert_eq!(
+            aliased["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+
+        let openai_cfg = ProviderConfig {
+            litellm: Some(LitellmConfig {
+                safety_identifier: Some("hash-123".into()),
+                ..LitellmConfig::default()
+            }),
+            ..litellm_cfg("gpt-5.6", CacheRetention::Long)
+        };
+        let openai_model = body_for(&openai_cfg, None, &conv);
+        assert_eq!(openai_model["prompt_cache_key"], "sess-12345678");
+        assert_eq!(openai_model["prompt_cache_retention"], "24h");
+        assert_eq!(openai_model["safety_identifier"], "hash-123");
+        assert_eq!(openai_model["messages"][0]["content"], "sys");
+
+        let claude_with_safety = ProviderConfig {
+            litellm: Some(LitellmConfig {
+                safety_identifier: Some("hash-123".into()),
+                ..LitellmConfig::default()
+            }),
+            ..litellm_cfg("claude-sonnet-5", CacheRetention::Short)
+        };
+        assert!(
+            body_for(&claude_with_safety, None, &conv)
+                .get("safety_identifier")
+                .is_none()
+        );
+
+        let aliased_openai = body_for(
+            &ProviderConfig {
+                litellm: Some(LitellmConfig {
+                    safety_identifier: Some("hash-123".into()),
+                    ..LitellmConfig::default()
+                }),
+                ..litellm_cfg("corp-gpt", CacheRetention::Short)
+            },
+            Some("openai/gpt-5.4"),
+            &conv,
+        );
+        assert_eq!(aliased_openai["safety_identifier"], "hash-123");
+
+        let gemini = body_for(
+            &litellm_cfg("gemini-2.5-pro", CacheRetention::Short),
+            None,
+            &conv,
+        );
+        assert!(gemini.get("prompt_cache_key").is_none());
+        assert_eq!(gemini["messages"][0]["content"], "sys");
     }
 }

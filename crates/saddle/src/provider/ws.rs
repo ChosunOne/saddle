@@ -396,6 +396,7 @@ mod tests {
             cache_affinity: false,
             auth: Default::default(),
             oauth: None,
+            litellm: None,
         }
     }
 

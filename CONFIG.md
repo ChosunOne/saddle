@@ -394,6 +394,11 @@ plus a `base-url`; it does not inherit a built-in provider's prices.
   unless you save them (`ctrl+s` in the model list).
 - `usage-url` and `search-url` are how the status line learns what is left and how `websearch` uses
   the provider's own search before falling back to a second key.
+- The built-in `litellm` preset (and `litellm = true` or `[providers.<name>.litellm]` on any custom
+  provider) enables LiteLLM Proxy session and request identification headers (`x-litellm-trace-id`,
+  `x-litellm-session-id`, `x-saddle-session-id`, `x-request-id`, `x-litellm-spend-logs-metadata`,
+  streaming cost), OpenAI `safety_identifier`, model-family prompt caching, `/v1/model/info`
+  discovery, and `/key/info` budget reporting (D253). `litellm` requires an explicit `base-url`.
 
 ## 10. Settings that carry no authority
 
