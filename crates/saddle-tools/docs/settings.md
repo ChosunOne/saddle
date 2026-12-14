@@ -680,27 +680,28 @@ separately selected `[standard-tools] decide = ["model-invoke"]` and its parent 
 ## providers
 
 `[providers.<name>]` declares one endpoint, or overrides a field of a built-in one (`synthetic`,
-`openai`, `openai-chatgpt`, `anthropic`). A compatible server is a table saying which wire format it
-imitates (D84).
+`openai`, `openai-chatgpt`, `anthropic`, `litellm`). A compatible server is a table saying which
+wire format it imitates (D84).
 
 | key | what it does |
 | --- | --- |
 | `api` | `openai` (chat completions), `anthropic` (Messages), or `openai-responses` where a preset uses it |
-| `base-url` | the endpoint, without the `/v1` suffix for Anthropic |
+| `base-url` | the endpoint, without the `/v1` suffix for Anthropic (`litellm` requires an explicit URL and normalizes `/v1` automatically) |
 | `model` | the model to ask for |
 | `api-key-env` | the environment variable holding the key; empty means the server takes none |
 | `max-tokens` | output limit per request; `/settings` changes it for a session |
 | `effort` | reasoning effort: `low`, `medium`, `high`; `/thinking` changes it for a session (D57) |
 | `context-window` | the model's window for compaction, beating what the endpoint states (D34) |
-| `usage-url` | where the provider states what is left, for the status line's `{quota}` (D36) |
+| `usage-url` | where the provider states what is left, for the status line's `{quota}` (D36); defaults to `{root}/key/info` on LiteLLM (set `""` to disable) |
 | `search-url` | the provider's own web search, which `websearch` uses before a second key (D82) |
 | `headers` | extra request headers a gateway or account needs |
-| `key-header` | the header the key goes in, when it is not the one its `api` implies (Azure) |
-| `cache-retention` | `short` (the default, send nothing) or `long` (ask for a day) (D100) |
-| `cache-affinity` | send the cache key and session headers whatever the host (D100) |
+| `key-header` | the header the key goes in, when it is not the one its `api` implies (Azure, or `x-litellm-api-key` for LiteLLM BYOK) |
+| `cache-retention` | `short` (the default) or `long` (`24h` on OpenAI, `1h` TTL on LiteLLM Anthropic/Bedrock `cache_control`) (D100, D253) |
+| `cache-affinity` | send the cache key and session headers whatever the host; on by default for `litellm` (D100, D253) |
 | `auth` | `api-key` or `oauth`; an OAuth provider's token comes from `/login`, never this file (D85) |
 | `oauth` | the endpoints a sign-in talks to, as a preset or `[providers.<name>.oauth]` |
 | `pricing` | dollars per million tokens when the server states none: `input`, `output`, `cache-read`, `cache-write`, and `unit = "token"` if the table is priced per token (D36) |
+| `litellm` | `true`, `false`, or a `[providers.<name>.litellm]` table enabling LiteLLM Proxy headers, `/v1/model/info` discovery, `/key/info` quota, streaming cost, and model-family prompt caching (D253). Optional table keys: `tags`, `end-user`, `metadata`, `redact-messages`, `prompt-caching` (`auto`, `explicit`, `off`), `include-cost`, `timeout`, `stream-timeout`, `keepalive-seconds`, `num-retries`, `priority` |
 
 Keys are never written to `config.toml`: `/login` stores them in `auth.json`, or they come from the
 environment variable named here. A kilobyte of `[mcp]`-style secret in a header belongs in

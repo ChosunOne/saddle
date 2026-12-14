@@ -11,6 +11,7 @@ use std::time::SystemTime;
 mod anthropic;
 pub(crate) mod decisions;
 mod http;
+pub(crate) mod litellm;
 pub(crate) mod oauth;
 mod openai;
 mod openai_account;
@@ -23,6 +24,7 @@ pub use ws::websocket_url;
 mod sse;
 
 pub use http::{ModelInfo, ModelsError, list_models, page_paths, quota_from_page};
+pub use litellm::{LitellmConfig, LitellmSetting};
 pub use oauth::Tokens;
 pub use reported::Reported;
 
@@ -590,6 +592,7 @@ pub struct Reply {
     pub stop_raw: String,
     pub model: String,
     pub usage: Usage,
+    pub cost: Option<f64>,
     pub reasoning_tokens: u64,
     pub dropped_reasoning: u64,
 }
@@ -653,6 +656,7 @@ pub struct ProviderEntry {
     pub key_header: Option<String>,
     pub auth: Option<Auth>,
     pub oauth: Option<Flow>,
+    pub litellm: Option<LitellmSetting>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -689,6 +693,7 @@ pub struct ProviderConfig {
     pub cache_affinity: bool,
     pub auth: Auth,
     pub oauth: Option<Flow>,
+    pub litellm: Option<LitellmConfig>,
 }
 
 fn presets() -> BTreeMap<&'static str, ProviderEntry> {
@@ -749,6 +754,16 @@ fn presets() -> BTreeMap<&'static str, ProviderEntry> {
                 ..entry("https://api.anthropic.com", "ANTHROPIC_API_KEY")
             },
         ),
+        (
+            litellm::PRESET_NAME,
+            ProviderEntry {
+                api: Some(Api::Openai),
+                api_key_env: Some(litellm::DEFAULT_KEY_ENV.into()),
+                cache_affinity: Some(true),
+                litellm: Some(LitellmSetting::enabled()),
+                ..ProviderEntry::default()
+            },
+        ),
     ])
 }
 
@@ -782,6 +797,7 @@ fn validate_claude_entry(entry: &ProviderEntry) -> Result<()> {
         || entry.key_header.is_some()
         || entry.auth.is_some()
         || entry.oauth.is_some()
+        || entry.litellm.is_some()
     {
         bail!("[providers.claude-code] only accepts `model`");
     }
@@ -814,6 +830,7 @@ fn claude_code_endpoint(entry: &ProviderEntry) -> Result<ProviderConfig> {
         cache_affinity: false,
         auth: Auth::ApiKey,
         oauth: None,
+        litellm: None,
     })
 }
 
@@ -897,10 +914,23 @@ pub fn endpoint(name: &str, user: &BTreeMap<String, ProviderEntry>) -> Result<Pr
         })?;
     let base_url =
         pick(|e| &e.base_url).with_context(|| format!("provider `{name}` needs a `base-url`"))?;
+    let base_url = base_url.trim_end_matches('/').to_owned();
     let model = pick(|e| &e.model).unwrap_or_default();
+    let litellm = LitellmSetting::resolve(
+        preset.and_then(|e| e.litellm.as_ref()),
+        mine.and_then(|e| e.litellm.as_ref()),
+    );
+    let usage_url = match mine.and_then(|e| e.usage_url.as_ref()) {
+        Some(url) if url.is_empty() => None,
+        Some(url) => Some(url.clone()),
+        None => preset
+            .and_then(|e| e.usage_url.clone())
+            .filter(|u| !u.is_empty())
+            .or_else(|| litellm.as_ref().map(|_| litellm::key_info_url(&base_url))),
+    };
     Ok(ProviderConfig {
         api,
-        base_url: base_url.trim_end_matches('/').to_owned(),
+        base_url,
         model,
         api_key_env: pick(|e| &e.api_key_env).filter(|k| !k.is_empty()),
         max_tokens: mine
@@ -918,7 +948,7 @@ pub fn endpoint(name: &str, user: &BTreeMap<String, ProviderEntry>) -> Result<Pr
                     .and_then(|e| e.pricing.as_ref())
                     .and_then(PriceEntry::to_price)
             }),
-        usage_url: pick(|e| &e.usage_url).filter(|u| !u.is_empty()),
+        usage_url,
         search_url: pick(|e| &e.search_url).filter(|u| !u.is_empty()),
         headers: mine
             .map(|e| e.headers.clone())
@@ -931,7 +961,7 @@ pub fn endpoint(name: &str, user: &BTreeMap<String, ProviderEntry>) -> Result<Pr
         cache_affinity: mine
             .and_then(|e| e.cache_affinity)
             .or_else(|| preset.and_then(|e| e.cache_affinity))
-            .unwrap_or(false),
+            .unwrap_or_else(|| litellm.is_some()),
         key_header: pick(|e| &e.key_header).filter(|h| !h.is_empty()),
         auth: mine
             .and_then(|e| e.auth)
@@ -940,6 +970,7 @@ pub fn endpoint(name: &str, user: &BTreeMap<String, ProviderEntry>) -> Result<Pr
         oauth: mine
             .and_then(|e| e.oauth.clone())
             .or_else(|| preset.and_then(|e| e.oauth.clone())),
+        litellm,
     })
 }
 
@@ -995,6 +1026,7 @@ pub fn catalog(user: &BTreeMap<String, ProviderEntry>) -> Vec<(String, ProviderE
             cache_affinity: m.cache_affinity.or(base.cache_affinity),
             auth: m.auth.or(base.auth),
             oauth: m.oauth.clone().or(base.oauth),
+            litellm: LitellmSetting::merge(base.litellm.as_ref(), m.litellm.as_ref()),
         }
     };
     let mut out: Vec<(String, ProviderEntry)> = presets
@@ -1087,14 +1119,19 @@ pub fn ask_endpoint(p: &Provider, cache: &Path) -> Option<Stated> {
     let stated = Stated {
         window: reported.window(&config.base_url, &config.model),
         price: reported.price(&config.base_url, &config.model),
+        underlying: reported
+            .underlying(&config.base_url, &config.model)
+            .map(str::to_owned),
     };
-    (stated.window.is_some() || stated.price.is_some()).then_some(stated)
+    (stated.window.is_some() || stated.price.is_some() || stated.underlying.is_some())
+        .then_some(stated)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Stated {
     pub window: Option<u64>,
     pub price: Option<Price>,
+    pub underlying: Option<String>,
 }
 
 fn openai_api(base_url: &str) -> bool {
@@ -1132,7 +1169,15 @@ pub fn prompt_cache_retention(config: &ProviderConfig) -> Option<&'static str> {
         .then_some("24h")
 }
 
-fn set_prompt_cache_fields(body: &mut Value, config: &ProviderConfig, session: &str) {
+fn set_prompt_cache_fields(
+    body: &mut Value,
+    config: &ProviderConfig,
+    underlying: Option<&str>,
+    session: &str,
+) {
+    if !litellm::uses_openai_prompt_cache(config, underlying) {
+        return;
+    }
     if let Some(key) = prompt_cache_key(config, session) {
         body["prompt_cache_key"] = key.into();
     }
@@ -1221,6 +1266,7 @@ pub struct Provider {
     window: u64,
     source: WindowSource,
     price: Option<Price>,
+    underlying: Option<String>,
 }
 
 impl Provider {
@@ -1244,6 +1290,9 @@ impl Provider {
             .price
             .or_else(|| reported.price(&config.base_url, &config.model))
             .or_else(|| openai_account::price(&config));
+        let underlying = reported
+            .underlying(&config.base_url, &config.model)
+            .map(str::to_owned);
         Self {
             oauth: None,
             name: name.to_owned(),
@@ -1255,6 +1304,7 @@ impl Provider {
             window,
             source,
             price,
+            underlying,
         }
     }
 
@@ -1270,6 +1320,17 @@ impl Provider {
             window: self.window,
             source: self.source,
             price: self.price,
+            underlying: self.underlying.clone(),
+        }
+    }
+
+    pub fn underlying(&self) -> Option<&str> {
+        self.underlying.as_deref()
+    }
+
+    pub fn set_underlying(&mut self, underlying: String) {
+        if !underlying.is_empty() {
+            self.underlying = Some(underlying);
         }
     }
 
@@ -1365,6 +1426,9 @@ impl Provider {
             add(&mut headers, "originator", originator);
         }
         for (name, value) in affinity_headers(&self.config, session) {
+            add(&mut headers, &name, &value);
+        }
+        for (name, value) in litellm::request_headers(&self.name, &self.config, session) {
             add(&mut headers, &name, &value);
         }
         headers
@@ -1638,13 +1702,20 @@ model = "qwen"
 
         assert_eq!(
             builtin_names(),
-            ["anthropic", "openai", "openai-chatgpt", "synthetic"]
+            [
+                "anthropic",
+                "litellm",
+                "openai",
+                "openai-chatgpt",
+                "synthetic"
+            ]
         );
         let names: Vec<String> = catalog(&user).into_iter().map(|(n, _)| n).collect();
         assert_eq!(
             names,
             [
                 "anthropic",
+                "litellm",
                 "openai",
                 "openai-chatgpt",
                 "synthetic",
@@ -1656,6 +1727,7 @@ model = "qwen"
             secrets,
             [
                 "ANTHROPIC_API_KEY",
+                "LITELLM_API_KEY",
                 "OPENAI_API_KEY",
                 "SYNTHETIC_API_KEY",
                 TYPESAFE_KEY_ENV
@@ -1681,6 +1753,7 @@ model = "qwen"
             cache_affinity: false,
             auth: Auth::ApiKey,
             oauth: None,
+            litellm: None,
         }
     }
 
@@ -1972,6 +2045,7 @@ cache-affinity = false
                 id: "hf:moonshotai/Kimi-K2.6".into(),
                 context_window: Some(262_144),
                 price: None,
+                underlying: None,
             }],
         );
         let c = config(
@@ -1997,6 +2071,7 @@ cache-affinity = false
                 id: "kimi-k2".into(),
                 context_window: Some(262_144),
                 price: None,
+                underlying: None,
             }],
         );
         let mut c = config("kimi-k2", "https://api.synthetic.new/openai/v1");
@@ -2017,6 +2092,7 @@ cache-affinity = false
                 id: "deepseek-v4.1-flash-1017".into(),
                 context_window: Some(500_000),
                 price: None,
+                underlying: None,
             }],
         );
         let stated = config("deepseek-v4.1-flash-1017", "https://api.deepseek.com/v1");
@@ -2189,5 +2265,102 @@ usage-url = "https://api.openai.com/v1/usage"
             Some(524_288)
         );
         assert_eq!(known_window("gpt-oss-120b"), Some(131_072));
+    }
+
+    #[test]
+    fn litellm_preset_requires_base_url_and_derives_defaults() {
+        let missing = endpoint("litellm", &BTreeMap::new())
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("base-url"), "{missing}");
+
+        let user: BTreeMap<String, ProviderEntry> = toml::from_str(
+            r#"
+[litellm]
+base-url = "https://proxy.example.com/v1/"
+model = "claude-sonnet-5"
+"#,
+        )
+        .unwrap();
+        let cfg = resolve("litellm", &user, None).unwrap();
+        assert_eq!(cfg.api, Api::Openai);
+        assert_eq!(cfg.base_url, "https://proxy.example.com/v1");
+        assert_eq!(cfg.api_key_env.as_deref(), Some("LITELLM_API_KEY"));
+        assert!(cfg.cache_affinity);
+        assert!(cfg.litellm.is_some());
+        assert_eq!(
+            cfg.usage_url.as_deref(),
+            Some("https://proxy.example.com/key/info")
+        );
+
+        let opt_out: BTreeMap<String, ProviderEntry> = toml::from_str(
+            r#"
+[litellm]
+base-url = "https://proxy.example.com/v1"
+usage-url = ""
+cache-affinity = false
+"#,
+        )
+        .unwrap();
+        let cfg = endpoint("litellm", &opt_out).unwrap();
+        assert_eq!(cfg.usage_url, None);
+        assert!(!cfg.cache_affinity);
+        assert!(cfg.litellm.is_some());
+    }
+
+    #[test]
+    fn custom_litellm_provider_sends_headers_and_respects_user_overrides() {
+        let user: BTreeMap<String, ProviderEntry> = toml::from_str(
+            r#"
+[corp]
+api = "openai"
+base-url = "https://gw.corp.test/v1"
+model = "claude-sonnet-5"
+api-key-env = "CORP_KEY"
+
+[corp.headers]
+x-litellm-session-id = "custom-session"
+
+[corp.litellm]
+tags = ["eng", "cli"]
+end-user = "dev-1"
+"#,
+        )
+        .unwrap();
+        let cfg = resolve("corp", &user, None).unwrap();
+        assert!(cfg.cache_affinity);
+        assert_eq!(
+            cfg.usage_url.as_deref(),
+            Some("https://gw.corp.test/key/info")
+        );
+        let p = Provider::new("corp", cfg, Some("sk-corp"), &Reported::default());
+        let bare = p.request_headers();
+        assert!(
+            !bare
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("x-request-id")),
+            "model-request headers stay off listing calls"
+        );
+        let sent = p.request_headers_for("sess-99887766");
+        let count_session = sent
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case("x-litellm-session-id"))
+            .count();
+        assert_eq!(count_session, 1);
+        assert!(sent.contains(&(
+            "x-litellm-session-id".to_owned(),
+            "custom-session".to_owned()
+        )));
+        assert!(sent.contains(&("x-saddle-session-id".to_owned(), "sess-99887766".to_owned())));
+        assert!(sent.contains(&("x-litellm-tags".to_owned(), "eng,cli".to_owned())));
+        assert!(sent.contains(&("x-litellm-end-user-id".to_owned(), "dev-1".to_owned())));
+        assert!(
+            sent.iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("x-request-id"))
+        );
+        assert!(
+            sent.iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("x-litellm-spend-logs-metadata"))
+        );
     }
 }

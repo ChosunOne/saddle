@@ -32,7 +32,7 @@ pub fn config_text(home: Option<&Path>) -> String {
 # The provider, and its model, that a new session starts with. saddle asks on first run until this
 # is set. /login and /model choose for the session they are run in; ctrl+s in the model list (or
 # editing this file) is what changes the default.
-# Built in: synthetic, openai.
+# Built in: synthetic, openai, openai-chatgpt, anthropic, litellm.
 # provider = "synthetic"
 
 # A workspace that is, or contains, your home or config directory puts every credential on this

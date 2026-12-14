@@ -12,6 +12,7 @@ pub struct Choice {
     pub status: String,
     pub needs_key: bool,
     pub has_key: bool,
+    pub needs_base_url: bool,
     pub model: Option<String>,
     pub custom: bool,
     pub oauth: bool,
@@ -55,6 +56,7 @@ impl Field {
         match self.value.as_str() {
             "openai" => Some(Api::Openai),
             "anthropic" => Some(Api::Anthropic),
+            "openai-responses" => Some(Api::OpenaiResponses),
             _ => None,
         }
     }
@@ -295,6 +297,26 @@ impl Login {
                     false,
                 ),
                 Field::new(FieldKind::Key, "API key (enter to skip)", "", true),
+            ]
+        } else if c.needs_base_url {
+            vec![
+                Field::new(
+                    FieldKind::Api,
+                    "API format (openai, anthropic, or openai-responses)",
+                    "openai",
+                    false,
+                ),
+                Field::new(FieldKind::BaseUrl, "Base URL", "", false),
+                if c.has_key {
+                    Field::new(
+                        FieldKind::Key,
+                        "API key (enter to keep the current one)",
+                        "",
+                        true,
+                    )
+                } else {
+                    Field::new(FieldKind::Key, "API key", "", !c.needs_key)
+                },
             ]
         } else if c.decision_only {
             vec![Field::new(
@@ -569,7 +591,9 @@ impl Login {
             FieldKind::Name if is_existing => {
                 Some("a provider with that name already exists".into())
             }
-            FieldKind::Api if field.api().is_none() => Some("use openai or anthropic".into()),
+            FieldKind::Api if field.api().is_none() => {
+                Some("use openai, anthropic, or openai-responses".into())
+            }
             FieldKind::BaseUrl
                 if !(value.starts_with("http://") || value.starts_with("https://")) =>
             {
@@ -672,6 +696,7 @@ impl Login {
             status: String::new(),
             needs_key: false,
             has_key: false,
+            needs_base_url: false,
             model: None,
             custom: false,
             oauth: false,
@@ -815,6 +840,7 @@ mod tests {
             status: String::new(),
             needs_key,
             has_key,
+            needs_base_url: false,
             model: None,
             custom,
             oauth: false,
@@ -848,6 +874,7 @@ mod tests {
                 status: "not signed in".into(),
                 needs_key: false,
                 has_key: false,
+                needs_base_url: false,
                 model: None,
                 custom: false,
                 oauth: true,
@@ -1303,6 +1330,7 @@ mod tests {
             status: String::new(),
             needs_key: false,
             has_key: false,
+            needs_base_url: false,
             model: None,
             custom: false,
             oauth: true,
@@ -1329,6 +1357,7 @@ mod tests {
             status: "signed in".into(),
             needs_key: false,
             has_key: true,
+            needs_base_url: false,
             model: Some("gpt-5-codex".into()),
             custom: false,
             oauth: true,
@@ -1342,5 +1371,54 @@ mod tests {
         assert_eq!(draft.provider, "chatgpt");
         assert_eq!(draft.key, None, "a signed-in provider has no key");
         assert_eq!(l.stage, Stage::Checking { id });
+    }
+
+    #[test]
+    fn a_preset_without_a_base_url_asks_for_format_url_and_key() {
+        let choice = Choice {
+            name: "litellm".into(),
+            detail: "set base-url".into(),
+            status: String::new(),
+            needs_key: true,
+            has_key: false,
+            needs_base_url: true,
+            model: None,
+            custom: false,
+            oauth: false,
+            decision_only: false,
+        };
+        let mut l = Login::new(
+            vec![choice],
+            vec!["litellm".into()],
+            Some("litellm"),
+            true,
+            "auth.json".into(),
+        );
+        assert_eq!(l.stage, Stage::Fill);
+        assert_eq!(l.fields.len(), 3);
+        assert_eq!(l.fields[0].kind, FieldKind::Api);
+        assert_eq!(l.fields[1].kind, FieldKind::BaseUrl);
+        assert_eq!(
+            l.fields[1].value, "",
+            "no localhost or simulator default is prefilled"
+        );
+        assert_eq!(l.fields[2].kind, FieldKind::Key);
+
+        assert_eq!(press(&mut l, KeyCode::Enter), Outcome::Stay);
+        assert_eq!(press(&mut l, KeyCode::Enter), Outcome::Stay);
+        assert!(l.error.is_some(), "empty base-url is rejected");
+        l.paste("https://litellm.example.com/v1");
+        assert_eq!(press(&mut l, KeyCode::Enter), Outcome::Stay);
+        l.paste("sk-litellm");
+        let Outcome::Check(_, draft) = press(&mut l, KeyCode::Enter) else {
+            panic!("expected Check outcome");
+        };
+        assert_eq!(draft.provider, "litellm");
+        assert_eq!(draft.api, Some(Api::Openai));
+        assert_eq!(
+            draft.base_url.as_deref(),
+            Some("https://litellm.example.com/v1")
+        );
+        assert_eq!(draft.key.as_deref(), Some("sk-litellm"));
     }
 }

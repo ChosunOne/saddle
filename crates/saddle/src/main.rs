@@ -2,6 +2,7 @@ use crate::mcp::Exposure;
 use crate::provider::decisions::{
     self, Backend as DecisionBackend, TYPESAFE_AUTH_ID, TYPESAFE_KEY_ENV,
 };
+use crate::provider::litellm;
 use saddle_policy::audit;
 use serde_json::{to_value as json_value, to_writer as write_json};
 use std::env;
@@ -1387,6 +1388,9 @@ fn check(dir: &Path, overrides: &config::Overrides) -> Result<ExitCode> {
 
 fn cache_line(p: &Provider) -> String {
     let config = &p.config;
+    if let Some(summary) = litellm::cache_summary(config, p.underlying()) {
+        return summary;
+    }
     let responses = format!("{}/responses", config.base_url.trim_end_matches('/'));
     let mut said = vec![if provider::routes_cache(config) {
         "key and session headers".to_owned()

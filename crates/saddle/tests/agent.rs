@@ -4775,3 +4775,354 @@ fn a_shared_bang_command_carries_no_plugin_frame() {
     assert!(!shared.contains("<plugin-output-"), "{shared}");
     assert!(shared.starts_with("{\"user\":"), "{shared}");
 }
+
+struct LitellmMock {
+    base: String,
+    gets: Arc<Mutex<Vec<String>>>,
+    posts: Arc<Mutex<Vec<Seen>>>,
+}
+
+fn serve_litellm(post_responses: Vec<String>) -> LitellmMock {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let gets = Arc::new(Mutex::new(Vec::new()));
+    let posts = Arc::new(Mutex::new(Vec::new()));
+    let gets_bg = gets.clone();
+    let posts_bg = posts.clone();
+    thread::spawn(move || {
+        let mut remaining = post_responses.into_iter();
+        while let Ok((mut stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                head.push_str(&line.to_ascii_lowercase());
+            }
+            if head.is_empty() {
+                continue;
+            }
+            let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
+            if head.starts_with("get ") {
+                gets_bg.lock().unwrap().push(path.clone());
+                let payload = match path.as_str() {
+                    "/v1/model/info" => json!({
+                        "data": [
+                            {
+                                "model_name": "corp-fast",
+                                "litellm_params": { "model": "anthropic/claude-sonnet-5" },
+                                "model_info": {
+                                    "max_input_tokens": 200_000,
+                                    "input_cost_per_token": 0.000003,
+                                    "output_cost_per_token": 0.000015,
+                                    "cache_read_input_token_cost": 0.0000003,
+                                    "cache_creation_input_token_cost": 0.00000375,
+                                    "mode": "chat"
+                                }
+                            },
+                            {
+                                "model_name": "text-embedding-3-small",
+                                "litellm_params": { "model": "openai/text-embedding-3-small" },
+                                "model_info": { "max_input_tokens": 8192, "mode": "embedding" }
+                            }
+                        ]
+                    }),
+                    "/v1/models" => json!({
+                        "data": [
+                            { "id": "corp-fast", "object": "model", "created": 10 }
+                        ]
+                    }),
+                    "/key/info" => json!({
+                        "key": "sk-litellm",
+                        "info": {
+                            "spend": 12.5,
+                            "max_budget": 100.0,
+                            "budget_reset_at": "2026-12-01T00:00:00Z"
+                        }
+                    }),
+                    other => panic!("unexpected GET {other}"),
+                };
+                stream
+                    .write_all(error_response("200 OK", None, &payload).as_bytes())
+                    .unwrap();
+                continue;
+            }
+            let len = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map(|v| v.trim().parse::<usize>().unwrap())
+                .expect("request has content-length");
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            posts_bg.lock().unwrap().push(Seen {
+                head,
+                body: serde_json::from_slice(&body).unwrap(),
+            });
+            let Some(response) = remaining.next() else {
+                break;
+            };
+            stream.write_all(response.as_bytes()).unwrap();
+        }
+    });
+    LitellmMock { base, gets, posts }
+}
+
+fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    let prefix = format!("{name}:");
+    head.lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .map(str::trim)
+}
+
+#[test]
+fn litellm_openai_proxy_sends_session_and_request_headers_and_caches_by_underlying_model() {
+    let first = format!(
+        "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"model":"corp-fast","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"note.txt\"}"}}]}}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":2000,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":0,"cache_creation_tokens":1800},"cache_creation_input_tokens":1800,"cost":0.008}})
+    );
+    let second = format!(
+        "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"model":"corp-fast","choices":[{"index":0,"delta":{"content":"read it"}}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":2100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":1800},"cache_read_input_tokens":1800,"cost":0.0017}})
+    );
+    let mock = serve_litellm(vec![sse_response(&first), sse_response(&second)]);
+
+    let workspace = TempDir::new().unwrap();
+    fs::write(workspace.path().join("note.txt"), "hello litellm\n").unwrap();
+    let xdg = TempDir::new().unwrap();
+    let cfg_dir = xdg.path().join("config/saddle");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(xdg.path().join("state/saddle")).unwrap();
+    fs::create_dir_all(xdg.path().join("home")).unwrap();
+    let policy: toml::Table = POLICY.parse().unwrap();
+    fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            r#"provider = "litellm"
+{agent}
+{tools}
+
+[providers.litellm]
+base-url = "{base}/v1"
+model = "corp-fast"
+cache-retention = "long"
+
+[providers.litellm.litellm]
+tags = ["team-a", "saddle"]
+end-user = "alice"
+metadata = {{ project = "demo" }}
+"#,
+            agent = toml::to_string(&json!({"agent": policy["agent"]})).unwrap(),
+            tools = saddle_standard::DEFAULT_PROFILES,
+            base = mock.base
+        ),
+    )
+    .unwrap();
+
+    let run = Command::new(env!("CARGO_BIN_EXE_saddle"))
+        .args(["run", "--json", "read note.txt"])
+        .current_dir(workspace.path())
+        .env("XDG_CONFIG_HOME", xdg.path().join("config"))
+        .env("XDG_STATE_HOME", xdg.path().join("state"))
+        .env("HOME", xdg.path().join("home"))
+        .env("LITELLM_API_KEY", "sk-litellm-test")
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", text(&run.stderr));
+    let out = text(&run.stdout);
+    assert!(out.contains("read it"), "{out}");
+
+    let gets = mock.gets.lock().unwrap().clone();
+    assert!(gets.contains(&"/v1/model/info".to_owned()), "{gets:?}");
+    assert!(gets.contains(&"/v1/models".to_owned()), "{gets:?}");
+
+    let posts = mock.posts.lock().unwrap();
+    assert_eq!(posts.len(), 2);
+    let sess0 = header_value(&posts[0].head, "x-litellm-session-id").unwrap();
+    let sess1 = header_value(&posts[1].head, "x-litellm-session-id").unwrap();
+    assert!(!sess0.is_empty());
+    assert_eq!(sess0, sess1, "session id stays stable across turns");
+    assert_eq!(
+        header_value(&posts[0].head, "x-saddle-session-id"),
+        Some(sess0)
+    );
+    assert_eq!(header_value(&posts[0].head, "session-id"), Some(sess0));
+    assert_eq!(
+        header_value(&posts[0].head, "x-client-request-id"),
+        Some(sess0)
+    );
+    assert!(header_value(&posts[0].head, "x-litellm-trace-id").is_none());
+    let req0 = header_value(&posts[0].head, "x-request-id").unwrap();
+    let req1 = header_value(&posts[1].head, "x-request-id").unwrap();
+    assert_ne!(req0, req1, "each request gets its own x-request-id");
+    assert_eq!(
+        header_value(&posts[0].head, "x-litellm-tags"),
+        Some("team-a,saddle")
+    );
+    assert_eq!(
+        header_value(&posts[0].head, "x-litellm-end-user-id"),
+        Some("alice")
+    );
+    assert_eq!(
+        header_value(&posts[0].head, "x-litellm-include-cost-in-streaming-usage"),
+        Some("true")
+    );
+    let meta: Value = serde_json::from_str(
+        header_value(&posts[0].head, "x-litellm-spend-logs-metadata").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(meta["client"], "saddle");
+    assert_eq!(meta["project"], "demo");
+    assert_eq!(meta["session_id"], sess0);
+
+    assert!(posts[0].body.get("prompt_cache_key").is_none());
+    assert_eq!(
+        posts[0].body["messages"][0]["content"][0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"})
+    );
+    let last_msg = posts[1].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(last_msg["role"], "tool");
+    assert_eq!(
+        last_msg["content"][0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"})
+    );
+
+    let check = Command::new(env!("CARGO_BIN_EXE_saddle"))
+        .args(["check"])
+        .current_dir(workspace.path())
+        .env("XDG_CONFIG_HOME", xdg.path().join("config"))
+        .env("XDG_STATE_HOME", xdg.path().join("state"))
+        .env("HOME", xdg.path().join("home"))
+        .env("LITELLM_API_KEY", "sk-litellm-test")
+        .output()
+        .unwrap();
+    assert!(check.status.success(), "{}", text(&check.stderr));
+    let report = text(&check.stdout);
+    assert!(report.contains("200000 tokens"), "{report}");
+    assert!(report.contains("$3.00 in, $15.00 out"), "{report}");
+    assert!(
+        report.contains("LiteLLM session and request headers"),
+        "{report}"
+    );
+    assert!(report.contains("88% of the plan left"), "{report}");
+    assert!(report.contains("87.50 credits left"), "{report}");
+    assert!(report.contains("12.5000 spent"), "{report}");
+}
+
+#[test]
+fn litellm_anthropic_endpoint_normalizes_v1_and_reports_call_id_on_errors() {
+    let ok_stream = [
+        json!({"type":"message_start","message":{"model":"corp-fast","usage":{"input_tokens":50,"output_tokens":1,"cache_read_input_tokens":1500}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"via messages"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12,"cost":0.00075}}),
+        json!({"type":"message_stop"}),
+    ]
+    .iter()
+    .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+    .collect::<String>();
+    let err_body = json!({
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "Budget has been exceeded! Key=demo",
+            "litellm_error_type": "budget_exceeded"
+        }
+    })
+    .to_string();
+    let err_resp = format!(
+        "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nx-litellm-call-id: call-xyz-999\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        err_body.len(),
+        err_body
+    );
+    let mock = serve_litellm(vec![sse_response(&ok_stream), err_resp]);
+
+    let workspace = TempDir::new().unwrap();
+    let xdg = TempDir::new().unwrap();
+    let cfg_dir = xdg.path().join("config/saddle");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(xdg.path().join("state/saddle")).unwrap();
+    fs::create_dir_all(xdg.path().join("home")).unwrap();
+    let policy: toml::Table = POLICY.parse().unwrap();
+    fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            r#"provider = "litellm"
+{agent}
+{tools}
+
+[providers.litellm]
+api = "anthropic"
+base-url = "{base}/v1"
+model = "corp-fast"
+"#,
+            agent = toml::to_string(&json!({"agent": policy["agent"]})).unwrap(),
+            tools = saddle_standard::DEFAULT_PROFILES,
+            base = mock.base
+        ),
+    )
+    .unwrap();
+
+    let first = Command::new(env!("CARGO_BIN_EXE_saddle"))
+        .args(["run", "--json", "hello"])
+        .current_dir(workspace.path())
+        .env("XDG_CONFIG_HOME", xdg.path().join("config"))
+        .env("XDG_STATE_HOME", xdg.path().join("state"))
+        .env("HOME", xdg.path().join("home"))
+        .env("LITELLM_API_KEY", "sk-litellm-test")
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    assert!(text(&first.stdout).contains("via messages"));
+
+    let failed = Command::new(env!("CARGO_BIN_EXE_saddle"))
+        .args(["run", "over budget"])
+        .current_dir(workspace.path())
+        .env("XDG_CONFIG_HOME", xdg.path().join("config"))
+        .env("XDG_STATE_HOME", xdg.path().join("state"))
+        .env("HOME", xdg.path().join("home"))
+        .env("LITELLM_API_KEY", "sk-litellm-test")
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let stderr = text(&failed.stderr);
+    let stdout = text(&failed.stdout);
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("call-xyz-999"),
+        "expected LiteLLM call id in failure output: {combined}"
+    );
+    assert!(combined.contains("Budget has been exceeded"), "{combined}");
+
+    let posts = mock.posts.lock().unwrap();
+    assert_eq!(posts.len(), 2);
+    assert!(
+        posts[0].head.starts_with("post /v1/messages "),
+        "base-url with /v1 must not double to /v1/v1/messages: {}",
+        posts[0].head
+    );
+    assert_eq!(
+        header_value(&posts[0].head, "anthropic-version"),
+        Some("2023-06-01")
+    );
+    assert!(header_value(&posts[0].head, "x-litellm-session-id").is_some());
+    assert_eq!(
+        header_value(&posts[0].head, "x-litellm-include-cost-in-streaming-usage"),
+        Some("true")
+    );
+    assert!(posts[0].body.get("cache_control").is_none());
+    assert_eq!(
+        posts[0].body["system"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+}

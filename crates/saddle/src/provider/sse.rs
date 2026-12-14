@@ -6,6 +6,9 @@ use super::Sink;
 
 pub trait Events {
     fn next(&mut self, sink: &mut dyn Sink) -> Result<Option<Event>>;
+    fn header_cost(&self) -> Option<f64> {
+        None
+    }
 }
 
 impl<R: BufRead> Events for Reader<R> {

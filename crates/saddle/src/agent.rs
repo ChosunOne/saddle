@@ -280,6 +280,7 @@ struct Summary {
     text: String,
     model: String,
     usage: Usage,
+    cost: Option<f64>,
 }
 
 struct Landed {
@@ -686,7 +687,10 @@ impl Agent {
         let text = compact::serialize(&prefix, room);
         let request = compact::request(&text, &session.setup.workspace, None);
         let twin = provider.twin();
-        let saved = self.saved.clone().unwrap_or_default();
+        let saved = self
+            .saved
+            .clone()
+            .unwrap_or_else(|| session.audit.session().to_owned());
         let job = move || {
             let items = [Item::User(request)];
             let conv = Conversation {
@@ -722,6 +726,7 @@ impl Agent {
                 text,
                 model: reply.model,
                 usage: reply.usage,
+                cost: reply.cost,
             })
         };
         self.begin_background(prefix, before, ui, job)
@@ -822,7 +827,7 @@ impl Agent {
             }
         };
         let Some(cut) = matching_prefix(&self.items, &background.prefix) else {
-            self.record_spend(&summary.usage, RequestKind::Summary, 0, 0, ui);
+            self.record_spend(&summary.usage, summary.cost, RequestKind::Summary, 0, 0, ui);
             self.log(
                 session,
                 json!({ "compaction": "BackgroundDiscarded", "usage": summary.usage }),
@@ -866,7 +871,7 @@ impl Agent {
             }),
             "conversation compacted",
         )?;
-        self.record_spend(&summary.usage, RequestKind::Summary, 0, 0, ui);
+        self.record_spend(&summary.usage, summary.cost, RequestKind::Summary, 0, 0, ui);
         let kept_len = self.items.len() - cut;
         if reason == Reason::Background {
             ui.compaction(compact::Event::Text(summary.text.clone()));
@@ -892,12 +897,13 @@ impl Agent {
     fn record_spend(
         &mut self,
         usage: &Usage,
+        reported_cost: Option<f64>,
         kind: RequestKind,
         dropped: u64,
         reasoning_tokens: u64,
         ui: &mut dyn Ui,
     ) -> f64 {
-        let cost = self.cost_of(usage);
+        let cost = self.cost_of(usage, reported_cost);
         self.cost += cost;
         let (provider, model) = self
             .provider
@@ -921,7 +927,18 @@ impl Agent {
         cost
     }
 
-    fn cost_of(&self, usage: &Usage) -> f64 {
+    fn cost_of(&self, usage: &Usage, reported_cost: Option<f64>) -> f64 {
+        let configured = self
+            .provider
+            .as_ref()
+            .and_then(|p| p.config.price)
+            .map(|p| p.cost(usage));
+        if let Some(cost) = configured {
+            return cost;
+        }
+        if let Some(cost) = reported_cost.filter(|c| c.is_finite() && *c >= 0.0) {
+            return cost;
+        }
         self.provider
             .as_ref()
             .and_then(Provider::price)
@@ -966,11 +983,15 @@ impl Agent {
             &session.setup.workspace,
             focus,
         ))];
+        let session_key = self
+            .saved
+            .clone()
+            .unwrap_or_else(|| session.audit.session().to_owned());
         let conv = Conversation {
             system: compact::SYSTEM,
             tools: &[],
             items: &request,
-            session: self.saved.as_deref().unwrap_or_default(),
+            session: &session_key,
         };
         let result =
             complete_servicing_tasks(provider, &conv, session, &mut CompactSink { ui: &mut *ui });
@@ -1027,6 +1048,7 @@ impl Agent {
                     text: summary,
                     model: reply.model,
                     usage: reply.usage,
+                    cost: reply.cost,
                 },
             },
             ui,
@@ -1461,11 +1483,15 @@ impl Agent {
             &text,
             &session.setup.workspace,
         ))];
+        let session_key = self
+            .saved
+            .clone()
+            .unwrap_or_else(|| session.audit.session().to_owned());
         let conv = Conversation {
             system: compact::SYSTEM,
             tools: &[],
             items: &request,
-            session: self.saved.as_deref().unwrap_or_default(),
+            session: &session_key,
         };
         let result =
             complete_servicing_tasks(provider, &conv, session, &mut CompactSink { ui: &mut *ui });
@@ -1493,7 +1519,12 @@ impl Agent {
             .collect::<String>()
             .trim()
             .to_owned();
-        let cost = provider.price().map_or(0.0, |p| p.cost(&reply.usage));
+        let cost = provider
+            .config
+            .price
+            .map(|p| p.cost(&reply.usage))
+            .or_else(|| reply.cost.filter(|c| c.is_finite() && *c >= 0.0))
+            .unwrap_or_else(|| provider.price().map_or(0.0, |p| p.cost(&reply.usage)));
         self.cost += cost;
         let u = &mut self.turn_usage;
         u.input += reply.usage.input;
@@ -1548,6 +1579,12 @@ impl Agent {
     pub fn set_price(&mut self, price: Price) {
         if let Some(provider) = &mut self.provider {
             provider.set_price(price);
+        }
+    }
+
+    pub fn set_underlying(&mut self, underlying: String) {
+        if let Some(provider) = &mut self.provider {
+            provider.set_underlying(underlying);
         }
     }
 
@@ -1878,11 +1915,15 @@ impl Agent {
                 Some(section) => Cow::Owned(format!("{}{section}", self.system)),
                 None => Cow::Borrowed(self.system.as_str()),
             };
+            let session_key = self
+                .saved
+                .clone()
+                .unwrap_or_else(|| session.audit.session().to_owned());
             let conv = Conversation {
                 system: system.as_ref(),
                 tools: &self.tools,
                 items,
-                session: self.saved.as_deref().unwrap_or_default(),
+                session: &session_key,
             };
             let provider = self
                 .provider
@@ -1931,6 +1972,7 @@ impl Agent {
             u.cache_write += reply.usage.cache_write;
             let cost = self.record_spend(
                 &reply.usage,
+                reply.cost,
                 RequestKind::Reply,
                 reply.dropped_reasoning,
                 reply.reasoning_tokens,
@@ -2213,6 +2255,7 @@ impl Agent {
                 stop_raw: if success { "end_turn" } else { "interrupted" }.to_owned(),
                 model,
                 usage: Usage::default(),
+                cost: None,
                 reasoning_tokens: 0,
                 dropped_reasoning: 0,
             };
@@ -2860,6 +2903,7 @@ mod tests {
                 cache_affinity: false,
                 auth: Auth::ApiKey,
                 oauth: None,
+                litellm: None,
             },
             Some("key"),
             &Reported::default(),
@@ -2987,6 +3031,7 @@ mod tests {
                 text: "the summary".into(),
                 model: "m".into(),
                 usage: Usage::default(),
+                cost: None,
             })
         };
         assert!(agent.begin_background(prefix, 1, &mut ui, job));
@@ -3045,6 +3090,7 @@ mod tests {
                 text: "a summary".into(),
                 model: "m".into(),
                 usage: Usage::default(),
+                cost: None,
             })
         };
         assert!(agent.begin_background(items.clone(), 80_000, &mut ui, job));
@@ -3082,6 +3128,7 @@ mod tests {
                 text: "s".into(),
                 model: "m".into(),
                 usage: Usage::default(),
+                cost: None,
             })
         };
         assert!(agent.begin_background(items.clone(), 1, &mut ui, quiet));
@@ -3549,12 +3596,13 @@ mod tests {
                 cache_read: 800,
                 cache_write: 0,
             },
+            None,
             RequestKind::Reply,
             0,
             300,
             &mut ui,
         );
-        agent.record_spend(&Usage::default(), RequestKind::Summary, 0, 0, &mut ui);
+        agent.record_spend(&Usage::default(), None, RequestKind::Summary, 0, 0, &mut ui);
 
         let snapshot = agent.store.as_ref().unwrap().snapshot(&id).unwrap();
         let rows = &snapshot.requests;

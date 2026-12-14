@@ -3,7 +3,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Api, Conversation, Image, Item, Part, Provider, ProviderConfig, Reply, Sink, Stop, ToolCall,
-    ToolResult, Usage, block_message, http,
+    ToolResult, Usage, block_message, http, litellm,
 };
 use super::{Cancelled, SUMMARY_INTRO, sse};
 
@@ -17,17 +17,36 @@ fn official(cfg: &ProviderConfig) -> bool {
 }
 
 pub fn complete(p: &Provider, conv: &Conversation<'_>, sink: &mut dyn Sink) -> Result<Reply> {
-    let url = format!("{}/v1/messages", p.config.base_url);
-    let mut headers = vec![("anthropic-version".to_owned(), VERSION.to_owned())];
-    headers.extend(p.request_headers());
+    let url = if p.config.litellm.is_some() {
+        litellm::messages_url(&p.config.base_url)
+    } else {
+        format!("{}/v1/messages", p.config.base_url)
+    };
+    let mut headers = p.request_headers_for(conv.session);
+    if !headers
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case("anthropic-version"))
+    {
+        let version = if p.config.litellm.is_some() {
+            litellm::ANTHROPIC_VERSION
+        } else {
+            VERSION
+        };
+        headers.push(("anthropic-version".to_owned(), version.to_owned()));
+    }
     if official(&p.config) {
         headers.push(("anthropic-beta".to_owned(), FALLBACK_BETA.to_owned()));
     }
-    let events = http::stream(p, url, headers, &body(&p.config, conv))?;
+    let events = http::stream(p, url, headers, &body_for(&p.config, p.underlying(), conv))?;
     read_stream(events, sink)
 }
 
+#[cfg(test)]
 pub fn body(cfg: &ProviderConfig, conv: &Conversation<'_>) -> Value {
+    body_for(cfg, None, conv)
+}
+
+pub fn body_for(cfg: &ProviderConfig, underlying: Option<&str>, conv: &Conversation<'_>) -> Value {
     let official = official(cfg);
     let tools: Vec<Value> = conv
         .tools
@@ -63,6 +82,13 @@ pub fn body(cfg: &ProviderConfig, conv: &Conversation<'_>) -> Value {
     }
     if official {
         body["fallbacks"] = "default".into();
+    }
+    if cfg.litellm.is_some() {
+        if litellm::uses_explicit_cache_control(cfg, underlying, Api::Anthropic) {
+            litellm::apply_anthropic_cache_control(&mut body, cfg.cache_retention);
+        } else if let Some(map) = body.as_object_mut() {
+            map.remove("cache_control");
+        }
     }
     body
 }
@@ -181,6 +207,7 @@ struct Open {
 pub fn read_stream(mut events: impl sse::Events, sink: &mut dyn Sink) -> Result<Reply> {
     let mut blocks: Vec<Option<Open>> = Vec::new();
     let mut usage = Usage::default();
+    let mut cost: Option<f64> = None;
     let mut model = String::new();
     let mut stop_raw = String::new();
     let mut finished = false;
@@ -196,7 +223,7 @@ pub fn read_stream(mut events: impl sse::Events, sink: &mut dyn Sink) -> Result<
             "message_start" => {
                 let message = &data["message"];
                 model = message["model"].as_str().unwrap_or_default().to_owned();
-                read_usage(&message["usage"], &mut usage);
+                read_usage(&message["usage"], &mut usage, &mut cost);
             }
             "content_block_start" => {
                 let index = index(&data)?;
@@ -236,7 +263,7 @@ pub fn read_stream(mut events: impl sse::Events, sink: &mut dyn Sink) -> Result<
                 if let Some(s) = data["delta"]["stop_reason"].as_str() {
                     stop_raw = s.to_owned();
                 }
-                read_usage(&data["usage"], &mut usage);
+                read_usage(&data["usage"], &mut usage, &mut cost);
             }
             "message_stop" => {
                 finished = true;
@@ -271,6 +298,7 @@ pub fn read_stream(mut events: impl sse::Events, sink: &mut dyn Sink) -> Result<
         stop_raw,
         model,
         usage,
+        cost: cost.or_else(|| events.header_cost()),
     })
 }
 
@@ -281,7 +309,7 @@ fn index(data: &Value) -> Result<usize> {
         .context("stream event without a block index")
 }
 
-fn read_usage(u: &Value, usage: &mut Usage) {
+fn read_usage(u: &Value, usage: &mut Usage, cost: &mut Option<f64>) {
     let field = |name: &str| u[name].as_u64();
     if let Some(n) = field("input_tokens") {
         usage.input = n;
@@ -294,6 +322,9 @@ fn read_usage(u: &Value, usage: &mut Usage) {
     }
     if let Some(n) = field("cache_creation_input_tokens") {
         usage.cache_write = n;
+    }
+    if let Some(reported_cost) = u["cost"].as_f64().filter(|c| c.is_finite() && *c >= 0.0) {
+        *cost = Some(reported_cost);
     }
 }
 
@@ -391,7 +422,9 @@ fn drop_before_fallback(parts: &mut Vec<Part>) {
 mod tests {
     use super::*;
     use crate::provider::Auth;
+    use crate::provider::CacheRetention;
     use crate::provider::Image;
+    use crate::provider::LitellmConfig;
     use crate::provider::ToolDef;
     use crate::provider::ToolResult;
 
@@ -756,6 +789,7 @@ mod tests {
             cache_affinity: false,
             auth: Auth::ApiKey,
             oauth: None,
+            litellm: None,
         };
         let tools = [ToolDef {
             name: "read".into(),
@@ -776,5 +810,77 @@ mod tests {
         let b = body(&cfg("http://127.0.0.1:9"), &conv);
         assert!(b.get("fallbacks").is_none());
         assert!(b["tools"][0].get("eager_input_streaming").is_none());
+    }
+
+    #[test]
+    fn litellm_anthropic_body_places_block_cache_control_and_skips_gemini() {
+        let items = [Item::User("hi".into())];
+        let tools = [ToolDef {
+            name: "read".into(),
+            description: "d".into(),
+            schema: json!({"type":"object"}),
+        }];
+        let conv = Conversation {
+            system: "sys",
+            tools: &tools,
+            items: &items,
+            session: "sess-12345678",
+        };
+        let cfg = |model: &str, retention: CacheRetention| ProviderConfig {
+            api: Api::Anthropic,
+            base_url: "https://proxy.example.com/v1".into(),
+            model: model.into(),
+            api_key_env: None,
+            max_tokens: None,
+            context_window: None,
+            effort: None,
+            price: None,
+            usage_url: None,
+            search_url: None,
+            headers: Default::default(),
+            key_header: None,
+            cache_retention: retention,
+            cache_affinity: true,
+            auth: Auth::ApiKey,
+            oauth: None,
+            litellm: Some(LitellmConfig::default()),
+        };
+
+        let claude = body_for(&cfg("claude-sonnet-5", CacheRetention::Long), None, &conv);
+        assert!(claude.get("cache_control").is_none());
+        assert_eq!(
+            claude["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(
+            claude["tools"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(
+            claude["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+
+        let gemini = body_for(&cfg("gemini-3.8-flash", CacheRetention::Short), None, &conv);
+        assert!(gemini.get("cache_control").is_none());
+        assert_eq!(gemini["system"], "sys");
+        assert!(gemini["tools"][0].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn litellm_streaming_cost_is_read_from_message_delta() {
+        let stream = sse(&[
+            json!({"type":"message_start","message":{"model":"claude-sonnet-5","usage":{"input_tokens":10,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5,"cost":0.00042}}),
+            json!({"type":"message_stop"}),
+        ]);
+        let reply = read_stream(
+            sse::Reader::new(stream.as_bytes()),
+            &mut Collect(String::new(), vec![]),
+        )
+        .unwrap();
+        assert_eq!(reply.cost, Some(0.00042));
     }
 }

@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use ureq::RequestBuilder;
 use ureq::http::HeaderMap;
+use ureq::typestate::WithoutBody;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +16,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use super::retry::Transient;
 use super::{
     Api, CLAUDE_CODE_MODELS, Cancelled, Price, Provider, ProviderConfig, Quota, Sink, anthropic,
-    openai_account, responses, sse,
+    litellm, openai_account, responses, sse,
 };
 
 const ATTEMPTS: u32 = 4;
@@ -34,18 +36,24 @@ pub fn agent() -> ureq::Agent {
 pub(crate) enum Msg {
     Event(sse::Event),
     Quota(Quota),
+    Cost(f64),
     Note(String),
     Failed(anyhow::Error),
     End,
 }
 
 pub(crate) fn event_stream(rx: Receiver<Msg>, stop: Arc<AtomicBool>) -> EventStream {
-    EventStream { rx, stop }
+    EventStream {
+        rx,
+        stop,
+        cost: None,
+    }
 }
 
 pub struct EventStream {
     rx: Receiver<Msg>,
     stop: Arc<AtomicBool>,
+    cost: Option<f64>,
 }
 
 impl Drop for EventStream {
@@ -65,11 +73,16 @@ impl sse::Events for EventStream {
                 Ok(Msg::Event(e)) => return Ok(Some(e)),
                 Ok(Msg::Note(note)) => sink.note(&note),
                 Ok(Msg::Quota(quota)) => sink.quota(&quota),
+                Ok(Msg::Cost(cost)) => self.cost = Some(cost),
                 Ok(Msg::Failed(e)) => return Err(e),
                 Ok(Msg::End) | Err(RecvTimeoutError::Disconnected) => return Ok(None),
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
+    }
+
+    fn header_cost(&self) -> Option<f64> {
+        self.cost
     }
 }
 
@@ -103,7 +116,11 @@ pub fn stream(
             let _ = tx.send(last);
         })
         .context("starting the request thread")?;
-    Ok(EventStream { rx, stop })
+    Ok(EventStream {
+        rx,
+        stop,
+        cost: None,
+    })
 }
 
 struct Request {
@@ -158,10 +175,13 @@ impl Request {
             for (k, v) in &self.headers {
                 req = req.header(k.as_str(), v.as_str());
             }
-            let (status, retry_after, text) = match req.send(&self.bytes[..]) {
+            let (status, retry_after, call_id, text) = match req.send(&self.bytes[..]) {
                 Ok(resp) if resp.status().is_success() => {
                     if let Some(quota) = quota_from(resp.headers()) {
                         let _ = self.tx.send(Msg::Quota(quota));
+                    }
+                    if let Some(cost) = response_cost(resp.headers()) {
+                        let _ = self.tx.send(Msg::Cost(cost));
                     }
                     let reader = resp
                         .into_body()
@@ -177,13 +197,20 @@ impl Request {
                         .get("retry-after")
                         .and_then(|v| v.to_str().ok())
                         .and_then(|v| v.trim().parse::<u64>().ok());
+                    let call_id = resp
+                        .headers()
+                        .get("x-litellm-call-id")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned);
                     let text = resp
                         .body_mut()
                         .with_config()
                         .limit(self.body_limit.min(64 * 1024))
                         .read_to_string()
                         .unwrap_or_default();
-                    (status, retry_after, text)
+                    (status, retry_after, call_id, text)
                 }
                 Err(e) if transient(&e) && attempt < self.attempts => {
                     let wait = backoff(attempt, None);
@@ -204,7 +231,10 @@ impl Request {
                 self.pause(wait);
                 continue;
             }
-            bail!("{} returned {status}: {message}", self.name);
+            match call_id {
+                Some(id) => bail!("{} returned {status}: {message} (call id: {id})", self.name),
+                None => bail!("{} returned {status}: {message}", self.name),
+            }
         }
     }
 
@@ -255,6 +285,7 @@ pub struct ModelInfo {
     pub id: String,
     pub context_window: Option<u64>,
     pub price: Option<Price>,
+    pub underlying: Option<String>,
 }
 
 pub fn list_models(p: &Provider) -> Result<Vec<ModelInfo>, ModelsError> {
@@ -265,6 +296,7 @@ pub fn list_models(p: &Provider) -> Result<Vec<ModelInfo>, ModelsError> {
                 id: (*id).to_owned(),
                 context_window: None,
                 price: None,
+                underlying: None,
             })
             .collect());
     }
@@ -302,8 +334,11 @@ fn list_from_endpoint(p: &Provider) -> Result<Vec<ModelInfo>, ModelsError> {
         .user_agent(concat!("saddle/", env!("CARGO_PKG_VERSION")))
         .build()
         .into();
-    let base = &config.base_url;
     let headers = p.request_headers();
+    if config.litellm.is_some() {
+        return list_from_litellm(&agent, &config.base_url, &headers);
+    }
+    let base = &config.base_url;
     let mut request = match config.api {
         Api::Openai => agent.get(format!("{base}/models")),
         Api::ClaudeCode => {
@@ -319,29 +354,60 @@ fn list_from_endpoint(p: &Provider) -> Result<Vec<ModelInfo>, ModelsError> {
     for (name, value) in &headers {
         request = request.header(name.as_str(), value.as_str());
     }
-    let mut resp = request
-        .call()
-        .map_err(|e| ModelsError::Failed(e.to_string()))?;
+    let parsed = get_json(request)?;
+    Ok(model_entries(&parsed))
+}
+
+fn list_from_litellm(
+    agent: &ureq::Agent,
+    base_url: &str,
+    headers: &[(String, String)],
+) -> Result<Vec<ModelInfo>, ModelsError> {
+    let mut info_req = agent.get(litellm::model_info_url(base_url));
+    for (name, value) in headers {
+        info_req = info_req.header(name.as_str(), value.as_str());
+    }
+    let info_models = match get_json_status(info_req) {
+        Ok(parsed) => litellm::parse_model_info(&parsed, NOT_CHAT),
+        Err((Some(401), why)) => return Err(ModelsError::Rejected(why)),
+        Err(_) => Vec::new(),
+    };
+    let mut models_req = agent.get(litellm::models_url(base_url));
+    for (name, value) in headers {
+        models_req = models_req.header(name.as_str(), value.as_str());
+    }
+    let listed = match get_json(models_req) {
+        Ok(parsed) => model_entries(&parsed),
+        Err(_) if !info_models.is_empty() => {
+            return Ok(litellm::merge_model_lists(Vec::new(), info_models));
+        }
+        Err(err) => return Err(err),
+    };
+    Ok(litellm::merge_model_lists(listed, info_models))
+}
+
+fn get_json(request: RequestBuilder<WithoutBody>) -> Result<Value, ModelsError> {
+    match get_json_status(request) {
+        Ok(parsed) => Ok(parsed),
+        Err((Some(401 | 403), why)) => Err(ModelsError::Rejected(why)),
+        Err((Some(status), why)) => Err(ModelsError::Failed(format!("{status}: {why}"))),
+        Err((None, why)) => Err(ModelsError::Failed(why)),
+    }
+}
+
+fn get_json_status(request: RequestBuilder<WithoutBody>) -> Result<Value, (Option<u16>, String)> {
+    let mut resp = request.call().map_err(|e| (None, e.to_string()))?;
     let status = resp.status().as_u16();
     let text = resp
         .body_mut()
         .with_config()
         .limit(8 * 1024 * 1024)
         .read_to_string()
-        .map_err(|e| ModelsError::Failed(e.to_string()))?;
-    match status {
-        401 | 403 => return Err(ModelsError::Rejected(error_message(&text))),
-        200..300 => {}
-        _ => {
-            return Err(ModelsError::Failed(format!(
-                "{status}: {}",
-                error_message(&text)
-            )));
-        }
+        .map_err(|e| (None, e.to_string()))?;
+    if !(200..300).contains(&status) {
+        return Err((Some(status), error_message(&text)));
     }
-    let parsed: Value = serde_json::from_str(&text)
-        .map_err(|_| ModelsError::Failed("the model list is not JSON".into()))?;
-    Ok(model_entries(&parsed))
+    serde_json::from_str(&text).map_err(|_| (None, "the model list is not JSON".into()))
 }
 
 pub(super) fn fetch_usage_headers(
@@ -454,6 +520,9 @@ fn known_quota(page: &Value) -> Option<Quota> {
 pub fn quota_from_page(page: &Value) -> (Quota, Option<f64>) {
     if let Some(quota) = openai_account::quota(page) {
         return (quota, None);
+    }
+    if let Some(found) = litellm::key_info_quota(page) {
+        return found;
     }
     if let Some(quota) = known_quota(page) {
         return (quota, None);
@@ -732,6 +801,7 @@ fn model_entries(v: &Value) -> Vec<ModelInfo> {
                     id: id.to_owned(),
                     context_window: stated_window(m),
                     price: listing_price(m),
+                    underlying: None,
                 },
             ))
         })
@@ -750,6 +820,14 @@ fn transient(e: &ureq::Error) -> bool {
 
 fn retryable(status: u16) -> bool {
     matches!(status, 408 | 409 | 429) || status >= 500
+}
+
+fn response_cost(headers: &HeaderMap) -> Option<f64> {
+    headers
+        .get("x-litellm-response-cost")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|c| c.is_finite() && *c >= 0.0)
 }
 
 pub(super) fn quota_from(headers: &HeaderMap) -> Option<Quota> {
@@ -791,8 +869,23 @@ pub(super) fn quota_from(headers: &HeaderMap) -> Option<Quota> {
             .filter(|v| !v.is_empty())
     };
     let count = |name: &str| get(name).and_then(|v| v.parse::<u64>().ok());
+    let float = |name: &str| {
+        get(name)
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|n| n.is_finite() && *n >= 0.0)
+    };
     let first = |names: &[&str]| names.iter().find_map(|n| count(n));
     let reset = |names: &[&str]| names.iter().find_map(|n| get(n)).map(str::to_owned);
+    let (credits, percent) = match (
+        float("x-litellm-key-spend"),
+        float("x-litellm-key-max-budget").filter(|b| *b > 0.0),
+    ) {
+        (Some(spend), Some(cap)) => {
+            let left = (cap - spend).max(0.0);
+            (Some(left), Some((left / cap) * 100.0))
+        }
+        _ => (None, None),
+    };
     let quota = Quota {
         windows: Vec::new(),
         tokens: first(&[
@@ -800,28 +893,38 @@ pub(super) fn quota_from(headers: &HeaderMap) -> Option<Quota> {
             "anthropic-ratelimit-tokens-remaining",
             "anthropic-ratelimit-input-tokens-remaining",
             "x-ratelimit-remaining-token",
+            "llm_provider-x-ratelimit-remaining-tokens",
+            "llm_provider-anthropic-ratelimit-tokens-remaining",
         ]),
         tokens_limit: first(&[
             "x-ratelimit-limit-tokens",
             "anthropic-ratelimit-tokens-limit",
             "anthropic-ratelimit-input-tokens-limit",
+            "llm_provider-x-ratelimit-limit-tokens",
+            "llm_provider-anthropic-ratelimit-tokens-limit",
         ]),
         requests: first(&[
             "x-ratelimit-remaining-requests",
             "anthropic-ratelimit-requests-remaining",
+            "llm_provider-x-ratelimit-remaining-requests",
+            "llm_provider-anthropic-ratelimit-requests-remaining",
         ]),
         requests_limit: first(&[
             "x-ratelimit-limit-requests",
             "anthropic-ratelimit-requests-limit",
+            "llm_provider-x-ratelimit-limit-requests",
+            "llm_provider-anthropic-ratelimit-requests-limit",
         ]),
-        credits: None,
-        percent: None,
+        credits,
+        percent,
         reset: reset(&[
             "x-ratelimit-reset-tokens",
             "anthropic-ratelimit-tokens-reset",
             "anthropic-ratelimit-input-tokens-reset",
             "x-ratelimit-reset-requests",
             "anthropic-ratelimit-requests-reset",
+            "llm_provider-x-ratelimit-reset-tokens",
+            "llm_provider-x-ratelimit-reset-requests",
         ]),
     };
     (!quota.is_empty()).then_some(quota)
@@ -1194,6 +1297,7 @@ mod tests {
             cache_affinity: false,
             auth: Auth::ApiKey,
             oauth: None,
+            litellm: None,
         };
         assert_eq!(
             listing_url(&config),
@@ -1278,5 +1382,41 @@ mod tests {
         assert_eq!(backoff(1, None), Duration::from_secs(1));
         assert_eq!(backoff(3, None), Duration::from_secs(4));
         assert_eq!(backoff(1, Some(120)), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn litellm_headers_and_key_info_report_budget_and_provider_limits() {
+        let mut h = HeaderMap::new();
+        h.insert("x-litellm-key-spend", "20.5".parse().unwrap());
+        h.insert("x-litellm-key-max-budget", "100".parse().unwrap());
+        h.insert(
+            "llm_provider-x-ratelimit-remaining-tokens",
+            "50000".parse().unwrap(),
+        );
+        h.insert(
+            "llm_provider-x-ratelimit-limit-tokens",
+            "100000".parse().unwrap(),
+        );
+        h.insert("x-litellm-response-cost", "0.0042".parse().unwrap());
+        let q = quota_from(&h).unwrap();
+        assert_eq!(q.credits, Some(79.5));
+        assert_eq!(q.percent, Some(79.5));
+        assert_eq!(q.tokens, Some(50_000));
+        assert_eq!(q.tokens_limit, Some(100_000));
+        assert_eq!(response_cost(&h), Some(0.0042));
+
+        let page = json!({
+            "key": "sk-1",
+            "info": {
+                "spend": 12.5,
+                "max_budget": 50.0,
+                "budget_reset_at": "2026-12-01T00:00:00Z"
+            }
+        });
+        let (q, spent) = quota_from_page(&page);
+        assert_eq!(q.credits, Some(37.5));
+        assert_eq!(q.percent, Some(75.0));
+        assert_eq!(q.reset.as_deref(), Some("2026-12-01T00:00:00Z"));
+        assert_eq!(spent, Some(12.5));
     }
 }

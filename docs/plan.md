@@ -5727,6 +5727,46 @@ and inherits when absent. Discovery, precedence, the policy read, user-facing no
 source path and content hash are unchanged: the model may see a chosen label while the person and
 the log keep the real one.
 
+**D253.** LiteLLM Proxy is a built-in `litellm` preset and an opt-in `[providers.<name>.litellm]`
+(or `litellm = true`) gateway mode across all three HTTP wire formats (`openai`, `anthropic`,
+`openai-responses`). The `litellm` preset supplies `api = "openai"`, `api-key-env =
+"LITELLM_API_KEY"`, `cache-affinity = true`, and LiteLLM gateway behavior while requiring an
+explicit `base-url` (no localhost fallback).
+
+- **Session and request identification.** Every LiteLLM model request sends a unique
+  `x-request-id`, `x-litellm-spend-logs-metadata` carrying client, version, provider, session id
+  and configured custom metadata, and `x-litellm-include-cost-in-streaming-usage: true` (when
+  `include-cost` is on). With cache affinity enabled, it sends `x-litellm-session-id` and
+  `x-saddle-session-id` (for vendor-header detection when the session id matches LiteLLM's format)
+  alongside the D100 `session-id` and `x-client-request-id` headers, so LiteLLM Router
+  `session_affinity`, Kubernetes `kubernetes_pod_discovery` cache-aware routing, multi-cluster
+  forwarding and SpendLogs session grouping all share one stable conversation key. `x-litellm-trace-id`
+  is left unset by default so it never overrides `metadata.session_id` across two-tier proxies or
+  collapses distinct per-call traces; explicit user `headers` always win. Optional config fields
+  emit `x-litellm-tags`, `x-litellm-end-user-id`, `x-litellm-enable-message-redaction`,
+  `x-litellm-timeout`, `x-litellm-stream-timeout`, `x-litellm-keepalive-seconds`,
+  `x-litellm-num-retries` and `x-litellm-priority`.
+- **Model-family prompt caching.** Under `prompt-caching = "auto"` (the default), Saddle resolves
+  the underlying provider family from `/v1/model/info` (`litellm_params.model` /
+  `model_info.litellm_provider`) or the model name: OpenAI-family models send `prompt_cache_key`
+  (and `prompt_cache_retention: "24h"` for `cache-retention = "long"`), Anthropic/Bedrock Claude
+  models place block-level `cache_control` breakpoints on the system prompt, last tool and trailing
+  turn (with `ttl: "1h"` for `cache-retention = "long"`) while omitting OpenAI-only body fields,
+  and Gemini models omit `cache_control` so Google's free implicit caching stays active without
+  triggering explicit `cachedContents` storage billing. `prompt-caching = "explicit"` forces
+  `cache_control` breakpoints and `"off"` omits body cache markers. On `api = "anthropic"`, Saddle
+  normalizes a trailing `/v1` on `base-url` when calling `/v1/messages` and sends
+  `anthropic-version: 2023-06-01` unless overridden.
+- **Discovery, usage, cost and diagnostics.** Model listing queries `/v1/model/info` and merges its
+  `max_input_tokens`, per-token pricing (including cache read/write rates) and underlying provider
+  metadata into `/v1/models`, falling back cleanly when `/v1/model/info` is restricted. `usage-url`
+  defaults to `{root}/key/info` (set `usage-url = ""` to opt out) and parses LiteLLM's key budget
+  spend, cap and reset time alongside `x-litellm-key-spend`, `x-litellm-key-max-budget` and
+  `llm_provider-x-ratelimit-*` response headers. Streaming `usage.cost` and `x-litellm-response-cost`
+  provide exact request cost when `[providers.<name>.pricing]` is unset, OpenAI chat usage splits
+  LiteLLM's `cache_creation_input_tokens` / `cache_creation_tokens` out of `prompt_tokens`, and
+  non-2xx responses carrying `x-litellm-call-id` include that call id in the error message.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |
