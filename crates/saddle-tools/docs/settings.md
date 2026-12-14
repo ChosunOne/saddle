@@ -400,9 +400,11 @@ a path; a profile that sets both `read-workspace = false` and `write-workspace =
 private launch directory instead. It has no writable files or directories beyond those claims, and
 the system `/dev/null` device can be opened read-write (D191). Workflows that update local refs or files are not supported.
 The entry point and helpers can be user-installed native binaries: ELF on Linux, Mach-O on macOS
-(D188, D251). Whitelist only files and directories whose contents and updates you trust; paths
-overlapping agent write access and scripts are refused. Write real paths for all profile paths (for
-example `/usr/bin/cat` instead of `/bin/cat` where `/bin` is a symlink). Named launches require
+(D188, D251). Symlinked `executable` and `helpers` paths (such as Homebrew `/opt/homebrew/bin/*`)
+are resolved once per session on enrollment, checking both the link and its target against
+protected and agent-writable paths before the no-follow launch (D254). Whitelist only files and
+directories whose contents and updates you trust; paths overlapping agent write access and scripts
+are refused. Named launches require
 Linux with Landlock ABI 6 or macOS with Seatbelt; the initial-executable-only mode also requires
 seccomp user notification and is Linux-only.
 

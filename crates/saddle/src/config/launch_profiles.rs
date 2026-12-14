@@ -382,47 +382,40 @@ fn check_path(written: &str, protected: &[PathBuf]) -> Result<PathBuf> {
 #[derive(Clone, Default)]
 pub struct Baselines {
     digests: BTreeMap<PathBuf, Result<[u8; 32], String>>,
-    claude_targets: BTreeMap<PathBuf, Result<PathBuf, String>>,
+    targets: BTreeMap<PathBuf, Result<PathBuf, String>>,
 }
 
 impl Baselines {
     pub fn enroll(&mut self, profiles: &BTreeMap<String, Resolved>) {
-        for (name, profile) in profiles {
-            let executable = if name == CLAUDE_CODE {
+        for profile in profiles.values() {
+            for configured in [&profile.executable].into_iter().chain(&profile.helpers) {
                 let target = self
-                    .claude_targets
-                    .entry(profile.executable.clone())
-                    .or_insert_with(|| {
-                        canonicalize(&profile.executable).map_err(|error| error.to_string())
-                    });
+                    .targets
+                    .entry(configured.clone())
+                    .or_insert_with(|| canonicalize(configured).map_err(|error| error.to_string()));
                 let Ok(target) = target else {
                     continue;
                 };
-                target
-            } else {
-                &profile.executable
-            };
-            if !profile.verify_sha256 {
-                continue;
-            }
-            for path in [executable].into_iter().chain(&profile.helpers) {
-                self.digests
-                    .entry(path.clone())
-                    .or_insert_with(|| launch_digest(path).map_err(|error| error.to_string()));
+                if profile.verify_sha256 {
+                    self.digests.entry(target.clone()).or_insert_with(|| {
+                        launch_digest(target).map_err(|error| error.to_string())
+                    });
+                }
             }
         }
     }
 
-    pub fn claude_target(&self, configured: &Path) -> Result<&Path> {
-        match self.claude_targets.get(configured) {
+    pub fn target(&self, configured: &Path) -> Result<&Path, String> {
+        match self.targets.get(configured) {
             Some(Ok(target)) => Ok(target),
-            Some(Err(why)) => bail!(
-                "cannot resolve claude code executable {}: {why}; restart Saddle after checking the path",
+            Some(Err(why)) => Err(format!(
+                "cannot resolve launch binary {}: {why}; restart Saddle after checking the path",
                 configured.display()
-            ),
-            None => bail!(
-                "claude code executable was not resolved; restart Saddle after checking the path"
-            ),
+            )),
+            None => Err(format!(
+                "launch binary {} was not resolved; restart Saddle after checking the path",
+                configured.display()
+            )),
         }
     }
 
@@ -583,7 +576,7 @@ mod tests {
         let profiles = || resolve(toml::from_str(&base).unwrap(), Default::default(), &[]).unwrap();
         let mut baselines = Baselines::default();
         baselines.enroll(&profiles());
-        let first_target = baselines.claude_target(&alias).unwrap().to_owned();
+        let first_target = baselines.target(&alias).unwrap().to_owned();
         assert_eq!(first_target, fs::canonicalize(first).unwrap());
         let original = baselines
             .expected(&profiles()["claude-code"], &first_target)
@@ -592,7 +585,7 @@ mod tests {
         fs::remove_file(&alias).unwrap();
         symlink("v2", &alias).unwrap();
         baselines.enroll(&profiles());
-        assert_eq!(baselines.claude_target(&alias).unwrap(), first_target);
+        assert_eq!(baselines.target(&alias).unwrap(), first_target);
         assert_eq!(
             baselines
                 .expected(&profiles()["claude-code"], &first_target)
@@ -601,7 +594,7 @@ mod tests {
         );
         let mut restarted = Baselines::default();
         restarted.enroll(&profiles());
-        let target = restarted.claude_target(&alias).unwrap();
+        let target = restarted.target(&alias).unwrap();
         assert_eq!(target, fs::canonicalize(second).unwrap());
         assert_ne!(
             restarted

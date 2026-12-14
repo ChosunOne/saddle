@@ -311,6 +311,40 @@ pub fn execute(
 
 pub const CLAUDE_PROFILE: &str = "claude-code";
 
+fn check_launch_target(
+    alias: &Path,
+    target: &Path,
+    protected: &[PathBuf],
+    agent_write: &[PathBuf],
+) -> Result<(), String> {
+    let alias_parent = alias
+        .parent()
+        .ok_or_else(|| {
+            format!(
+                "launch executable has no parent directory: {}",
+                alias.display()
+            )
+        })
+        .and_then(|parent| resolve_missing(parent).map_err(|error| format!("{error:#}")))?;
+    let file_name = alias
+        .file_name()
+        .ok_or_else(|| format!("launch executable has no file name: {}", alias.display()))?;
+    let resolved_alias = alias_parent.join(file_name);
+    for candidate in [alias, resolved_alias.as_path(), target] {
+        if protected
+            .iter()
+            .chain(agent_write)
+            .any(|claim| candidate.starts_with(claim) || claim.starts_with(candidate))
+        {
+            return Err(format!(
+                "launch executable path overlaps protected or agent-writable paths: {}",
+                candidate.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn claude_launch(session: &mut Session, argv: &[String], cwd: &Path) -> Result<Child> {
     let request = Request::RunBinary {
         profile: CLAUDE_PROFILE,
@@ -341,7 +375,8 @@ pub fn claude_launch(session: &mut Session, argv: &[String], cwd: &Path) -> Resu
     };
     let target = session
         .launch_baselines
-        .claude_target(&profile.executable)?;
+        .target(&profile.executable)
+        .map_err(|why| anyhow!(why))?;
     let executable_sha256 = session
         .launch_baselines
         .expected(profile, target)
@@ -374,29 +409,8 @@ pub fn claude_launch(session: &mut Session, argv: &[String], cwd: &Path) -> Resu
             )
             .collect(),
     )?;
-    let alias = &profile.executable;
-    let alias_parent = resolve_missing(
-        alias
-            .parent()
-            .context("claude code executable has no parent directory")?,
-    )?;
-    let resolved_alias = alias_parent.join(
-        alias
-            .file_name()
-            .context("claude code executable has no file name")?,
-    );
-    for candidate in [alias.as_path(), resolved_alias.as_path(), target] {
-        if protected
-            .iter()
-            .chain(&agent_write)
-            .any(|claim| candidate.starts_with(claim) || claim.starts_with(candidate))
-        {
-            bail!(
-                "claude code executable path overlaps protected or agent-writable paths: {}",
-                candidate.display()
-            );
-        }
-    }
+    check_launch_target(&profile.executable, target, &protected, &agent_write)
+        .map_err(|why| anyhow!(why))?;
     let mut environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
     if let Some(home) = session.host_env.iter().find(|(key, _)| key == "HOME") {
         environment.push(home.clone());
@@ -452,7 +466,11 @@ pub fn named_spec(
     {
         return Ok(Err(format!("denied: {why}")));
     }
-    let Some(program) = profile.executable.to_str() else {
+    let target = match session.launch_baselines.target(&profile.executable) {
+        Ok(target) => target,
+        Err(why) => return Ok(Err(why)),
+    };
+    let Some(program) = target.to_str() else {
         return Ok(Err("launch executable path is not UTF-8".into()));
     };
     if program
@@ -488,12 +506,15 @@ pub fn named_spec(
                 .collect(),
         )?);
     }
+    if let Err(why) = check_launch_target(&profile.executable, target, &protected, &agent_write) {
+        return Ok(Err(why));
+    }
     let dir = Builder::new()
         .prefix("launch-")
         .tempdir_in(&session.setup.paths.state)
         .context("creating private named-launch directory")?;
     let expected = |path: &Path| session.launch_baselines.expected(profile, path);
-    let executable_sha256 = match expected(&profile.executable) {
+    let executable_sha256 = match expected(target) {
         Ok(digest) => digest,
         Err(why) => return Ok(Err(why)),
     };
@@ -501,7 +522,11 @@ pub fn named_spec(
         match profile
             .helpers
             .iter()
-            .map(|path| Ok((path.clone(), expected(path)?)))
+            .map(|path| {
+                let resolved = session.launch_baselines.target(path)?;
+                check_launch_target(path, resolved, &protected, &agent_write)?;
+                Ok((resolved.to_path_buf(), expected(resolved)?))
+            })
             .collect::<Result<Vec<_>, String>>()
         {
             Ok(helpers) => helpers,
@@ -516,10 +541,10 @@ pub fn named_spec(
         String::new()
     } else {
         join_paths(
-            [&profile.executable]
+            [target]
                 .into_iter()
-                .chain(helpers.iter().map(|(path, _)| path))
-                .filter_map(|p| p.parent()),
+                .chain(helpers.iter().map(|(path, _)| path.as_path()))
+                .filter_map(Path::parent),
         )
         .context("building helper lookup path")?
         .into_string()
