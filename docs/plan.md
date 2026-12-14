@@ -5791,6 +5791,20 @@ and copies it as before. Clicks outside the active surface, on a covered popup (
 while a modal dialog owns the surface never click through to transcript links underneath. This stays
 a person's own UI action and grants no tool authority (D86).
 
+**D256.** The `saddle manage` switcher marks every session with a colored `●` at the left instead
+of the old `!`/blank attention flag and the trailing phase word. The circle takes the theme's
+`success` colour for a running turn, `accent` for finished, `warning` for starting, waiting,
+stopping, interrupted, `error` for a failed turn or session, and `muted` for idle or stopped. The
+selected row keeps its `>` and the theme's selection colours, and the selected session's phase is
+still named in the preview title; removing the word from every row leaves names the room that the
+phase used to take. The attention count and inbox continue to use the same phase set.
+
+**D257.** The switcher draws the whole overview with the configured theme rather than terminal
+defaults: the header, borders, session names, group headings, metadata, hints, status line, command
+line and workspace browser use the theme's `accent`, `border`, `borderAccent`, `text`, `muted`,
+`mdHeading`, `selectedBg`/`selectionFg` and `error` roles. The status circle keeps its phase colour
+on the selected row. This is presentation only and changes no manager authority or session state.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

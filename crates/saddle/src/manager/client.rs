@@ -19,7 +19,7 @@ use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
@@ -120,6 +120,56 @@ fn needs_attention(phase: &Phase) -> bool {
             | Phase::Interrupted
             | Phase::Failed
     )
+}
+
+const STATUS_ICON: &str = "●";
+
+fn style_text(theme: &Theme) -> Style {
+    Style::new().fg(theme.text)
+}
+
+fn style_muted(theme: &Theme) -> Style {
+    Style::new().fg(theme.muted)
+}
+
+fn style_title(theme: &Theme) -> Style {
+    Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+}
+
+fn style_border(theme: &Theme) -> Style {
+    Style::new().fg(theme.border)
+}
+
+fn style_selected(theme: &Theme) -> Style {
+    Style::new().fg(theme.selection_fg).bg(theme.selected_bg)
+}
+
+fn status_color(theme: &Theme, phase: &Phase) -> Color {
+    match phase {
+        Phase::Running => theme.success,
+        Phase::Finished => theme.accent,
+        Phase::Starting
+        | Phase::Waiting
+        | Phase::TurnInterrupted
+        | Phase::Stopping
+        | Phase::Interrupted => theme.warning,
+        Phase::TurnFailed | Phase::Failed => theme.error,
+        Phase::Idle | Phase::Stopped => theme.muted,
+    }
+}
+
+fn session_line(row: &Row, selected: bool, theme: &Theme) -> Line<'static> {
+    let pointer = if selected { ">" } else { " " };
+    let base = if selected {
+        style_selected(theme)
+    } else {
+        style_text(theme)
+    };
+    Line::from(vec![
+        Span::styled(format!("{pointer} "), base),
+        Span::styled(STATUS_ICON, base.fg(status_color(theme, &row.phase))),
+        Span::styled(format!(" {}", safe_inline(&row.spec.name)), base),
+    ])
 }
 
 fn phase_label(phase: &Phase) -> &'static str {
@@ -637,11 +687,16 @@ impl Switcher {
             .filter(|row| needs_attention(&row.phase))
             .count();
         frame.render_widget(
-            Paragraph::new(format!(
-                "Saddle sessions   •   {} session(s)   •   {count} need attention",
-                self.rows.len()
-            ))
-            .style(Style::default().add_modifier(Modifier::BOLD)),
+            Paragraph::new(Line::from(vec![
+                Span::styled("Saddle sessions", style_title(&self.theme)),
+                Span::styled(
+                    format!(
+                        "   •   {} session(s)   •   {count} need attention",
+                        self.rows.len()
+                    ),
+                    style_muted(&self.theme),
+                ),
+            ])),
             header,
         );
 
@@ -649,7 +704,7 @@ impl Switcher {
         let [sessions, body] =
             Layout::horizontal([Constraint::Length(sidebar), Constraint::Min(1)]).areas(main);
         if let Some(browser) = &self.browser {
-            browser.draw(frame, main);
+            browser.draw(frame, main, &self.theme);
         } else {
             self.draw_sessions(frame, sessions);
             self.draw_body(frame, body);
@@ -675,32 +730,49 @@ impl Switcher {
                     safe_inline(&workspace.to_string_lossy())
                 ),
             };
-            let widget = Paragraph::new(vec![Line::from(hint), command.line(input.width)]);
+            let widget = Paragraph::new(vec![
+                Line::styled(hint, style_muted(&self.theme)),
+                command.line(input.width, &self.theme),
+            ]);
             frame.render_widget(widget, input);
         } else if let Some((_, name)) = &self.delete {
             frame.render_widget(
                 Paragraph::new(vec![
-                    Line::raw(format!("Remove managed session {name}?")),
-                    Line::raw("y confirms · Esc cancels · saved transcripts are kept"),
+                    Line::styled(
+                        format!("Remove managed session {name}?"),
+                        style_text(&self.theme),
+                    ),
+                    Line::styled(
+                        "y confirms · Esc cancels · saved transcripts are kept",
+                        style_muted(&self.theme),
+                    ),
                 ]),
                 input,
             );
         } else if self.browser.is_some() {
             frame.render_widget(
-                Paragraph::new("↑↓ select · → descend · ← or Backspace parent · Enter use selected directory\nEnter on .. goes to parent · Home select current · p type path · Esc cancel"),
+                Paragraph::new("↑↓ select · → descend · ← or Backspace parent · Enter use selected directory\nEnter on .. goes to parent · Home select current · p type path · Esc cancel")
+                    .style(style_muted(&self.theme)),
                 input,
             );
         } else {
             let hints = "↑↓ switch · Enter open · t transcripts · r rename · g group · d delete · i inbox\nn start · / cmd · q quit · PgUp/PgDn scroll · Home/End jump · Ctrl+] detach";
-            frame.render_widget(Paragraph::new(hints), input);
+            frame.render_widget(Paragraph::new(hints).style(style_muted(&self.theme)), input);
         }
         let text = match (&self.connection_error, self.status.is_empty()) {
             (Some(error), true) => format!("Daemon: {error}"),
             (Some(error), false) => format!("{}\nDaemon: {error}", self.status),
             (None, _) => self.status.clone(),
         };
+        let status_style = if self.connection_error.is_some() {
+            Style::new().fg(self.theme.error)
+        } else {
+            style_muted(&self.theme)
+        };
         frame.render_widget(
-            Paragraph::new(safe_text(&text)).wrap(Wrap { trim: false }),
+            Paragraph::new(safe_text(&text))
+                .wrap(Wrap { trim: false })
+                .style(status_style),
             status,
         );
     }
@@ -711,7 +783,9 @@ impl Switcher {
         } else {
             "Sessions"
         };
-        let block = Block::bordered().title(title);
+        let block = Block::bordered()
+            .title(Span::styled(title, style_title(&self.theme)))
+            .border_style(Style::new().fg(self.theme.border_accent));
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let entries = self.sidebar_entries();
@@ -721,7 +795,12 @@ impl Switcher {
             } else {
                 "No sessions; press n to start"
             };
-            frame.render_widget(Paragraph::new(empty).wrap(Wrap { trim: false }), inner);
+            frame.render_widget(
+                Paragraph::new(empty)
+                    .wrap(Wrap { trim: false })
+                    .style(style_muted(&self.theme)),
+                inner,
+            );
             return;
         }
         let height = usize::from(inner.height);
@@ -737,35 +816,16 @@ impl Switcher {
             .enumerate()
             .skip(start)
             .take(height)
-            .map(|(index, entry)| {
-                let row = match entry {
-                    SidebarEntry::Heading(group) => {
-                        return Line::styled(
-                            safe_inline(group.unwrap_or("Ungrouped")),
-                            Style::default().add_modifier(Modifier::BOLD),
-                        );
-                    }
-                    SidebarEntry::Session(row) => row,
-                };
-                let selected = selected == Some(index);
-                let pointer = if selected {
-                    ">"
-                } else if needs_attention(&row.phase) {
-                    "!"
-                } else {
-                    " "
-                };
-                let row = format!(
-                    "{pointer} {} · {}",
-                    safe_inline(&row.spec.name),
-                    phase_label(&row.phase),
-                );
-                let style = if selected {
-                    Style::default().add_modifier(Modifier::REVERSED)
-                } else {
-                    Style::default()
-                };
-                Line::styled(row, style)
+            .map(|(index, entry)| match entry {
+                SidebarEntry::Heading(group) => Line::styled(
+                    safe_inline(group.unwrap_or("Ungrouped")),
+                    Style::new()
+                        .fg(self.theme.md_heading)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                SidebarEntry::Session(row) => {
+                    session_line(row, selected == Some(index), &self.theme)
+                }
             })
             .collect();
         frame.render_widget(Paragraph::new(lines), inner);
@@ -787,7 +847,9 @@ impl Switcher {
                 )
             },
         );
-        let block = Block::bordered().title(title);
+        let block = Block::bordered()
+            .title(Span::styled(title, style_title(&self.theme)))
+            .border_style(style_border(&self.theme));
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let [metadata, body] = Layout::vertical([
@@ -807,7 +869,10 @@ impl Switcher {
                 safe_inline(&row.id),
                 safe_inline(&row.spec.workspace.to_string_lossy())
             );
-            frame.render_widget(Paragraph::new(meta), metadata);
+            frame.render_widget(
+                Paragraph::new(meta).style(style_muted(&self.theme)),
+                metadata,
+            );
         }
         let height = usize::from(body.height);
         let width = usize::from(body.width);
@@ -831,7 +896,7 @@ impl Switcher {
             } else {
                 "Select a session, or press n to start one."
             };
-            frame.render_widget(Paragraph::new(empty), body);
+            frame.render_widget(Paragraph::new(empty).style(style_muted(&self.theme)), body);
         }
     }
 }
@@ -916,12 +981,14 @@ impl WorkspaceBrowser {
         Ok(())
     }
 
-    fn draw(&self, frame: &mut Frame<'_>, area: Rect) {
+    fn draw(&self, frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
         let title = format!(
             "Workspace · {}",
             safe_inline(&self.directory.to_string_lossy())
         );
-        let block = Block::bordered().title(title);
+        let block = Block::bordered()
+            .title(Span::styled(title, style_title(theme)))
+            .border_style(style_border(theme));
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let height = usize::from(inner.height);
@@ -949,12 +1016,9 @@ impl WorkspaceBrowser {
                     )
                 };
                 if at == self.selected {
-                    Line::styled(
-                        format!("> {label}"),
-                        Style::default().add_modifier(Modifier::REVERSED),
-                    )
+                    Line::styled(format!("> {label}"), style_selected(theme))
                 } else {
-                    Line::from(format!("  {label}"))
+                    Line::styled(format!("  {label}"), style_text(theme))
                 }
             })
             .collect();
@@ -1079,7 +1143,7 @@ impl CommandLine {
         }
     }
 
-    fn line(&self, width: u16) -> Line<'static> {
+    fn line(&self, width: u16, theme: &Theme) -> Line<'static> {
         let width = usize::from(width.saturating_sub(2));
         let mut before: String = self.text[..self.cursor].iter().copied().collect();
         let mut before_width = before.width();
@@ -1102,13 +1166,10 @@ impl CommandLine {
             .copied()
             .collect();
         Line::from(vec![
-            Span::styled("› ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(before),
-            Span::styled(
-                cursor.to_string(),
-                Style::default().add_modifier(Modifier::REVERSED),
-            ),
-            Span::raw(after),
+            Span::styled("› ", style_title(theme)),
+            Span::styled(before, style_text(theme)),
+            Span::styled(cursor.to_string(), style_selected(theme)),
+            Span::styled(after, style_text(theme)),
         ])
     }
 }
@@ -1130,9 +1191,11 @@ fn safe_text(text: &str) -> String {
 mod tests {
     use super::{
         CommandLine, Editor, Intent, Phase, Request, Row, SidebarEntry, Spec, Switcher,
-        WorkspaceBrowser, resolve_workspace,
+        WorkspaceBrowser, resolve_workspace, session_line, status_color,
     };
+    use crate::tui::theme::Theme;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    use ratatui::style::Color;
     use std::fs::{create_dir, write};
     use tempfile::tempdir;
 
@@ -1152,6 +1215,58 @@ mod tests {
 
     fn press(switcher: &mut Switcher, code: KeyCode) -> Intent {
         switcher.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn session_rows_use_a_colored_status_circle_instead_of_the_phase_word() {
+        let theme = Theme {
+            text: Color::Rgb(1, 2, 3),
+            success: Color::Rgb(4, 5, 6),
+            selection_fg: Color::Rgb(7, 8, 9),
+            selected_bg: Color::Rgb(10, 11, 12),
+            ..Theme::default()
+        };
+        let running = row("a", None, "/a", "api", Phase::Running);
+
+        let line = session_line(&running, false, &theme);
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(text, "  ● api");
+        assert!(!text.contains("running"));
+        assert_eq!(line.spans[0].style.fg, Some(theme.text));
+        assert_eq!(line.spans[1].style.fg, Some(theme.success));
+
+        let selected = session_line(&running, true, &theme);
+        let text: String = selected
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(text, "> ● api");
+        assert!(
+            selected
+                .spans
+                .iter()
+                .all(|span| span.style.bg == Some(theme.selected_bg))
+        );
+        assert_eq!(selected.spans[1].style.fg, Some(theme.success));
+        assert_eq!(selected.spans[2].style.fg, Some(theme.selection_fg));
+    }
+
+    #[test]
+    fn status_circle_colors_follow_the_phase() {
+        let theme = Theme::default();
+        assert_eq!(status_color(&theme, &Phase::Running), theme.success);
+        assert_eq!(status_color(&theme, &Phase::Finished), theme.accent);
+        assert_eq!(status_color(&theme, &Phase::Waiting), theme.warning);
+        assert_eq!(status_color(&theme, &Phase::Starting), theme.warning);
+        assert_eq!(status_color(&theme, &Phase::TurnFailed), theme.error);
+        assert_eq!(status_color(&theme, &Phase::Failed), theme.error);
+        assert_eq!(status_color(&theme, &Phase::Idle), theme.muted);
+        assert_eq!(status_color(&theme, &Phase::Stopped), theme.muted);
     }
 
     #[test]
