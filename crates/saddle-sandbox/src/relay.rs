@@ -10,6 +10,7 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::thread;
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 use saddle_cap::sandbox::NetBridge;
