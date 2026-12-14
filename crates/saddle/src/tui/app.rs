@@ -204,11 +204,34 @@ impl Selection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub line: usize,
+    pub start: u16,
+    pub end: u16,
+    pub url: Arc<str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Seen {
     pub area: Rect,
     pub top: usize,
     pub lines: CopyLines,
     pub pictures: Vec<Source>,
+    pub links: Vec<Link>,
+}
+
+impl Seen {
+    pub fn link_at(&self, column: u16, row: u16) -> Option<&str> {
+        if !self.area.contains(Position::new(column, row)) {
+            return None;
+        }
+        let line = self.top + usize::from(row - self.area.y);
+        let col = column - self.area.x;
+        self.links
+            .iter()
+            .find(|link| link.line == line && col >= link.start && col < link.end)
+            .map(|link| link.url.as_ref())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1598,12 +1621,26 @@ impl App {
                 self.selection = Some(sel);
                 if sel.is_empty() {
                     self.selection = None;
-                    return on_link.then(|| {
-                        self.login
+                    if on_link {
+                        return self
+                            .login
                             .as_ref()
                             .and_then(|login| login.link())
-                            .map(Action::OpenUrl)
-                    })?;
+                            .map(Action::OpenUrl);
+                    }
+                    if self.cell_at(&ev) != Some(sel.anchor) {
+                        return None;
+                    }
+                    let pos = Position::new(ev.column, ev.row);
+                    if self.dialog_seen.is_none()
+                        && self.covered.iter().any(|rect| rect.contains(pos))
+                    {
+                        return None;
+                    }
+                    return self
+                        .surface()
+                        .and_then(|seen| seen.link_at(ev.column, ev.row))
+                        .map(|url| Action::OpenUrl(url.to_owned()));
                 }
                 self.selected_text()
                     .map(|text| Action::Copy(text, "the selection"))
@@ -3495,6 +3532,7 @@ mod tests {
                     tex: "x^2".into(),
                 },
             ],
+            links: Vec::new(),
         });
         a
     }
@@ -3531,6 +3569,7 @@ mod tests {
                 typst: false,
                 tex: "x^2".into(),
             }],
+            links: Vec::new(),
         });
         a.selection = Some(Selection {
             anchor: Cell { line: 0, ch: 0 },
@@ -3736,6 +3775,7 @@ mod tests {
             top: 0,
             lines: vec!["› hello world".into(), "  second line".into()].into(),
             pictures: Vec::new(),
+            links: Vec::new(),
         });
         let ev = |kind, column, row| MouseEvent {
             kind,
@@ -3774,6 +3814,7 @@ mod tests {
             top: 0,
             lines: vec!["one two three".into()].into(),
             pictures: Vec::new(),
+            links: Vec::new(),
         });
         let ev = |kind, column, row| MouseEvent {
             kind,
@@ -3794,6 +3835,7 @@ mod tests {
             top: 0,
             lines: vec!["some text".into()].into(),
             pictures: Vec::new(),
+            links: Vec::new(),
         });
         let ev = |kind| MouseEvent {
             kind,
@@ -3821,6 +3863,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .into(),
             pictures: Vec::new(),
+            links: Vec::new(),
         });
         let ev = |kind, column, row| MouseEvent {
             kind,
@@ -3861,6 +3904,7 @@ mod tests {
             top: 0,
             lines: vec!["some text".into()].into(),
             pictures: Vec::new(),
+            links: Vec::new(),
         });
         a.resume = Some(SessionPicker::new(Vec::new()));
         let ev = |kind| MouseEvent {
@@ -3981,5 +4025,84 @@ mod tests {
         a.start("human prompt".into());
         assert_eq!(a.agent(AgentEvent::BackgroundReady), None);
         assert_eq!(a.entries.last(), Some(&Entry::User("human prompt".into())));
+    }
+
+    #[test]
+    fn clicking_a_transcript_link_opens_it_while_a_drag_still_copies() {
+        let mut a = app();
+        a.seen = Some(Seen {
+            area: Rect::new(0, 0, 40, 4),
+            top: 2,
+            lines: vec![
+                "before".into(),
+                "before".into(),
+                "see docs here".into(),
+                "other line".into(),
+            ]
+            .into(),
+            pictures: Vec::new(),
+            links: vec![Link {
+                line: 2,
+                start: 4,
+                end: 8,
+                url: "https://example.com/docs".into(),
+            }],
+        });
+        let ev = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            a.mouse(ev(MouseEventKind::Down(MouseButton::Left), 5, 0)),
+            None
+        );
+        assert_eq!(
+            a.mouse(ev(MouseEventKind::Up(MouseButton::Left), 5, 0)),
+            Some(Action::OpenUrl("https://example.com/docs".into()))
+        );
+        assert_eq!(
+            a.mouse(ev(MouseEventKind::Down(MouseButton::Left), 8, 0)),
+            None
+        );
+        assert_eq!(
+            a.mouse(ev(MouseEventKind::Up(MouseButton::Left), 8, 0)),
+            None,
+            "end column is exclusive"
+        );
+        a.mouse(ev(MouseEventKind::Down(MouseButton::Left), 4, 0));
+        a.mouse(ev(MouseEventKind::Drag(MouseButton::Left), 8, 0));
+        assert_eq!(
+            a.mouse(ev(MouseEventKind::Up(MouseButton::Left), 8, 0)),
+            Some(Action::Copy("docs".into(), "the selection"))
+        );
+        a.mouse(ev(MouseEventKind::Down(MouseButton::Left), 5, 6));
+        assert_eq!(
+            a.mouse(ev(MouseEventKind::Up(MouseButton::Left), 5, 6)),
+            None,
+            "a click below the transcript area must not hit a transcript link"
+        );
+        a.covered.push(Rect::new(0, 0, 10, 2));
+        a.mouse(ev(MouseEventKind::Down(MouseButton::Left), 5, 0));
+        assert_eq!(
+            a.mouse(ev(MouseEventKind::Up(MouseButton::Left), 5, 0)),
+            None,
+            "a popup covering the link blocks the click"
+        );
+        a.covered.clear();
+        a.dialog_seen = Some(Seen {
+            area: Rect::new(0, 0, 40, 4),
+            top: 0,
+            lines: vec!["dialog text".into()].into(),
+            pictures: Vec::new(),
+            links: Vec::new(),
+        });
+        a.mouse(ev(MouseEventKind::Down(MouseButton::Left), 5, 0));
+        assert_eq!(
+            a.mouse(ev(MouseEventKind::Up(MouseButton::Left), 5, 0)),
+            None,
+            "an open dialog does not click through to a transcript link underneath"
+        );
     }
 }
