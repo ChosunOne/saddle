@@ -30,7 +30,7 @@ use saddle_wit::saddle::host::fs_list::Page as DirectoryPage;
 use saddle_wit::saddle::host::fs_read::{Failure, Path};
 use saddle_wit::saddle::host::fs_read_range::Chunk;
 use saddle_wit::saddle::host::fs_write::Change;
-use saddle_wit::saddle::host::run_binary::{Launch, Reply as LaunchReply};
+use saddle_wit::saddle::host::run_binary::{Launch, Reply as LaunchReply, Task as LaunchTask};
 use saddle_wit::saddle::host::tool_result::ImageInfo;
 use saddle_wit::saddle::widgets::types::Panel;
 use saddle_wit::veto::exports::saddle::plugin::veto::{Decision as VetoDecision, PendingToolCall};
@@ -145,6 +145,13 @@ enum Event {
         allow_children: bool,
         deadline: Instant,
         answer: SyncSender<HostReply<LaunchReply, String>>,
+    },
+    StartLaunch {
+        who: Principal,
+        request: Launch,
+        allow_children: bool,
+        wake: bool,
+        answer: SyncSender<HostReply<LaunchTask, String>>,
     },
     Diff {
         who: Principal,
@@ -387,6 +394,23 @@ impl HostServices for Host {
                 request,
                 allow_children,
                 deadline,
+                answer,
+            }
+        })
+    }
+    fn start_run_binary(
+        &mut self,
+        call: &Invocation,
+        request: Launch,
+        allow_children: bool,
+        wake: bool,
+    ) -> Result<Result<LaunchTask, String>> {
+        self.request_event(call, "named launch request timed out", |answer| {
+            Event::StartLaunch {
+                who: call.principal().clone(),
+                request,
+                allow_children,
+                wake,
                 answer,
             }
         })
@@ -948,6 +972,23 @@ fn execute_inner(
                     )
                 } else {
                     session.audit.event(Kind::Decision, Some(&who), Some(Scope::RunBinary), Some(false), json!({"call_id":call,"operation":"run-binary","profile":request.profile}), "named launch is refused outside invocation")
+                        .map(|_| Err("named launch is refused outside invocation".into()))
+                        .map_err(Into::into)
+                };
+                respond(result, answer, &mut fatal, &cancelled);
+            }
+            Ok(Event::StartLaunch {
+                who,
+                request,
+                allow_children,
+                wake,
+                answer,
+            }) => {
+                let result = if invoking {
+                    execution_effects = true;
+                    tasks::start_launch(session, &who, call, request, allow_children, wake)
+                } else {
+                    session.audit.event(Kind::Decision, Some(&who), Some(Scope::RunBinary), Some(false), json!({"call_id":call,"operation":"run-binary-task-start","profile":request.profile}), "named launch is refused outside invocation")
                         .map(|_| Err("named launch is refused outside invocation".into()))
                         .map_err(Into::into)
                 };

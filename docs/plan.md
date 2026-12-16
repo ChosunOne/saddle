@@ -5805,6 +5805,17 @@ line and workspace browser use the theme's `accent`, `border`, `borderAccent`, `
 `mdHeading`, `selectedBg`/`selectionFg` and `error` roles. The status circle keeps its phase colour
 on the selected row. This is presentation only and changes no manager authority or session state.
 
+**D258.** `run_binary` supports `background: true`, `no_timeout: true` and `wake` (default `true`),
+extending D153, D174 and D224's session-owned background task lifecycle to named launch profiles.
+`saddle:host/run-binary.start` registers the launched process in the session's `Tasks` table under
+the same `Principal::Agent` holder as `bash` and `tasks`, so `tasks` (`status`, `list`, `cancel`,
+`wait`), `/tasks`, the TUI pending spinner and elapsed timer, idle completion wake-ups, and
+automatic process-group shutdown on `/reload` and session close all apply without weakening the
+`bash` sandbox. `no_timeout: true` is valid only with `background: true` and never with
+`timeout_secs`, and respects `[tool-limits] task-max-seconds`. Starting a background launch still
+requires the exact `run-binary` grant and protected profile definition; sandboxed profiles retain
+their bounded `NamedCeiling` proxy during background servicing.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

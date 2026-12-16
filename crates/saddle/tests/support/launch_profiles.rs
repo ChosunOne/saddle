@@ -954,3 +954,55 @@ fn launch_profile_resolves_symlinked_executable_and_blocks_writable_targets() {
         "{text}"
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn run_binary_background_and_no_timeout_validate_and_respect_task_max_seconds() {
+    let env = Env::new();
+    let echo = if cfg!(target_os = "macos") {
+        "/bin/echo"
+    } else {
+        "/usr/bin/echo"
+    };
+    env.write_config(&format!(
+        "[launch-profiles.echo]\nexecutable = {echo:?}\nexecution = 'host'\n"
+    ));
+    env.write_override("[agent]\nrun-binary = [{profile='echo'}]\n");
+    let call = |payload: &str| {
+        let out = env.saddle(&["tool", "run_binary", payload]);
+        (
+            out.status.success(),
+            format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out)),
+        )
+    };
+    let (ok, text) = call(r#"{"profile":"echo","argv":["hi"],"no_timeout":true}"#);
+    assert!(
+        !ok && text.contains("no_timeout is only valid with background: true"),
+        "{text}"
+    );
+    let (ok, text) = call(
+        r#"{"profile":"echo","argv":["hi"],"background":true,"no_timeout":true,"timeout_secs":5}"#,
+    );
+    assert!(
+        !ok && text.contains("no_timeout cannot be combined with timeout_secs"),
+        "{text}"
+    );
+    let (ok, text) = call(r#"{"profile":"echo","argv":["hi"],"wake":false}"#);
+    assert!(
+        !ok && text.contains("wake is only valid with background: true"),
+        "{text}"
+    );
+    let (ok, text) = call(
+        r#"{"profile":"echo","argv":["bg-ok"],"background":true,"no_timeout":true,"wake":false}"#,
+    );
+    assert!(ok && text.contains("task task-"), "{text}");
+
+    env.write_config("[tool-limits]\ntask-max-seconds = 60\n");
+    let (ok, text) = call(
+        r#"{"profile":"echo","argv":["bg-blocked"],"background":true,"no_timeout":true,"wake":false}"#,
+    );
+    assert!(
+        !ok && text.contains("tool-limits.task-max-seconds"),
+        "{text}"
+    );
+}

@@ -5133,3 +5133,91 @@ model = "corp-fast"
         json!({"type": "ephemeral"})
     );
 }
+
+#[test]
+fn run_binary_background_host_task_is_managed_by_tasks_and_cancelled() {
+    let sleep_bin = if cfg!(target_os = "macos") {
+        "/bin/sleep"
+    } else {
+        "/usr/bin/sleep"
+    };
+    let (base, seen) = serve_dynamic(4, move |index, body| match index {
+        0 => sse_response(&openai_sse(
+            "",
+            &[(
+                "c1",
+                "run_binary",
+                json!({
+                    "profile": "sleeper",
+                    "argv": ["30"],
+                    "background": true,
+                    "no_timeout": true,
+                    "wake": false
+                }),
+            )],
+        )),
+        1 => sse_response(&openai_sse(
+            "",
+            &[("c2", "tasks", json!({"action": "list"}))],
+        )),
+        2 => {
+            let mut text = String::new();
+            strings(body, &mut text);
+            let task_id = text
+                .split_whitespace()
+                .find(|word| word.starts_with("task-"))
+                .map(|word| word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-'))
+                .expect("task id in list output")
+                .to_owned();
+            sse_response(&openai_sse(
+                "",
+                &[(
+                    "c3",
+                    "tasks",
+                    json!({"action": "cancel", "task_id": task_id}),
+                )],
+            ))
+        }
+        _ => sse_response(&openai_sse("cancelled background launch", &[])),
+    });
+
+    let env = Env::new(Api::Openai, &base);
+    let cfg_path = env.xdg.path().join("config/saddle/config.toml");
+    let existing = fs::read_to_string(&cfg_path).unwrap();
+    let mut table: toml::Table = existing.parse().unwrap();
+    table["agent"].as_table_mut().unwrap().insert(
+        "run-binary".into(),
+        toml::Value::try_from(json!([{"profile": "sleeper"}])).unwrap(),
+    );
+    table.insert(
+        "launch-profiles".into(),
+        toml::Value::try_from(json!({
+            "sleeper": {
+                "executable": sleep_bin,
+                "execution": "host"
+            }
+        }))
+        .unwrap(),
+    );
+    fs::write(&cfg_path, toml::to_string(&table).unwrap()).unwrap();
+
+    let out = env.saddle(&["run", "--json", "start and cancel sleeper"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains("cancelled background launch"), "{stdout}");
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    let mut third_body = String::new();
+    strings(&seen[2].body, &mut third_body);
+    assert!(
+        third_body.contains("running"),
+        "background launch should appear running in tasks list: {third_body}"
+    );
+    let mut fourth_body = String::new();
+    strings(&seen[3].body, &mut fourth_body);
+    assert!(
+        fourth_body.contains("cancelled"),
+        "tasks cancel should stop the background launch: {fourth_body}"
+    );
+}
