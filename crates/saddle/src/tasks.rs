@@ -11,10 +11,12 @@ use saddle_policy::{Kind, Request};
 use saddle_sandbox::Capture;
 use saddle_wit::saddle::host::exec::{Command, Reply};
 use saddle_wit::saddle::host::exec_tasks::Task as TaskReply;
+use saddle_wit::saddle::host::run_binary::{Launch, Reply as LaunchReply, Task as LaunchTask};
 use serde_json::json;
+use tempfile::TempDir;
 
-use crate::execution::{self, Completed, Lifetime};
-use crate::net::bridge::Bridge;
+use crate::execution::{self, Completed, Lifetime, PreparedLaunch};
+use crate::net::bridge::{Bridge, NamedCeiling};
 use crate::plugins::HostFailure;
 use crate::session::{Session, session_id};
 
@@ -36,10 +38,13 @@ struct Task {
     id: String,
     ui_call: Option<String>,
     owner: Principal,
+    scope: Scope,
     call: String,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<Result<Completed>>>,
     bridge: Option<Bridge>,
+    ceiling: Option<NamedCeiling>,
+    _launch_dir: Option<TempDir>,
     output: TaskOutput,
     started: Instant,
     stopped: Option<Instant>,
@@ -256,7 +261,16 @@ pub fn service(session: &mut Session) -> Result<()> {
     let result = (|| {
         for task in &mut tasks.entries {
             if let Some(bridge) = &mut task.bridge {
-                match bridge.service_as(session, &task.owner, Some(&task.call)) {
+                let serviced = match &task.ceiling {
+                    Some(ceiling) => bridge.service_bounded(
+                        session,
+                        &task.owner,
+                        Some(&task.call),
+                        Some(ceiling.as_ref()),
+                    ),
+                    None => bridge.service_as(session, &task.owner, Some(&task.call)),
+                };
+                match serviced {
                     Ok(notes) => task.denials.extend(
                         notes.into_iter().take(
                             session
@@ -284,10 +298,16 @@ pub fn service(session: &mut Session) -> Result<()> {
                 if let Some(bridge) = task.bridge.take() {
                     bridge.finish();
                 }
-                let output = execution::finish(
+                let operation = match task.scope {
+                    Scope::RunBinary => "run-binary-completed",
+                    _ => "exec-completed",
+                };
+                let output = execution::finish_with_scope(
                     session,
                     &task.owner,
                     &task.call,
+                    task.scope,
+                    operation,
                     completed,
                     mem::take(&mut task.denials),
                 )?;
@@ -392,10 +412,13 @@ pub fn start(
         stopped: None,
         id,
         owner: who.clone(),
+        scope: Scope::Exec,
         call: call.into(),
         stop,
         worker: Some(worker),
         bridge,
+        ceiling: None,
+        _launch_dir: None,
         output: TaskOutput::Live(capture),
         denials: Vec::new(),
         announced: false,
@@ -403,6 +426,126 @@ pub fn start(
         wake: Wake::Unsaid,
     };
     let reply = snapshot(&task, StreamDetail::Include)?;
+    session.tasks.entries.push(task);
+    Ok(Ok(reply))
+}
+
+pub fn start_launch(
+    session: &mut Session,
+    who: &Principal,
+    call: &str,
+    request: Launch,
+    allow_children: bool,
+    wake: bool,
+) -> Result<Result<LaunchTask, String>> {
+    service(session)?;
+    if session.tasks.entries.len() >= budgets::exec_tasks() {
+        if let Some(index) = session
+            .tasks
+            .entries
+            .iter()
+            .position(|task| task.worker.is_none())
+        {
+            session.tasks.entries.remove(index);
+        } else {
+            return Ok(Err("background task retention limit reached".into()));
+        }
+    }
+    let Launch {
+        profile: name,
+        argv,
+        timeout_secs,
+    } = request;
+    let profile_limit =
+        match execution::authorize_launch(session, who, call, &name, allow_children)? {
+            Ok(limit) => limit,
+            Err(why) => return Ok(Err(why)),
+        };
+    let lifetime = if timeout_secs == 0 {
+        let ceiling = budgets::task_max_seconds();
+        if ceiling != 0 {
+            return Ok(Err(format!(
+                "denied: a task with no deadline is not allowed while tool-limits.task-max-seconds is {ceiling}; pass timeout_secs"
+            )));
+        }
+        Lifetime::Unbounded
+    } else if timeout_secs == u64::MAX {
+        Lifetime::Bounded(profile_limit)
+    } else {
+        Lifetime::Bounded(profile_limit.min(Duration::from_secs(timeout_secs)))
+    };
+    let PreparedLaunch {
+        spec,
+        bridge,
+        ceiling,
+        dir,
+    } = match execution::named_spec(session, who, &name, argv, allow_children)? {
+        Ok(prepared) => prepared,
+        Err(why) => return Ok(Err(why)),
+    };
+    let id = format!("task-{}", session_id());
+    let (deadline, lifetime_record) = match lifetime {
+        Lifetime::Unbounded => (None, json!("none")),
+        Lifetime::Bounded(limit) => (Some(Instant::now() + limit), json!(limit.as_secs())),
+    };
+    session.audit.event(
+        Kind::Decision,
+        Some(who),
+        Some(Scope::RunBinary),
+        Some(true),
+        json!({
+            "call_id":call,
+            "operation":"run-binary-task-start",
+            "profile":name,
+            "task":id,
+            "lifetime":lifetime_record,
+            "wake":wake,
+        }),
+        "background named launch started",
+    )?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let capture = Arc::new(Mutex::new(Capture::default()));
+    let capture_bytes = budgets::exec_capture_bytes();
+    let flag = stop.clone();
+    let live = capture.clone();
+    let worker = thread::Builder::new()
+        .name("saddle-task".into())
+        .spawn(move || execution::run_launch_spec(spec, deadline, capture_bytes, &flag, Some(live)))
+        .context("starting task monitor")?;
+    let task = Task {
+        ui_call: None,
+        started: Instant::now(),
+        stopped: None,
+        id,
+        owner: who.clone(),
+        scope: Scope::RunBinary,
+        call: call.into(),
+        stop,
+        worker: Some(worker),
+        bridge,
+        ceiling,
+        _launch_dir: Some(dir),
+        output: TaskOutput::Live(capture),
+        denials: Vec::new(),
+        announced: false,
+        shown: false,
+        wake: if wake { Wake::Armed } else { Wake::Quiet },
+    };
+    let snap = snapshot(&task, StreamDetail::Include)?;
+    let reply = LaunchTask {
+        id: snap.id,
+        running: snap.running,
+        output: LaunchReply {
+            code: snap.output.code,
+            signal: snap.output.signal,
+            stdout: snap.output.stdout,
+            stderr: snap.output.stderr,
+            timed_out: snap.output.timed_out,
+            cancelled: snap.output.cancelled,
+            truncated: snap.output.truncated,
+            denials: snap.output.denials,
+        },
+    };
     session.tasks.entries.push(task);
     Ok(Ok(reply))
 }
@@ -635,7 +778,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use saddle_cap::{PluginId, Principal};
+    use saddle_cap::{PluginId, Principal, Scope};
     use saddle_sandbox::Capture;
     use saddle_wit::saddle::host::exec::Reply;
 
@@ -655,10 +798,13 @@ mod tests {
             id: "task-1".into(),
             ui_call: None,
             owner: Principal::Agent,
+            scope: Scope::Exec,
             call: "call-1".into(),
             stop: Arc::new(AtomicBool::new(false)),
             worker: None,
             bridge: None,
+            ceiling: None,
+            _launch_dir: None,
             output: TaskOutput::Live(capture),
             started: Instant::now(),
             stopped: None,

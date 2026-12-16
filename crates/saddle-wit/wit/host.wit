@@ -82,6 +82,7 @@ interface exec {
 }
 
 // A protected launch profile is separate from ordinary shell execution (D184).
+// A deadline of zero in `start` means no deadline (D258), subject to `task-max-seconds`.
 interface run-binary {
     record reply {
         code: option<s32>, signal: option<s32>, stdout: list<u8>, stderr: list<u8>,
@@ -89,8 +90,10 @@ interface run-binary {
         denials: list<string>,
     }
     record launch { profile: string, argv: list<string>, timeout-secs: u64 }
+    record task { id: string, running: bool, output: reply }
     run: func(request: launch) -> result<reply, string>;
     run-with-options: func(request: launch, allow-children: bool) -> result<reply, string>;
+    start: func(request: launch, allow-children: bool, wake: bool) -> result<task, string>;
 }
 
 // Session-owned subprocesses; importing this service grants no resources beyond exec (D153).

@@ -217,9 +217,9 @@ execution option unless the underlying schema already declares it. Expiry stops 
 returns a failed result; cleanup/restore/audit still finish, committed effects are not rolled back,
 and remote MCP work cannot be guaranteed cancelled. Omission retains existing defaults.
 
-`bash` accepts `background: true` to return a session-owned task id, and the separate `tasks` tool
-then reports, stops or waits on it — `status`, `list`, `cancel` or `wait` with `task_id` as
-appropriate (D153, D182); `cancel` waits a bounded moment for the
+`bash` and `run_binary` accept `background: true` to return a session-owned task id, and the
+separate `tasks` tool then reports, stops or waits on it — `status`, `list`, `cancel` or `wait`
+with `task_id` as appropriate (D153, D182, D258); `cancel` waits a bounded moment for the
 process group to be reaped so its own reply says `cancelled` rather than `running` (D180). A finished
 task keeps answering: `status`
 reports its exit status and bounded capture until `exec-tasks` evicts the record, `list` says

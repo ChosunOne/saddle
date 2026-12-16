@@ -394,7 +394,9 @@ The proxy does not expose a local SSH agent and does not force a remote to use S
 `argv` excludes the executable. Arguments are literal and unrestricted by Saddle; a CLI or its
 helpers can return a credential they can read. Use a dedicated, appropriately scoped credential if
 needed, and don't grant a profile whose full command surface you don't trust. The tool runs
-foreground only. Its working directory is the current workspace when the profile claims it — the
+foreground by default and accepts `background: true`, `no_timeout: true`, and `wake` (D258) to run
+as a session-owned background task managed by `tasks` and stopped on reload or session exit. Its
+working directory is the current workspace when the profile claims it — the
 default, by read (D190) or write (D193) — so a repository tool finds its checkout without being told
 a path; a profile that sets both `read-workspace = false` and `write-workspace = false` starts in a
 private launch directory instead. It has no writable files or directories beyond those claims, and

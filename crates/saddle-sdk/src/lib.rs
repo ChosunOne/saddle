@@ -32,7 +32,8 @@ pub use saddle::host::http::{
     Header, Request as HttpRequest, Response as HttpResponse, get as http_get,
 };
 pub use saddle::host::run_binary::{
-    Launch, run as run_binary, run_with_options as run_binary_with_options,
+    Launch, Task as LaunchTask, run as run_binary, run_with_options as run_binary_with_options,
+    start as start_run_binary,
 };
 pub use saddle::host::tool_result::emit_diff;
 pub use saddle::host::tool_result::{ImageInfo, emit_image};

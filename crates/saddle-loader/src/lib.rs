@@ -48,7 +48,7 @@ use saddle_wit::saddle::host::model_invoke::{
 use saddle_wit::saddle::host::persist::{self, Change as PersistChange, Host as PersistHost};
 use saddle_wit::saddle::host::plugin_events::{self, Host as EventsHost};
 use saddle_wit::saddle::host::run_binary::{
-    self, Host as LaunchHost, Launch, Reply as LaunchReply,
+    self, Host as LaunchHost, Launch, Reply as LaunchReply, Task as LaunchTask,
 };
 use saddle_wit::saddle::host::tool_paths::{
     self, Chunk as ToolChunk, Entry as ToolEntry, EntryKind as ToolEntryKind,
@@ -275,6 +275,17 @@ pub trait HostServices: Send + 'static {
         _allow_children: bool,
     ) -> anyhow::Result<Result<LaunchReply, String>> {
         Ok(Err("host does not implement named launches".into()))
+    }
+    fn start_run_binary(
+        &mut self,
+        _call: &Invocation,
+        _request: Launch,
+        _allow_children: bool,
+        _wake: bool,
+    ) -> anyhow::Result<Result<LaunchTask, String>> {
+        Ok(Err(
+            "host does not implement background named launches".into()
+        ))
     }
     fn task(
         &mut self,
@@ -783,6 +794,39 @@ impl<H: HostServices> LaunchHost for State<H> {
             if matches!(&result, Ok(reply) if !valid_exec_output(&reply.stdout, &reply.stderr, &reply.denials))
             {
                 return Ok(Err("execution reply exceeds bounds".into()));
+            }
+            if matches!(&result, Err(why) if why.len() > budgets::metadata_bytes()) {
+                return Ok(Err("host error exceeds configured byte limit".into()));
+            }
+            Ok(result)
+        })
+    }
+
+    fn start(
+        &mut self,
+        request: Launch,
+        allow_children: bool,
+        wake: bool,
+    ) -> Result<Result<LaunchTask, String>, wasmtime::Error> {
+        trap_body(|| {
+            if self.call.cancelled() || Instant::now() >= self.call.deadline {
+                return Err(anyhow!("plugin launch request cancelled or timed out"));
+            }
+            if !valid_launch_profile_name(&request.profile)
+                || request.argv.len() >= budgets::exec_arguments()
+                || request.argv.iter().map(String::len).sum::<usize>()
+                    > budgets::exec_argument_bytes()
+                || request.argv.iter().any(|s| s.contains('\0'))
+            {
+                return Ok(Err("invalid named launch or exceeds argument bounds".into()));
+            }
+            let result = self
+                .host
+                .start_run_binary(&self.call, request, allow_children, wake)?;
+            if matches!(&result, Ok(task) if task.id.len() > budgets::metadata_bytes()
+                || !valid_exec_output(&task.output.stdout, &task.output.stderr, &task.output.denials))
+            {
+                return Ok(Err("task reply exceeds configured bounds".into()));
             }
             if matches!(&result, Err(why) if why.len() > budgets::metadata_bytes()) {
                 return Ok(Err("host error exceeds configured byte limit".into()));

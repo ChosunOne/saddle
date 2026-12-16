@@ -217,8 +217,44 @@ pub fn finish(
     completed: Completed,
     denials: Vec<String>,
 ) -> Result<Reply> {
+    finish_with_scope(
+        session,
+        who,
+        call,
+        Scope::Exec,
+        "exec-completed",
+        completed,
+        denials,
+    )
+}
+
+pub fn finish_with_scope(
+    session: &mut Session,
+    who: &Principal,
+    call: &str,
+    scope: Scope,
+    operation: &str,
+    completed: Completed,
+    denials: Vec<String>,
+) -> Result<Reply> {
     let output = completed.output.context("running the sandbox helper")?;
-    session.audit.event(Kind::Decision, Some(who), Some(Scope::Exec), Some(true), json!({"call_id":call,"operation":"exec-completed","code":output.code,"signal":output.signal,"timed_out":output.timed_out,"cancelled":output.cancelled,"stdout_bytes":output.stdout.len(),"stderr_bytes":output.stderr.len()}), "execution completed")?;
+    session.audit.event(
+        Kind::Decision,
+        Some(who),
+        Some(scope),
+        Some(true),
+        json!({
+            "call_id":call,
+            "operation":operation,
+            "code":output.code,
+            "signal":output.signal,
+            "timed_out":output.timed_out,
+            "cancelled":output.cancelled,
+            "stdout_bytes":output.stdout.len(),
+            "stderr_bytes":output.stderr.len(),
+        }),
+        "execution completed",
+    )?;
     Ok(reply(output, denials))
 }
 
@@ -641,25 +677,48 @@ pub fn named_spec(
     }))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "launch carries the audited invocation and an optional display sink"
-)]
-pub fn launch(
+pub fn run_launch_spec(
+    spec: SandboxSpec,
+    deadline: Option<Instant>,
+    capture_bytes: usize,
+    cancel: &AtomicBool,
+    capture: Option<Arc<Mutex<Capture>>>,
+) -> Result<Completed> {
+    let helper = env::current_exe().context("locating the saddle binary")?;
+    let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+    let output = if left.is_some_and(|left| left.is_zero()) {
+        Ok(Output {
+            code: None,
+            signal: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            timed_out: true,
+            cancelled: false,
+            truncated: false,
+        })
+    } else {
+        run_observed(
+            &helper,
+            &[HELPER_ARG],
+            &spec,
+            left,
+            capture_bytes,
+            cancel,
+            &mut || {},
+            capture,
+            &[],
+        )
+    };
+    Ok(Completed { output })
+}
+
+pub fn authorize_launch(
     session: &mut Session,
     who: &Principal,
     call: &str,
-    request: Launch,
+    name: &str,
     allow_children: bool,
-    deadline: Instant,
-    effects: &mut bool,
-    mut live: LiveOutput<'_>,
-) -> Result<Result<LaunchReply, String>> {
-    let Launch {
-        profile: name,
-        argv,
-        ..
-    } = request;
+) -> Result<Result<Duration, String>> {
     if name == CLAUDE_PROFILE {
         session.audit.event(
             Kind::Decision,
@@ -673,9 +732,9 @@ pub fn launch(
             "denied: the claude-code launch profile is reserved for provider turns".into(),
         ));
     }
-    let request = Request::RunBinary { profile: &name };
+    let request = Request::RunBinary { profile: name };
     let decision = session.engine.decide(who, &request);
-    let profile = session.setup.launch_profiles.get(&name);
+    let profile = session.setup.launch_profiles.get(name);
     let mut details = json!({"operation":"run-binary","allow_children":allow_children});
     if let Some(profile) = profile {
         details["execution"] = json!(if profile.host_execution {
@@ -710,6 +769,32 @@ pub fn launch(
             .timeout_secs
             .map_or(budgets::exec_seconds() as u64, |s| u64::from(s.get())),
     );
+    Ok(Ok(limit))
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "launch carries the audited invocation and an optional display sink"
+)]
+pub fn launch(
+    session: &mut Session,
+    who: &Principal,
+    call: &str,
+    request: Launch,
+    allow_children: bool,
+    deadline: Instant,
+    effects: &mut bool,
+    mut live: LiveOutput<'_>,
+) -> Result<Result<LaunchReply, String>> {
+    let Launch {
+        profile: name,
+        argv,
+        ..
+    } = request;
+    let limit = match authorize_launch(session, who, call, &name, allow_children)? {
+        Ok(limit) => limit,
+        Err(why) => return Ok(Err(why)),
+    };
     let timeout =
         match timeout::remaining(limit.min(deadline.saturating_duration_since(Instant::now()))) {
             Ok(timeout) if !timeout.is_zero() => timeout,
