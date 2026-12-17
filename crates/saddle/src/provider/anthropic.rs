@@ -77,6 +77,9 @@ pub fn body_for(cfg: &ProviderConfig, underlying: Option<&str>, conv: &Conversat
     if !tools.is_empty() {
         body["tools"] = tools.into();
     }
+    if let Some(temperature) = cfg.temperature {
+        body["temperature"] = temperature.into();
+    }
     if let Some(effort) = &cfg.effort {
         body["output_config"] = json!({ "effort": effort });
     }
@@ -780,6 +783,7 @@ mod tests {
             max_tokens: None,
             context_window: None,
             effort: Some("high".into()),
+            temperature: None,
             price: None,
             usage_url: None,
             search_url: None,
@@ -834,6 +838,7 @@ mod tests {
             max_tokens: None,
             context_window: None,
             effort: None,
+            temperature: None,
             price: None,
             usage_url: None,
             search_url: None,

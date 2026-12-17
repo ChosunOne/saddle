@@ -139,7 +139,8 @@ grants, and the queue only orders the work. Worker-to-worker sends add a short, 
 for the lead at its next model request, without starting an idle turn (D208). `bus` reads a snapshot;
 do not poll it. Saved `post` is separate and sends no notice. `start` also takes `provider` and `model` as separate arguments — empty provider is the lead's
 own, empty model is that provider's configured model, both empty keeps the lead's — and the
-worker's `status` and the page name the provider and model in force. A worker cannot send to the lead; when it comes to
+worker's `status` and the page name the provider and model in force. `start` can also take a numeric
+`temperature` override for that worker alone; omit it to keep the selected provider settings (D259). A worker cannot send to the lead; when it comes to
 rest (idle, interrupted or failed) the lead is handed a notice naming it — mid-turn at its next
 request, or as an idle follow-up turn like a finished task's (D174, D195) — and answers with
 `send`, which wakes the worker; `status` on a waiting worker says so. They also keep

@@ -695,6 +695,7 @@ wire format it imitates (D84).
 | `api-key-env` | the environment variable holding the key; empty means the server takes none |
 | `max-tokens` | output limit per request; `/settings` changes it for a session |
 | `effort` | reasoning effort: `low`, `medium`, `high`; `/thinking` changes it for a session (D57) |
+| `temperature` | optional sampling temperature (`0.0`–`1.0` for Anthropic Messages, `0.0`–`2.0` for OpenAI formats); omit to use the provider default (D259) |
 | `context-window` | the model's window for compaction, beating what the endpoint states (D34) |
 | `usage-url` | where the provider states what is left, for the status line's `{quota}` (D36); defaults to `{root}/key/info` on LiteLLM (set `""` to disable) |
 | `search-url` | the provider's own web search, which `websearch` uses before a second key (D82) |
@@ -706,6 +707,10 @@ wire format it imitates (D84).
 | `oauth` | the endpoints a sign-in talks to, as a preset or `[providers.<name>.oauth]` |
 | `pricing` | dollars per million tokens when the server states none: `input`, `output`, `cache-read`, `cache-write`, and `unit = "token"` if the table is priced per token (D36) |
 | `litellm` | `true`, `false`, or a `[providers.<name>.litellm]` table enabling LiteLLM Proxy headers, `/v1/model/info` discovery, `/key/info` quota, streaming cost, and model-family prompt caching (D253). Optional table keys: `tags`, `end-user`, `safety-identifier`, `metadata`, `redact-messages`, `prompt-caching` (`auto`, `explicit`, `off`), `include-cost`, `timeout`, `stream-timeout`, `keepalive-seconds`, `num-retries`, `priority` |
+
+Temperature is not supported by the ChatGPT/Codex subscription endpoint or Claude Code. Models
+can impose tighter limits or reject temperature altogether, especially with reasoning enabled.
+In those cases, omit it to use the model’s default.
 
 Keys are never written to `config.toml`: `/login` stores them in `auth.json`, or they come from the
 environment variable named here. A kilobyte of `[mcp]`-style secret in a header belongs in

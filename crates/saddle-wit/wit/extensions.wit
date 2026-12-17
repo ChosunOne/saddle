@@ -61,4 +61,6 @@ interface workers {
         bus,
     }
     manage: func(op: operation) -> result<string, string>;
+    /// Start with an explicit sampling temperature. Legacy manage(start) leaves it unset.
+    start-with-temperature: func(request: brief, temperature: f64) -> result<string, string>;
 }

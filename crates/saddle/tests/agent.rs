@@ -2502,7 +2502,7 @@ fn reading_the_first_conversation(
 }
 
 #[test]
-fn a_worker_can_be_started_on_a_model_of_its_own() {
+fn a_worker_can_be_started_on_a_model_and_temperature_of_its_own() {
     let (base, seen) = serve_dynamic(10, |_, body| {
         let text = body.to_string();
         if text.contains("You are the worker `runtime`") {
@@ -2517,7 +2517,7 @@ fn a_worker_can_be_started_on_a_model_of_its_own() {
                     "agent",
                     serde_json::json!({
                         "action":"start","name":"runtime","brief":"find the reload path",
-                        "provider":"mock","model":"mock-model-2"
+                        "provider":"mock","model":"mock-model-2","temperature":0.0
                     }),
                 )],
             ))
@@ -2532,12 +2532,16 @@ fn a_worker_can_be_started_on_a_model_of_its_own() {
     let seen = seen.lock().unwrap();
     assert!(
         seen.iter().any(|s| s.body["model"] == "mock-model-2"
+            && s.body["temperature"].as_f64() == Some(0.0)
             && s.body.to_string().contains("You are the worker `runtime`")),
-        "the worker's own requests use the model it was started on"
+        "the worker uses its chosen model and the explicit zero temperature"
     );
+    assert!(seen.iter().any(|s| s.body["model"] == "mock-model"));
     assert!(
-        seen.iter().any(|s| s.body["model"] == "mock-model"),
-        "the lead kept its own model"
+        seen.iter()
+            .filter(|s| s.body["model"] == "mock-model")
+            .all(|s| s.body.get("temperature").is_none()),
+        "the lead leaves temperature to the provider"
     );
     assert!(
         !seen.iter().any(|s| s.body["model"] == "mock-model-2"

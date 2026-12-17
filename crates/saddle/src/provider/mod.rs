@@ -646,6 +646,7 @@ pub struct ProviderEntry {
     pub max_tokens: Option<u32>,
     pub context_window: Option<u64>,
     pub effort: Option<String>,
+    pub temperature: Option<f64>,
     pub pricing: Option<PriceEntry>,
     pub usage_url: Option<String>,
     pub search_url: Option<String>,
@@ -684,6 +685,7 @@ pub struct ProviderConfig {
     pub max_tokens: Option<u32>,
     pub context_window: Option<u64>,
     pub effort: Option<String>,
+    pub temperature: Option<f64>,
     pub price: Option<Price>,
     pub usage_url: Option<String>,
     pub search_url: Option<String>,
@@ -694,6 +696,29 @@ pub struct ProviderConfig {
     pub auth: Auth,
     pub oauth: Option<Flow>,
     pub litellm: Option<LitellmConfig>,
+}
+
+impl ProviderConfig {
+    pub fn set_temperature(&mut self, temperature: f64) -> Result<()> {
+        self.validate_temperature(temperature)?;
+        self.temperature = Some(temperature);
+        Ok(())
+    }
+
+    fn validate_temperature(&self, temperature: f64) -> Result<()> {
+        let max = match self.api {
+            Api::ClaudeCode => bail!("temperature is not supported by Claude Code"),
+            Api::OpenaiResponses if codex_backend(&self.base_url) => {
+                bail!("temperature is not supported by the ChatGPT/Codex subscription endpoint")
+            }
+            Api::Anthropic => 1.0,
+            Api::Openai | Api::OpenaiResponses => 2.0,
+        };
+        if !(0.0..=max).contains(&temperature) {
+            bail!("temperature must be a finite number from 0 to {max}");
+        }
+        Ok(())
+    }
 }
 
 fn presets() -> BTreeMap<&'static str, ProviderEntry> {
@@ -782,6 +807,9 @@ fn validate_claude_model(model: &str) -> Result<()> {
 }
 
 fn validate_claude_entry(entry: &ProviderEntry) -> Result<()> {
+    if entry.temperature.is_some() {
+        bail!("temperature is not supported by Claude Code");
+    }
     if entry.api.is_some()
         || entry.base_url.is_some()
         || entry.api_key_env.is_some()
@@ -821,6 +849,7 @@ fn claude_code_endpoint(entry: &ProviderEntry) -> Result<ProviderConfig> {
         max_tokens: None,
         context_window: None,
         effort: None,
+        temperature: None,
         price: None,
         usage_url: None,
         search_url: None,
@@ -845,6 +874,8 @@ pub fn validate_entries(user: &BTreeMap<String, ProviderEntry>) -> Result<()> {
     for (name, entry) in user {
         if name == CLAUDE_CODE {
             validate_claude_entry(entry)?;
+        } else if entry.temperature.is_some() {
+            endpoint(name, user)?;
         } else {
             validate_http_provider(name, entry)?;
         }
@@ -928,7 +959,7 @@ pub fn endpoint(name: &str, user: &BTreeMap<String, ProviderEntry>) -> Result<Pr
             .filter(|u| !u.is_empty())
             .or_else(|| litellm.as_ref().map(|_| litellm::key_info_url(&base_url))),
     };
-    Ok(ProviderConfig {
+    let mut config = ProviderConfig {
         api,
         base_url,
         model,
@@ -940,6 +971,7 @@ pub fn endpoint(name: &str, user: &BTreeMap<String, ProviderEntry>) -> Result<Pr
             .and_then(|e| e.context_window)
             .or(preset.and_then(|e| e.context_window)),
         effort: pick(|e| &e.effort).filter(|e| !e.is_empty()),
+        temperature: None,
         price: mine
             .and_then(|e| e.pricing.as_ref())
             .and_then(PriceEntry::to_price)
@@ -971,7 +1003,16 @@ pub fn endpoint(name: &str, user: &BTreeMap<String, ProviderEntry>) -> Result<Pr
             .and_then(|e| e.oauth.clone())
             .or_else(|| preset.and_then(|e| e.oauth.clone())),
         litellm,
-    })
+    };
+    if let Some(temperature) = mine
+        .and_then(|e| e.temperature)
+        .or_else(|| preset.and_then(|e| e.temperature))
+    {
+        config
+            .set_temperature(temperature)
+            .with_context(|| format!("[providers.{name}]: invalid temperature"))?;
+    }
+    Ok(config)
 }
 
 pub fn secret_env_names(user: &BTreeMap<String, ProviderEntry>) -> Vec<String> {
@@ -1013,6 +1054,7 @@ pub fn catalog(user: &BTreeMap<String, ProviderEntry>) -> Vec<(String, ProviderE
             max_tokens: m.max_tokens.or(base.max_tokens),
             context_window: m.context_window.or(base.context_window),
             effort: m.effort.clone().or(base.effort),
+            temperature: m.temperature.or(base.temperature),
             pricing: m.pricing.clone().or(base.pricing),
             usage_url: m.usage_url.clone().or(base.usage_url),
             search_url: m.search_url.clone().or(base.search_url),
@@ -1495,6 +1537,9 @@ impl Provider {
     }
 
     pub fn complete(&self, conv: &Conversation<'_>, sink: &mut dyn Sink) -> Result<Reply> {
+        if let Some(temperature) = self.config.temperature {
+            self.config.validate_temperature(temperature)?;
+        }
         if let Some(why) = self.missing_key() {
             bail!(why);
         }
@@ -1510,6 +1555,9 @@ impl Provider {
 
 #[cfg(test)]
 mod tests {
+    use super::anthropic::body as anthropic_body;
+    use super::openai::body as openai_body;
+    use super::responses::body as responses_body;
     use super::*;
     use crate::provider::http::ModelInfo;
     use serde_json::json;
@@ -1744,6 +1792,7 @@ model = "qwen"
             max_tokens: None,
             context_window: None,
             effort: None,
+            temperature: None,
             price: None,
             usage_url: None,
             search_url: None,
@@ -1881,6 +1930,102 @@ model = "qwen"
             1
         );
         assert!(sent.contains(&("session-id".to_owned(), "mine".to_owned())));
+    }
+
+    #[test]
+    fn temperature_is_optional_and_preserved_by_provider_resolution() {
+        #[derive(Deserialize)]
+        struct Config {
+            providers: BTreeMap<String, ProviderEntry>,
+        }
+        let user: Config = toml::from_str(
+            r#"
+[providers.openai]
+model = "any-model"
+temperature = 0.0
+"#,
+        )
+        .unwrap();
+        validate_entries(&user.providers).unwrap();
+        assert_eq!(
+            endpoint("anthropic", &user.providers).unwrap().temperature,
+            None
+        );
+        assert_eq!(
+            resolve("openai", &user.providers, None)
+                .unwrap()
+                .temperature,
+            Some(0.0)
+        );
+        let mut selected = resolve("openai", &user.providers, Some("other-model")).unwrap();
+        assert_eq!(selected.temperature, Some(0.0));
+        selected.set_temperature(0.75).unwrap();
+        assert_eq!(selected.temperature, Some(0.75));
+        assert_eq!(user.providers["openai"].temperature, Some(0.0));
+        let listed = catalog(&user.providers)
+            .into_iter()
+            .find(|(name, _)| name == "openai")
+            .unwrap();
+        assert_eq!(listed.1.temperature, Some(0.0));
+    }
+
+    #[test]
+    fn temperature_is_omitted_or_sent_as_a_number_on_each_http_api() {
+        let conv = Conversation {
+            system: "",
+            tools: &[],
+            items: &[],
+            session: "",
+        };
+        for (api, build) in [
+            (
+                Api::Openai,
+                openai_body as fn(&ProviderConfig, &Conversation<'_>) -> Value,
+            ),
+            (Api::OpenaiResponses, responses_body),
+            (Api::Anthropic, anthropic_body),
+        ] {
+            let mut cfg = config("model", "https://endpoint.test/v1");
+            cfg.api = api;
+            assert!(build(&cfg, &conv).get("temperature").is_none());
+            cfg.set_temperature(0.625).unwrap();
+            assert_eq!(build(&cfg, &conv)["temperature"], json!(0.625));
+            cfg.set_temperature(0.0).unwrap();
+            assert_eq!(build(&cfg, &conv)["temperature"], json!(0.0));
+        }
+    }
+
+    #[test]
+    fn temperature_validation_rejects_out_of_range_values_and_known_unsupported_routes() {
+        let mut openai = config("m", "https://api.openai.com/v1");
+        openai.set_temperature(2.0).unwrap();
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, 2.01] {
+            assert!(openai.set_temperature(invalid).is_err());
+            assert_eq!(openai.temperature, Some(2.0));
+        }
+        let mut anthropic = config("m", "https://api.anthropic.com");
+        anthropic.api = Api::Anthropic;
+        anthropic.set_temperature(1.0).unwrap();
+        assert!(anthropic.set_temperature(1.01).is_err());
+
+        for (name, endpoint_name) in [
+            ("claude-code", "Claude Code"),
+            ("openai-chatgpt", "ChatGPT/Codex"),
+        ] {
+            let entry = ProviderEntry {
+                claude_code_enabled: true,
+                ..ProviderEntry::default()
+            };
+            let mut user = BTreeMap::from([(name.to_owned(), entry)]);
+            let mut resolved = endpoint(name, &user).unwrap();
+            let error = resolved.set_temperature(0.5).unwrap_err();
+            assert!(error.to_string().contains(endpoint_name));
+            assert_eq!(resolved.temperature, None);
+
+            user.get_mut(name).unwrap().temperature = Some(0.5);
+            let error = validate_entries(&user).unwrap_err();
+            assert!(format!("{error:#}").contains(endpoint_name));
+        }
     }
 
     #[test]

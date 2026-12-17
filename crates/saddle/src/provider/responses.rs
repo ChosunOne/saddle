@@ -92,6 +92,9 @@ pub fn body_for(cfg: &ProviderConfig, underlying: Option<&str>, conv: &Conversat
     if let Some(n) = cfg.max_tokens {
         body["max_output_tokens"] = n.into();
     }
+    if let Some(temperature) = cfg.temperature {
+        body["temperature"] = temperature.into();
+    }
     let mut reasoning = json!({ "summary": "auto" });
     if let Some(effort) = &cfg.effort {
         reasoning["effort"] = effort.as_str().into();
@@ -825,6 +828,39 @@ mod tests {
     }
 
     #[test]
+    fn a_model_rejection_of_temperature_is_returned_without_retrying() {
+        let rejected = json!({
+            "type": "error",
+            "status": 400,
+            "error": {
+                "code": "unsupported_parameter",
+                "message": "temperature is not supported by this model",
+            },
+        });
+        let (http, _, handle) = transports(None, vec![vec![rejected]]);
+        let mut cfg = config();
+        cfg.base_url = "https://api.openai.com/v1".into();
+        cfg.set_temperature(0.5).unwrap();
+        let provider = Provider::new("mock", cfg, None, &Reported::default());
+        let conv = Conversation {
+            system: "s",
+            tools: &[],
+            items: &[],
+            session: "",
+        };
+        let mut sink = Capture::default();
+        let error = complete_at(&provider, &conv, &mut sink, &http, None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "temperature is not supported by this model"
+        );
+        assert!(sink.notes.is_empty());
+        let sent = handle.join().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["temperature"], json!(0.5));
+    }
+
+    #[test]
     fn a_dropped_partial_reply_is_not_replayed_or_spliced() {
         for kind in [
             "response.output_text.delta",
@@ -954,6 +990,7 @@ mod tests {
             max_tokens: None,
             context_window: None,
             effort: None,
+            temperature: None,
             price: None,
             usage_url: None,
             search_url: None,

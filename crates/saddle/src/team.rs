@@ -898,7 +898,11 @@ impl Manager {
         brief: &str,
         choice: Choice<'_>,
     ) -> Result<Result<String, String>> {
-        let Choice { provider, model } = choice;
+        let Choice {
+            provider,
+            model,
+            temperature,
+        } = choice;
         if origin_principal != "plugin.standard-agent"
             && origin_principal != "plugin.standard-swarm"
         {
@@ -944,6 +948,33 @@ impl Manager {
                 decision.explanation
             )));
         }
+        let mut provider = if provider.trim().is_empty() && model.trim().is_empty() {
+            match session.provider_twin() {
+                Some(provider) => provider,
+                None => {
+                    return Ok(Err(
+                        "no provider is active in this session to give a worker".into(),
+                    ));
+                }
+            }
+        } else {
+            match worker_provider(session, provider.trim(), model.trim()) {
+                Ok(provider) => provider,
+                Err(why) => return Ok(Err(why)),
+            }
+        };
+        if let Some(temperature) = temperature
+            && let Err(error) = provider.config.set_temperature(temperature)
+        {
+            return Ok(Err(format!(
+                "could not set the worker's temperature: {error:#}"
+            )));
+        }
+        if provider.missing_key().is_some() {
+            return Ok(Err(
+                "the provider needs a credential a worker cannot hold".into()
+            ));
+        }
         let dir = session.tmp_dir().join("team").join(name);
         if let Err(error) = fs::create_dir_all(&dir) {
             return Ok(Err(format!(
@@ -959,26 +990,6 @@ impl Manager {
             Err(error) => return Ok(Err(format!("could not read the worker's brief: {error}"))),
         };
         let brief_label = brief_path.display().to_string();
-        let provider = if provider.trim().is_empty() && model.trim().is_empty() {
-            match session.provider_twin() {
-                Some(provider) => provider,
-                None => {
-                    return Ok(Err(
-                        "no provider is active in this session to give a worker".into(),
-                    ));
-                }
-            }
-        } else {
-            match worker_provider(session, provider.trim(), model.trim()) {
-                Ok(provider) => provider,
-                Err(why) => return Ok(Err(why)),
-            }
-        };
-        if provider.missing_key().is_some() {
-            return Ok(Err(
-                "the provider needs a credential a worker cannot hold".into()
-            ));
-        }
         let provider_name = provider.name.clone();
         let model_label = format!("{}/{}", provider.name, provider.config.model);
         session.audit.event(
@@ -994,6 +1005,7 @@ impl Manager {
                 "brief_bytes": text.len(),
                 "provider": provider.name,
                 "model": provider.config.model,
+                "temperature": provider.config.temperature,
                 "workers": live + 1,
             }),
             "live worker started from a delegated brief",
@@ -1244,6 +1256,7 @@ fn first_line(text: &str) -> Cow<'_, str> {
 pub struct Choice<'a> {
     pub provider: &'a str,
     pub model: &'a str,
+    pub temperature: Option<f64>,
 }
 
 pub fn manage(
@@ -1251,9 +1264,10 @@ pub fn manage(
     who: &Principal,
     op: Operation,
     origin: &provider::Provenance,
+    temperature: Option<f64>,
 ) -> Result<Result<String, String>> {
     let caller = origin.principal.clone();
-    let record = arguments(&op);
+    let record = arguments(&op, temperature);
     let result = match op {
         Operation::Start(brief) => {
             let mut team = mem::take(&mut session.team);
@@ -1266,6 +1280,7 @@ pub fn manage(
                 Choice {
                     provider: &brief.provider,
                     model: &brief.model,
+                    temperature,
                 },
             );
             session.team = team;
@@ -1305,12 +1320,13 @@ pub fn manage(
     Ok(result)
 }
 
-pub fn arguments(op: &Operation) -> serde_json::Value {
+pub fn arguments(op: &Operation, temperature: Option<f64>) -> serde_json::Value {
     match op {
         Operation::Start(brief) => json!({
             "target": brief.name,
             "provider": brief.provider,
             "model": brief.model,
+            "temperature": temperature,
             "text_bytes": brief.brief.len(),
             "text_sha256": sha256_hex(brief.brief.as_bytes()),
         }),
@@ -1810,7 +1826,7 @@ mod tests {
             command: "rm -rf secret".into(),
             why: "test".into(),
         });
-        assert!(!arguments(&op).to_string().contains("secret"));
+        assert!(!arguments(&op, None).to_string().contains("secret"));
     }
 
     #[test]
@@ -1819,7 +1835,7 @@ mod tests {
             target: "runtime".into(),
             text: "secret finding".into(),
         });
-        let value = arguments(&op);
+        let value = arguments(&op, None);
         assert_eq!(value["target"], "runtime");
         assert!(!value.to_string().contains("secret"));
     }

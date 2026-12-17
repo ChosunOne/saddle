@@ -5816,6 +5816,15 @@ automatic process-group shutdown on `/reload` and session close all apply withou
 requires the exact `run-binary` grant and protected profile definition; sandboxed profiles retain
 their bounded `NamedCeiling` proxy during background servicing.
 
+**D259.** Sampling temperature is an optional provider setting. An unset value is omitted from
+model requests, so it does not change the provider's default. An explicit setting is sent only
+on supported transports; model-specific restrictions are decided by the endpoint, and a rejection
+is not retried with the setting silently removed. This does not change reasoning effort. A lead
+may override the resolved temperature for one worker via the `agent` tool's `start` action. The
+existing start path is unchanged when omitted. The new typed call reuses exactly the same shipped
+principal and `model-invoke` checks, validates the override before spawning, and audits the choice.
+It changes neither the lead's settings nor the worker's authority.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

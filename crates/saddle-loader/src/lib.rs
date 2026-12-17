@@ -59,7 +59,9 @@ use saddle_wit::saddle::host::transcript_read::{self, Host as TranscriptHost};
 use saddle_wit::saddle::host::turn_status::{self, Host as TurnStatusHost};
 use saddle_wit::saddle::host::ui::{self, Host as UiHost};
 use saddle_wit::saddle::host::web_search::{self, Host as SearchHost, Snapshot as SearchSnapshot};
-use saddle_wit::saddle::host::workers::{self, Host as WorkerHost, Operation as WorkerOperation};
+use saddle_wit::saddle::host::workers::{
+    self, Brief as WorkerBrief, Host as WorkerHost, Operation as WorkerOperation,
+};
 use saddle_wit::saddle::widgets::types::{self as widget_types, Panel};
 use saddle_wit::veto::exports::saddle::plugin::veto::{Decision as VetoDecision, PendingToolCall};
 use sha2::{Digest, Sha256};
@@ -186,7 +188,7 @@ pub enum Service {
     Contribute(Contribution),
     PersistGet(String),
     PersistApply(Vec<PersistChange>),
-    Worker(WorkerOperation),
+    Worker(WorkerOperation, Option<f64>),
     Model(ModelRequest),
     Decision(String),
     PublishPanel(Panel),
@@ -550,7 +552,24 @@ impl<H: HostServices> PersistHost for State<H> {
 }
 impl<H: HostServices> WorkerHost for State<H> {
     fn manage(&mut self, op: WorkerOperation) -> Result<Result<String, String>, wasmtime::Error> {
-        trap_body(|| match self.service(Service::Worker(op))? {
+        self.manage_worker(op, None)
+    }
+
+    fn start_with_temperature(
+        &mut self,
+        request: WorkerBrief,
+        temperature: f64,
+    ) -> Result<Result<String, String>, wasmtime::Error> {
+        self.manage_worker(WorkerOperation::Start(request), Some(temperature))
+    }
+}
+impl<H: HostServices> State<H> {
+    fn manage_worker(
+        &mut self,
+        op: WorkerOperation,
+        temperature: Option<f64>,
+    ) -> Result<Result<String, String>, wasmtime::Error> {
+        trap_body(|| match self.service(Service::Worker(op, temperature))? {
             Ok(ServiceReply::Worker(value)) => Ok(Ok(value)),
             Err(why) => Ok(Err(why)),
             _ => Err(anyhow!("wrong worker service reply")),

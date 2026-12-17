@@ -49,6 +49,9 @@ pub fn body_for(cfg: &ProviderConfig, underlying: Option<&str>, conv: &Conversat
     if let Some(n) = cfg.max_tokens {
         body["max_tokens"] = n.into();
     }
+    if let Some(temperature) = cfg.temperature {
+        body["temperature"] = temperature.into();
+    }
     if let Some(effort) = &cfg.effort {
         body["reasoning_effort"] = effort.as_str().into();
     }
@@ -336,6 +339,7 @@ mod tests {
             max_tokens: None,
             context_window: None,
             effort: None,
+            temperature: None,
             price: None,
             usage_url: None,
             search_url: None,

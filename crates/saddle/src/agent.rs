@@ -2894,6 +2894,7 @@ mod tests {
                 max_tokens: None,
                 context_window: Some(window),
                 effort: None,
+                temperature: None,
                 price: None,
                 usage_url: None,
                 search_url: None,
