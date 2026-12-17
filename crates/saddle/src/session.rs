@@ -964,7 +964,7 @@ impl Session {
         );
         let new_plugins = self.plugins.reconfigured(fresh.plugins.clone());
         let old_plugins = mem::replace(&mut self.plugins, new_plugins);
-        self.tasks = Tasks::default();
+        self.tasks.clear();
         self.plugin_events = Default::default();
         self.extensions = Default::default();
         self.launch_baselines.enroll(&fresh.launch_profiles);

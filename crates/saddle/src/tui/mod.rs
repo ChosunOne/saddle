@@ -194,6 +194,7 @@ pub(crate) fn run(
     let ev_tx_ui = ev_tx.clone();
     let steering = agent.steering();
     let team = session.team.steering();
+    let task_cancellations = session.tasks.cancellations.clone();
     let worker = thread::Builder::new()
         .name("saddle-agent".into())
         .spawn(move || work(agent, session, cmd_rx, ev_tx))
@@ -215,6 +216,7 @@ pub(crate) fn run(
         signing: Mutex::new(None),
         steering,
         team,
+        task_cancellations,
     };
     if let Some(saved) = resumed {
         if let Some(action) = app.agent(AgentEvent::Resumed(*saved)) {
@@ -1442,6 +1444,7 @@ struct Controller {
     signing: Mutex<Option<Arc<AtomicBool>>>,
     steering: Steer,
     team: Steering,
+    task_cancellations: tasks::Cancellations,
 }
 
 impl Controller {
@@ -1547,6 +1550,7 @@ impl Controller {
                 self.send(app, Command::BackgroundTurn);
                 Ok(())
             }
+            Action::CancelTask(id) => self.task_cancellations.request(&id),
             Action::Tasks(arg) => {
                 self.send(app, Command::Tasks(arg));
                 Ok(())
@@ -1587,6 +1591,19 @@ impl Controller {
             }
             Action::WorkerStop(name) => {
                 self.team.stop(&name);
+                Ok(())
+            }
+            Action::WorkerRemove { name, conversation } => {
+                if self.team.remove(&name, &conversation) {
+                    let workers = self.team.views();
+                    if let Some(selected) = &mut app.overview {
+                        *selected = (*selected).min(workers.len());
+                    }
+                    app.worker_scroll = 0;
+                    app.board_scroll = 0;
+                    app.selection = None;
+                    app.agent(AgentEvent::Workers(workers));
+                }
                 Ok(())
             }
             Action::RenameSession(id, name) => {
@@ -3041,6 +3058,7 @@ mod tests {
             signing: Mutex::new(None),
             steering: Steer::default(),
             team: Steering::default(),
+            task_cancellations: tasks::Cancellations::default(),
         }
     }
 
@@ -3096,6 +3114,7 @@ mod tests {
             signing: Mutex::new(None),
             steering: Steer::default(),
             team: Steering::default(),
+            task_cancellations: tasks::Cancellations::default(),
         };
         let mut app = an_app();
         c.perform(&mut app, Action::SignIn(7, "mine".into()));

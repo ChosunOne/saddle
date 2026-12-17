@@ -1,13 +1,14 @@
+use std::collections::BTreeSet;
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use saddle_cap::{Principal, RootName, Scope};
 use saddle_limits as budgets;
-use saddle_policy::{Kind, Request};
+use saddle_policy::{AuditLog, Kind, Request};
 use saddle_sandbox::Capture;
 use saddle_wit::saddle::host::exec::{Command, Reply};
 use saddle_wit::saddle::host::exec_tasks::Task as TaskReply;
@@ -142,12 +143,42 @@ pub fn elapsed_text(elapsed: Duration) -> String {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct Cancellations(Arc<Mutex<BTreeSet<String>>>);
+
+impl Cancellations {
+    pub(crate) fn request(&self, id: &str) -> Result<()> {
+        let mut pending = self
+            .0
+            .lock()
+            .map_err(|_| anyhow!("task controls unavailable"))?;
+        if pending.len() >= budgets::exec_tasks() && !pending.contains(id) {
+            bail!("too many task cancellations are pending");
+        }
+        pending.insert(id.to_owned());
+        Ok(())
+    }
+
+    fn take(&self) -> BTreeSet<String> {
+        self.0
+            .lock()
+            .map(|mut ids| mem::take(&mut *ids))
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Default)]
 pub struct Tasks {
     entries: Vec<Task>,
+    pub(crate) cancellations: Cancellations,
 }
 
 impl Tasks {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.cancellations.take();
+    }
+
     pub fn ids(&self) -> Vec<String> {
         self.entries.iter().map(|task| task.id.clone()).collect()
     }
@@ -259,7 +290,11 @@ fn snapshot(task: &Task, streams: StreamDetail) -> Result<TaskReply> {
 pub fn service(session: &mut Session) -> Result<()> {
     let mut tasks = mem::take(&mut session.tasks);
     let result = (|| {
+        let cancellations = tasks.cancellations.take();
         for task in &mut tasks.entries {
+            if cancellations.contains(&task.id) && task.worker.is_some() {
+                cancel_for_person(&mut session.audit, task)?;
+            }
             if let Some(bridge) = &mut task.bridge {
                 let serviced = match &task.ceiling {
                     Some(ceiling) => bridge.service_bounded(
@@ -714,6 +749,19 @@ pub fn notices(session: &mut Session, model: bool) -> Result<Vec<String>> {
     Ok(notices)
 }
 
+fn cancel_for_person(audit: &mut AuditLog, task: &Task) -> Result<()> {
+    audit.event(
+        Kind::Decision,
+        Some(&task.owner),
+        Some(Scope::Exec),
+        Some(true),
+        json!({"operation":"task-cancel","task":task.id,"call_id":task.call,"via":"human"}),
+        "background cancellation requested by the person",
+    )?;
+    task.stop.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
 pub fn human(session: &mut Session, argument: &str) -> Result<String> {
     service(session)?;
     if let Some(id) = argument.strip_prefix("cancel ") {
@@ -723,18 +771,10 @@ pub fn human(session: &mut Session, argument: &str) -> Result<String> {
             .iter()
             .find(|task| task.id == id.trim())
             .context("unknown task")?;
-        session
-            .audit
-            .event(
-                Kind::Decision,
-                Some(&task.owner),
-                Some(Scope::Exec),
-                Some(true),
-                json!({"operation":"task-cancel","task":task.id,"call_id":task.call,"via":"human"}),
-                "background cancellation requested by the person",
-            )
-            .map_err(|error| HostFailure(error.into()))?;
-        task.stop.store(true, Ordering::Relaxed);
+        if task.worker.is_none() {
+            return Ok(format!("{} is no longer running", task.id));
+        }
+        cancel_for_person(&mut session.audit, task).map_err(HostFailure)?;
         return Ok(format!("cancellation requested for {}", task.id));
     }
     if !argument.is_empty() {
@@ -783,8 +823,10 @@ mod tests {
     use saddle_wit::saddle::host::exec::Reply;
 
     use super::{
-        State, StreamDetail, Task, TaskOutput, View, Wake, elapsed_text, notice_line, snapshot,
+        Cancellations, State, StreamDetail, Task, TaskOutput, View, Wake, elapsed_text,
+        notice_line, snapshot,
     };
+    use saddle_limits as budgets;
 
     #[test]
     fn listing_omits_streams_and_completion_releases_live_capture() {
@@ -867,6 +909,20 @@ mod tests {
         assert_eq!(elapsed_text(Duration::from_secs(10)), "10s");
         assert_eq!(elapsed_text(Duration::from_secs(65)), "1m 05s");
         assert_eq!(elapsed_text(Duration::from_secs(3725)), "1h 02m");
+    }
+
+    #[test]
+    fn the_modal_can_queue_a_bounded_batch_of_cancellations() {
+        let pending = Cancellations::default();
+        for index in 0..budgets::exec_tasks() {
+            pending.request(&format!("task-{index}")).unwrap();
+        }
+        assert!(pending.request("one-too-many").is_err());
+        pending.request("task-0").unwrap();
+        let taken = pending.take();
+        assert_eq!(taken.len(), budgets::exec_tasks());
+        assert!(taken.contains("task-0"));
+        assert!(pending.take().is_empty());
     }
 
     #[test]

@@ -5825,6 +5825,19 @@ existing start path is unchanged when omitted. The new typed call reuses exactly
 principal and `model-invoke` checks, validates the override before spawning, and audits the choice.
 It changes neither the lead's settings nor the worker's authority.
 
+**D260.** In the TUI, `/tasks` opens a modal instead of writing the list into the transcript.
+It follows the session's existing task snapshots and shows retained task IDs, states and elapsed
+time. Up/Down select, `c` asks to cancel the selected running task, `y` confirms, and Escape
+backs out. The UI hands the task ID to the owning session's normal service loop, so cancellation
+can be serviced during a streamed reply without leaving the modal. The session audits it as a
+person's action before requesting termination. No output or new plugin authority is exposed;
+line-mode `/tasks` and explicit `/tasks cancel <id>` keep their existing interface.
+
+**D261.** In the team overview, `d` removes a stopped worker's row, leaving its saved conversation
+and audit intact. An idle worker is still live: stop it with `x` before removing it. Removal is keyed
+by the conversation as well as the name so a stale row cannot remove a replacement worker. A new
+worker can use the old name without inheriting the old worker's live state.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

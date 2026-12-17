@@ -22,7 +22,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::{
     Activity, App, COPY_NOTE, CompactState, CompactionView, Confirm, CopyLines, Entry, Link,
-    NoteKind, Placed, Seen, Selection, Source, Spent,
+    NoteKind, Placed, Seen, Selection, Source, Spent, TaskPicker,
 };
 use super::ask::{AskDialog, Stage as AskStage, Surface as AskSurface};
 use super::login::{Login, MODEL_ROWS, Purpose, Stage, matching};
@@ -2613,7 +2613,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     };
     frame.render_widget(Paragraph::new(activity), activity_area);
 
-    if app.ask.is_none() {
+    if app.ask.is_none() && app.task_picker.is_none() {
         frame.set_cursor_position(Position::new(
             editor_area.x + 1 + cursor_col as u16,
             editor_area.y + 1 + (cursor_row - top) as u16,
@@ -2680,6 +2680,16 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     }
     if let Some(picker) = &app.themes {
         surface = Some(draw_themes(frame, picker, area, &app.theme));
+    }
+    if let Some(picker) = &app.task_picker {
+        surface = Some(draw_tasks(
+            frame,
+            picker,
+            &app.task_views,
+            area,
+            app.now,
+            &app.theme,
+        ));
     }
     app.open_url_at = None;
     if let Some(login) = &app.login {
@@ -3721,6 +3731,66 @@ fn draw_settings(
     modal(frame, area, width, " Settings ", lines, cursor, theme).seen
 }
 
+fn draw_tasks(
+    frame: &mut Frame<'_>,
+    picker: &TaskPicker,
+    views: &[TaskView],
+    area: Rect,
+    now: Instant,
+    theme: &Theme,
+) -> Seen {
+    let width = area.width.saturating_sub(4).min(64);
+    let inner = width.saturating_sub(2) as usize;
+    if let Some(id) = &picker.confirming {
+        return modal(
+            frame,
+            area,
+            width,
+            " Cancel background task? ",
+            vec![
+                Line::raw(keep_head(id, inner)),
+                Line::styled("y confirm · esc back", Style::new().fg(theme.warning)),
+            ],
+            None,
+            theme,
+        )
+        .seen;
+    }
+
+    let page = usize::from(area.height.saturating_sub(3)).clamp(1, 12);
+    let top = (picker.selected + 1).saturating_sub(page);
+    let accent = Style::new().fg(theme.accent);
+    let mut lines = Vec::new();
+    for (index, view) in views.iter().enumerate().skip(top).take(page) {
+        let selected = index == picker.selected;
+        let label = format!(
+            "{}  {}  {}",
+            view.id,
+            view.state.label(),
+            tasks_elapsed_text(view.elapsed(now))
+        );
+        let style = if selected {
+            Style::new().add_modifier(Modifier::BOLD)
+        } else {
+            Style::new()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(if selected { "› " } else { "  " }, accent),
+            Span::styled(keep_head(&label, inner.saturating_sub(2)), style),
+        ]));
+    }
+    if views.is_empty() {
+        lines.push(Line::styled("no background tasks", dim(theme)));
+    }
+    let keys = match views.get(picker.selected) {
+        Some(view) if view.state == TaskState::Running => "↑↓ select · c cancel · esc close",
+        Some(_) => "↑↓ select · esc close",
+        None => "esc close",
+    };
+    lines.push(Line::styled(keys, dim(theme)));
+    modal(frame, area, width, " Background tasks ", lines, None, theme).seen
+}
+
 fn draw_themes(frame: &mut Frame<'_>, picker: &ThemePicker, area: Rect, theme: &Theme) -> Seen {
     let width = area.width.saturating_sub(4).min(72);
     let inner = width.saturating_sub(2) as usize;
@@ -4045,14 +4115,21 @@ fn draw_overview(frame: &mut Frame<'_>, app: &mut App, selected: usize, area: Re
     let sessions = app.team.len() + 1;
     let rows = sessions + 2;
     let selected = selected.min(rows - 1);
+    let hint = match selected
+        .checked_sub(1)
+        .and_then(|index| app.team.get(index))
+    {
+        Some(worker) if worker.finished => {
+            "tab/↑↓ select · enter open · PgUp/PgDn history · d remove · esc back"
+        }
+        Some(_) => "tab/↑↓ select · enter open · PgUp/PgDn history · i/x · esc back",
+        None => "tab/↑↓ select · enter open · PgUp/PgDn history · esc back",
+    };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(app.theme.border_accent))
         .title(" agent sessions ")
-        .title_bottom(Line::from(Span::styled(
-            "tab/↑↓ select · enter open · PgUp/PgDn history · i/x · esc back",
-            dim(&app.theme),
-        )));
+        .title_bottom(Line::from(Span::styled(hint, dim(&app.theme))));
     frame.render_widget(Clear, area);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -7147,6 +7224,49 @@ mod tests {
             .filter(|&(x, y)| buf[(x, y)].fg == Color::Rgb(0xff, 0x00, 0x00))
             .count();
         assert!(reds > 0, "the frame is drawn in the previewed theme");
+    }
+
+    #[test]
+    fn task_modal_draws_empty_state_live_rows_and_confirmation() {
+        let mut app = bare_app();
+        let mut terminal = Terminal::new(TestBackend::new(72, 12)).unwrap();
+        app.paste("/tasks");
+        assert_eq!(
+            app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            None
+        );
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("no background tasks"));
+
+        let now = app.now;
+        app.agent(AgentEvent::Tasks(vec![
+            TaskView {
+                id: "task-live".into(),
+                call: None,
+                state: TaskState::Running,
+                started: now - Duration::from_secs(3),
+                stopped: None,
+            },
+            TaskView {
+                id: "task-done".into(),
+                call: None,
+                state: TaskState::Succeeded,
+                started: now - Duration::from_secs(5),
+                stopped: Some(now - Duration::from_secs(4)),
+            },
+        ]));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let text = screen(&terminal);
+        assert!(text.contains("› task-live  running  3.0s"));
+        assert!(text.contains("task-done  completed  1.0s"));
+        assert!(text.contains("c cancel"));
+
+        app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let text = screen(&terminal);
+        assert!(text.contains("Cancel background task?"));
+        assert!(text.contains("task-live"));
+        assert!(text.contains("y confirm · esc back"));
     }
 
     fn screen(terminal: &Terminal<TestBackend>) -> String {

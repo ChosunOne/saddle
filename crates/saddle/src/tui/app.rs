@@ -151,12 +151,14 @@ pub enum Action {
     SessionInfo,
     Mcp(String),
     Tasks(String),
+    CancelTask(String),
     Workers,
     OpenWorker(String),
     WorkerInput(String),
     WorkerBack,
     WorkerInterrupt(String),
     WorkerStop(String),
+    WorkerRemove { name: String, conversation: String },
     Profile(String),
     BackgroundTurn,
     DeleteSession(String),
@@ -546,7 +548,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/tasks",
         args: "[cancel <id>]",
-        about: "list background shell tasks or cancel one",
+        about: "open background shell tasks or cancel one by id",
     },
     SlashCommand {
         name: "/workers",
@@ -595,6 +597,12 @@ pub const COMMANDS: &[SlashCommand] = &[
     },
 ];
 
+#[derive(Default)]
+pub(super) struct TaskPicker {
+    pub selected: usize,
+    pub confirming: Option<String>,
+}
+
 pub struct App {
     pub header: Header,
     pub skills: Vec<Skill>,
@@ -607,6 +615,8 @@ pub struct App {
     pub steering: VecDeque<String>,
     pub busy: Option<Activity>,
     pub running_tasks: usize,
+    pub(super) task_views: Vec<TaskView>,
+    pub(super) task_picker: Option<TaskPicker>,
     pub cancelling: bool,
     pub stopped: Option<String>,
     pub expand_tools: bool,
@@ -715,6 +725,8 @@ impl App {
             steering: VecDeque::new(),
             busy: None,
             running_tasks: 0,
+            task_views: Vec::new(),
+            task_picker: None,
             cancelling: false,
             stopped: None,
             expand_tools,
@@ -802,6 +814,7 @@ impl App {
             || self.resume.is_some()
             || self.settings.is_some()
             || self.themes.is_some()
+            || self.task_picker.is_some()
             || self.ask.is_some()
     }
 
@@ -833,6 +846,7 @@ impl App {
             || self.confirm.is_some()
             || self.permissions.is_some()
             || self.themes.is_some()
+            || self.task_picker.is_some()
     }
 
     fn compaction(&mut self, event: CompactEvent) {
@@ -1159,6 +1173,9 @@ impl App {
         if key.code != KeyCode::Esc {
             self.last_escape = None;
         }
+        if self.task_picker.is_some() {
+            return self.task_key(key);
+        }
         if self.confirm.is_some() {
             return self.answer(key);
         }
@@ -1166,6 +1183,9 @@ impl App {
             let sessions = self.team.len() + 1;
             let rows = sessions + 2;
             let selected = selected.min(rows - 1);
+            let worker = selected
+                .checked_sub(1)
+                .and_then(|index| self.team.get(index));
             let next = (selected + 1) % rows;
             let previous = (selected + rows - 1) % rows;
             return match key.code {
@@ -1230,11 +1250,21 @@ impl App {
                     self.selection = None;
                     None
                 }
-                KeyCode::Char('i') if selected > 0 && selected < sessions => Some(
-                    Action::WorkerInterrupt(self.team[selected - 1].name.clone()),
-                ),
-                KeyCode::Char('x') if selected > 0 && selected < sessions => {
-                    Some(Action::WorkerStop(self.team[selected - 1].name.clone()))
+                KeyCode::Char('i') => worker
+                    .filter(|worker| !worker.finished)
+                    .map(|worker| Action::WorkerInterrupt(worker.name.clone())),
+                KeyCode::Char('x') => worker
+                    .filter(|worker| !worker.finished)
+                    .map(|worker| Action::WorkerStop(worker.name.clone())),
+                KeyCode::Char('d')
+                    if key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
+                {
+                    worker
+                        .filter(|worker| worker.finished)
+                        .map(|worker| Action::WorkerRemove {
+                            name: worker.name.clone(),
+                            conversation: worker.conversation.clone(),
+                        })
                 }
                 _ => None,
             };
@@ -1509,9 +1539,50 @@ impl App {
             login.paste(text);
         } else if let Some(picker) = &mut self.resume {
             picker.paste(text);
-        } else if self.settings.is_none() && self.themes.is_none() {
+        } else if self.settings.is_none() && self.themes.is_none() && self.task_picker.is_none() {
             self.editor.insert_str(text);
         }
+    }
+
+    fn task_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let picker = self.task_picker.as_mut()?;
+        if let Some(id) = &picker.confirming {
+            if key.code == KeyCode::Esc {
+                picker.confirming = None;
+                self.selection = None;
+            } else if key.code == KeyCode::Char('y')
+                && key.kind == KeyEventKind::Press
+                && key.modifiers.is_empty()
+            {
+                let action = self
+                    .task_views
+                    .get(picker.selected)
+                    .filter(|task| task.id == *id && task.state == TaskState::Running)
+                    .map(|task| Action::CancelTask(task.id.clone()));
+                picker.confirming = None;
+                self.selection = None;
+                return action;
+            }
+            return None;
+        }
+        match key.code {
+            KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
+            KeyCode::Down => {
+                picker.selected =
+                    (picker.selected + 1).min(self.task_views.len().saturating_sub(1));
+            }
+            KeyCode::Char('c') if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+                picker.confirming = self
+                    .task_views
+                    .get(picker.selected)
+                    .filter(|task| task.state == TaskState::Running)
+                    .map(|task| task.id.clone());
+            }
+            KeyCode::Esc => self.task_picker = None,
+            _ => return None,
+        }
+        self.selection = None;
+        None
     }
 
     pub fn open_themes(&mut self, mut picker: ThemePicker) {
@@ -1578,8 +1649,12 @@ impl App {
             || self.resume.is_some()
             || self.settings.is_some()
             || self.permissions.is_some()
-            || self.themes.is_some();
+            || self.themes.is_some()
+            || self.task_picker.is_some();
         match ev.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if self.task_picker.is_some() => {
+                None
+            }
             MouseEventKind::ScrollUp => {
                 self.scroll_by(3);
                 None
@@ -1589,9 +1664,10 @@ impl App {
                 None
             }
             MouseEventKind::Down(MouseButton::Left)
-                if self
-                    .jump_badge
-                    .is_some_and(|r| r.contains(Position::new(ev.column, ev.row))) =>
+                if self.task_picker.is_none()
+                    && self
+                        .jump_badge
+                        .is_some_and(|r| r.contains(Position::new(ev.column, ev.row))) =>
             {
                 self.scroll = 0;
                 self.selection = None;
@@ -2048,7 +2124,16 @@ impl App {
             "/session" => Some(Action::SessionInfo),
             "/mcp" => Some(Action::Mcp(text["/mcp".len()..].trim().to_owned())),
             "/goal" => Some(Action::Goal(text["/goal".len()..].trim().to_owned())),
-            "/tasks" => Some(Action::Tasks(text["/tasks".len()..].trim().to_owned())),
+            "/tasks" => {
+                let argument = text["/tasks".len()..].trim();
+                if argument.is_empty() {
+                    self.task_picker = Some(TaskPicker::default());
+                    self.selection = None;
+                    None
+                } else {
+                    Some(Action::Tasks(argument.to_owned()))
+                }
+            }
             "/workers" => {
                 self.open_overview();
                 Some(Action::Workers)
@@ -2295,6 +2380,22 @@ impl App {
                         }
                     }
                 }
+                if let Some(picker) = &mut self.task_picker {
+                    picker.selected = self
+                        .task_views
+                        .get(picker.selected)
+                        .and_then(|selected| views.iter().position(|task| task.id == selected.id))
+                        .unwrap_or_else(|| picker.selected.min(views.len().saturating_sub(1)));
+                    if picker.confirming.as_ref().is_some_and(|id| {
+                        !views
+                            .get(picker.selected)
+                            .is_some_and(|task| task.id == *id && task.state == TaskState::Running)
+                    }) {
+                        picker.confirming = None;
+                        self.selection = None;
+                    }
+                }
+                self.task_views = views;
             }
             AgentEvent::TurnEnd(end) => {
                 self.ask = None;
@@ -3275,6 +3376,124 @@ mod tests {
         assert!(
             matches!(a.key(key(KeyCode::Enter)),Some(Action::Tasks(argument)) if argument=="cancel task-123")
         );
+        assert!(a.task_picker.is_none());
+    }
+
+    fn task(id: &str, state: TaskState) -> TaskView {
+        TaskView {
+            id: id.to_owned(),
+            call: None,
+            state,
+            started: Instant::now(),
+            stopped: (state != TaskState::Running).then(Instant::now),
+        }
+    }
+
+    #[test]
+    fn task_modal_takes_input_and_requires_explicit_confirmation_for_running_tasks() {
+        let mut a = app();
+        a.busy = Some(Activity::Waiting);
+        a.agent(AgentEvent::Tasks(vec![
+            task("task-done", TaskState::Succeeded),
+            task("task-live", TaskState::Running),
+        ]));
+        type_text(&mut a, "/tasks");
+        assert_eq!(a.key(key(KeyCode::Enter)), None);
+        assert!(a.dialog_open());
+        a.paste("not a prompt");
+        assert!(a.editor.is_empty());
+
+        assert_eq!(a.key(key(KeyCode::Char('c'))), None);
+        assert!(a.task_picker.as_ref().unwrap().confirming.is_none());
+        a.key(key(KeyCode::Down));
+        a.key(key(KeyCode::Down));
+        assert_eq!(a.task_picker.as_ref().unwrap().selected, 1);
+        assert_eq!(a.key(key(KeyCode::Enter)), None);
+        assert_eq!(a.key(key(KeyCode::Char('c'))), None);
+        assert_eq!(
+            a.task_picker.as_ref().unwrap().confirming.as_deref(),
+            Some("task-live")
+        );
+        assert_eq!(a.key(key(KeyCode::Esc)), None);
+        assert_eq!(a.key(key(KeyCode::Char('y'))), None);
+
+        a.key(key(KeyCode::Char('c')));
+        assert_eq!(
+            a.key(key(KeyCode::Char('y'))),
+            Some(Action::CancelTask("task-live".into()))
+        );
+        a.key(key(KeyCode::Up));
+        assert_eq!(a.task_picker.as_ref().unwrap().selected, 0);
+        assert_eq!(a.key(key(KeyCode::Esc)), None);
+        assert!(!a.dialog_open());
+        assert!(!a.cancelling);
+    }
+
+    #[test]
+    fn task_modal_follows_the_selected_id_and_drops_stale_confirmation() {
+        let mut a = app();
+        let live = task("task-live", TaskState::Running);
+        let other = task("task-other", TaskState::Running);
+        a.agent(AgentEvent::Tasks(vec![other.clone(), live.clone()]));
+        type_text(&mut a, "/tasks");
+        a.key(key(KeyCode::Enter));
+        a.key(key(KeyCode::Down));
+        a.key(key(KeyCode::Char('c')));
+
+        a.agent(AgentEvent::Tasks(vec![live.clone(), other.clone()]));
+        let picker = a.task_picker.as_ref().unwrap();
+        assert_eq!(picker.selected, 0);
+        assert_eq!(picker.confirming.as_deref(), Some("task-live"));
+
+        a.agent(AgentEvent::Tasks(vec![
+            TaskView {
+                state: TaskState::Succeeded,
+                ..live
+            },
+            other.clone(),
+        ]));
+        assert!(a.task_picker.as_ref().unwrap().confirming.is_none());
+        assert_eq!(a.key(key(KeyCode::Char('y'))), None);
+
+        a.key(key(KeyCode::Down));
+        a.key(key(KeyCode::Char('c')));
+        a.agent(AgentEvent::Tasks(Vec::new()));
+        let picker = a.task_picker.as_ref().unwrap();
+        assert_eq!(picker.selected, 0);
+        assert!(picker.confirming.is_none());
+        assert_eq!(a.key(key(KeyCode::Char('y'))), None);
+    }
+
+    #[test]
+    fn the_overview_removes_only_finished_workers_with_their_conversation() {
+        let mut a = app();
+        a.agent(AgentEvent::Workers(vec![
+            Render {
+                name: "done".into(),
+                conversation: "old-conversation".into(),
+                state: "finished".into(),
+                finished: true,
+                ..Render::default()
+            },
+            Render {
+                name: "live".into(),
+                conversation: "live-conversation".into(),
+                state: "running".into(),
+                ..Render::default()
+            },
+        ]));
+        a.overview = Some(1);
+        assert_eq!(
+            a.key(key(KeyCode::Char('d'))),
+            Some(Action::WorkerRemove {
+                name: "done".into(),
+                conversation: "old-conversation".into(),
+            })
+        );
+        a.overview = Some(2);
+        assert_eq!(a.key(key(KeyCode::Char('d'))), None);
+        a.overview = Some(0);
+        assert_eq!(a.key(key(KeyCode::Char('d'))), None);
     }
 
     #[test]

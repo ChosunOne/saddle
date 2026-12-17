@@ -36,11 +36,15 @@ pub struct BusMessage {
     pub text: String,
 }
 
+struct Delivered {
+    message: BusMessage,
+    unannounced: bool,
+    unshown: bool,
+}
+
 #[derive(Default)]
 struct Bus {
-    messages: VecDeque<BusMessage>,
-    unannounced: usize,
-    unshown: usize,
+    messages: VecDeque<Delivered>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +65,20 @@ pub struct QueueItem {
 }
 
 impl Queue {
+    fn forget_worker(&mut self, name: &str) {
+        self.items.retain_mut(|item| {
+            if let QueueState::Claimed { by } = &item.state {
+                if by != name {
+                    return true;
+                }
+                item.state = QueueState::Lost;
+                item.claimed_at = None;
+            }
+            item.owner != name
+        });
+        self.trim();
+    }
+
     fn view(&self) -> Vec<QueueItem> {
         self.items
             .iter()
@@ -140,6 +158,7 @@ pub struct Steering {
     shared: Arc<Mutex<BTreeMap<String, Peer>>>,
     bus: Arc<Mutex<Bus>>,
     queue: Arc<Mutex<Queue>>,
+    completions: Arc<Mutex<Completions>>,
 }
 
 impl Steering {
@@ -173,6 +192,46 @@ impl Steering {
         }
     }
 
+    pub fn remove(&self, name: &str, conversation: &str) -> bool {
+        let Ok(mut map) = self.shared.lock() else {
+            return false;
+        };
+        if !map
+            .get(name)
+            .is_some_and(|peer| peer.conversation == conversation && peer.finished())
+        {
+            return false;
+        }
+        self.forget_worker(name);
+        map.remove(name);
+        true
+    }
+
+    fn register(&self, name: &str, peer: Peer) {
+        if let Ok(mut map) = self.shared.lock() {
+            if map.contains_key(name) {
+                self.forget_worker(name);
+            }
+            map.insert(name.to_owned(), peer);
+        }
+    }
+
+    fn forget_worker(&self, name: &str) {
+        if let Ok(mut done) = self.completions.lock() {
+            done.entries.retain(|entry| entry.name != name);
+            done.dropped.remove(name);
+        }
+        if let Ok(mut bus) = self.bus.lock() {
+            bus.messages.retain(|entry| {
+                let message = &entry.message;
+                message.from != name && message.to != name
+            });
+        }
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.forget_worker(name);
+        }
+    }
+
     pub fn views(&self) -> Vec<Render> {
         views(&self.shared)
     }
@@ -180,7 +239,12 @@ impl Steering {
     pub fn bus(&self) -> Vec<BusMessage> {
         self.bus
             .lock()
-            .map(|bus| bus.messages.iter().cloned().collect())
+            .map(|bus| {
+                bus.messages
+                    .iter()
+                    .map(|entry| entry.message.clone())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -250,6 +314,7 @@ impl Beat {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Render {
     pub name: String,
+    pub conversation: String,
     pub brief: String,
     pub model: String,
     pub state: String,
@@ -341,7 +406,13 @@ struct Peer {
 
 impl Peer {
     fn render(&self) -> Render {
-        self.render.lock().map(|r| r.clone()).unwrap_or_default()
+        let mut render = self.render.lock().map(|r| r.clone()).unwrap_or_default();
+        render.conversation = self.conversation.clone();
+        render
+    }
+
+    fn finished(&self) -> bool {
+        self.render.lock().map(|r| r.finished).unwrap_or(false)
     }
 
     fn live(&self) -> bool {
@@ -382,9 +453,14 @@ pub struct Manager {
     shared: Arc<Mutex<BTreeMap<String, Peer>>>,
     bus: Arc<Mutex<Bus>>,
     queue: Arc<Mutex<Queue>>,
-    completions: Arc<Mutex<VecDeque<Completion>>>,
-    dropped: Arc<Mutex<usize>>,
+    completions: Arc<Mutex<Completions>>,
     owns: bool,
+}
+
+#[derive(Default)]
+struct Completions {
+    entries: VecDeque<Completion>,
+    dropped: BTreeMap<String, usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -404,7 +480,6 @@ impl Default for Manager {
             bus: Default::default(),
             queue: Default::default(),
             completions: Default::default(),
-            dropped: Default::default(),
             owns: true,
         }
     }
@@ -417,7 +492,6 @@ impl Manager {
             bus: self.bus.clone(),
             queue: self.queue.clone(),
             completions: self.completions.clone(),
-            dropped: self.dropped.clone(),
             owns: false,
         }
     }
@@ -426,6 +500,7 @@ impl Manager {
             shared: self.shared.clone(),
             bus: self.bus.clone(),
             queue: self.queue.clone(),
+            completions: self.completions.clone(),
         }
     }
 
@@ -461,28 +536,22 @@ impl Manager {
             return;
         };
         let unread = |completion: &&Completion| !completion.announced;
-        if done.iter().any(|completion| {
+        if done.entries.iter().any(|completion| {
             unread(&completion) && completion.name == name && completion.state == state
         }) {
             return;
         }
-        done.push_back(Completion {
+        done.entries.push_back(Completion {
             name: name.to_owned(),
             state: state.to_owned(),
             announced: false,
             shown: false,
         });
-        while done.len() > COMPLETIONS {
-            match done.iter().position(|completion| completion.announced) {
-                Some(index) => {
-                    done.remove(index);
-                }
-                None => {
-                    done.pop_front();
-                    if let Ok(mut dropped) = self.dropped.lock() {
-                        *dropped += 1;
-                    }
-                }
+        if done.entries.len() > COMPLETIONS {
+            if let Some(index) = done.entries.iter().position(|entry| entry.announced) {
+                done.entries.remove(index);
+            } else if let Some(entry) = done.entries.pop_front() {
+                *done.dropped.entry(entry.name).or_default() += 1;
             }
         }
     }
@@ -491,12 +560,11 @@ impl Manager {
         if !self.owns {
             return false;
         }
-        if self.dropped.lock().map(|count| *count > 0).unwrap_or(false) {
-            return true;
-        }
         self.completions
             .lock()
-            .map(|done| done.iter().any(|completion| !completion.announced))
+            .map(|done| {
+                !done.dropped.is_empty() || done.entries.iter().any(|entry| !entry.announced)
+            })
             .unwrap_or(false)
     }
 
@@ -515,7 +583,7 @@ impl Manager {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for completion in done.iter_mut() {
+        for completion in &mut done.entries {
             let unseen = if model {
                 !completion.announced
             } else {
@@ -531,15 +599,12 @@ impl Manager {
             }
             out.push(notice_line(&completion.name, &completion.state));
         }
-        if model
-            && let Ok(mut dropped) = self.dropped.lock()
-            && *dropped > 0
-        {
+        if model && !done.dropped.is_empty() {
+            let dropped: usize = mem::take(&mut done.dropped).into_values().sum();
             out.push(format!(
                 "{dropped} earlier worker completions did not fit the notice list; read the team \
                  with agent status or roster"
             ));
-            *dropped = 0;
         }
         out
     }
@@ -549,10 +614,13 @@ impl Manager {
             return None;
         }
         let mut bus = self.bus.lock().ok()?;
-        let count = mem::take(if model {
-            &mut bus.unannounced
-        } else {
-            &mut bus.unshown
+        let count = bus.messages.iter_mut().fold(0, |count, entry| {
+            count
+                + usize::from(mem::take(if model {
+                    &mut entry.unannounced
+                } else {
+                    &mut entry.unshown
+                }))
         });
         let messages = match count {
             0 => return None,
@@ -616,7 +684,8 @@ impl Manager {
     }
 
     pub fn say(&self, from: &str, to: &str, text: &str) -> Result<String, String> {
-        let peer = self.lookup(to).ok_or_else(|| {
+        let map = self.shared.lock().map_err(|_| "the team is unavailable")?;
+        let peer = map.get(to).ok_or_else(|| {
             if to == "lead" {
                 "a worker cannot message the lead: the lead is told when a worker comes to rest \
                  and reads it with status (action: status), so put findings and questions in your \
@@ -635,17 +704,17 @@ impl Manager {
             return Err(format!("{to} has finished; start a new worker"));
         }
         if let Ok(mut bus) = self.bus.lock() {
-            bus.messages.push_back(BusMessage {
-                from: from.to_owned(),
-                to: to.to_owned(),
-                text: text.chars().take(BUS_CHARS).collect(),
+            bus.messages.push_back(Delivered {
+                message: BusMessage {
+                    from: from.to_owned(),
+                    to: to.to_owned(),
+                    text: text.chars().take(BUS_CHARS).collect(),
+                },
+                unannounced: !self.owns,
+                unshown: !self.owns,
             });
             while bus.messages.len() > BUS_MESSAGES {
                 bus.messages.pop_front();
-            }
-            if !self.owns {
-                bus.unannounced = bus.unannounced.saturating_add(1);
-                bus.unshown = bus.unshown.saturating_add(1);
             }
         }
         Ok(format!("delivered to {to}"))
@@ -840,7 +909,8 @@ impl Manager {
         }
         let mut chosen = Vec::new();
         let mut used = 0;
-        for message in bus.iter().rev() {
+        for entry in bus.iter().rev() {
+            let message = &entry.message;
             let size = message.from.len() + message.to.len() + message.text.len() + 4;
             if !chosen.is_empty() && used + size > BUS_TEXT_CHARS {
                 break;
@@ -1059,17 +1129,15 @@ impl Manager {
         {
             return Ok(Err(format!("could not start {name}: {error}")));
         }
-        if let Ok(mut map) = self.shared.lock() {
-            map.insert(
-                name.to_owned(),
-                Peer {
-                    conversation: conversation.clone(),
-                    handle,
-                    render,
-                    jobs: jobs.clone(),
-                },
-            );
-        }
+        self.steering().register(
+            name,
+            Peer {
+                conversation: conversation.clone(),
+                handle,
+                render,
+                jobs: jobs.clone(),
+            },
+        );
         let _ = jobs.send(Job::Start(text));
         Ok(Ok(format!(
             "started {name} on {model_label} (conversation {conversation}) · inspect, interrupt or stop it from the team view (ctrl+b); peers reach it with agent send"
@@ -1161,6 +1229,7 @@ fn run(
 fn finish(mut agent: Agent, session: Session, view: &Arc<Mutex<Render>>) {
     agent.release_provider();
     let closed = session.close();
+    drop(agent);
     set(view, |render| {
         render.state = "finished".into();
         render.finished = true;
@@ -1500,7 +1569,6 @@ mod tests {
             bus: Default::default(),
             queue: Default::default(),
             completions: Default::default(),
-            dropped: Default::default(),
             owns: true,
         }
     }
@@ -1733,6 +1801,60 @@ mod tests {
         assert_eq!(live_count(&team.shared.lock().unwrap()), 2);
         let refused = team.say("lead", "done", "hello").unwrap_err();
         assert_eq!(refused, "done has finished; start a new worker");
+    }
+
+    #[test]
+    fn removing_a_stopped_worker_requires_its_conversation_and_frees_its_name() {
+        let team = with_peers(vec![("done", "finished", true), ("live", "running", false)]);
+        let steering = team.steering();
+        assert!(!steering.remove("done", "other conversation"));
+        assert!(!steering.remove("live", "conversation"));
+        assert!(steering.remove("done", "conversation"));
+        assert_eq!(team.conversation("done"), None);
+        assert!(team.conversation("live").is_some());
+        assert!(!steering.remove("done", "conversation"));
+    }
+
+    #[test]
+    fn a_reused_worker_name_does_not_inherit_the_old_worker_s_state() {
+        let team = with_peers(vec![("runtime", "idle", false)]);
+        team.say("lead", "runtime", "old message").unwrap();
+        team.enqueue("runtime", "echo old", "").unwrap();
+        team.completed("runtime", "idle");
+        team.shared
+            .lock()
+            .unwrap()
+            .get("runtime")
+            .unwrap()
+            .render
+            .lock()
+            .unwrap()
+            .finished = true;
+        let steering = team.steering();
+        assert_eq!(steering.bus().len(), 1);
+        assert_eq!(steering.queue().len(), 1);
+        assert!(
+            team.notices(true)
+                .iter()
+                .any(|notice| notice.contains("runtime"))
+        );
+        let replacement = Peer {
+            conversation: "replacement".into(),
+            ..peer("starting", false)
+        };
+        if let Ok(mut render) = replacement.render.lock() {
+            render.name = "runtime".into();
+        }
+        steering.register("runtime", replacement);
+        assert!(steering.bus().is_empty());
+        assert!(steering.queue().is_empty());
+        assert!(team.notices(true).is_empty());
+        let views = team.views();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].name, "runtime");
+        assert_eq!(views[0].conversation, "replacement");
+        assert_eq!(views[0].state, "starting");
+        assert!(team.say("lead", "runtime", "new message").is_ok());
     }
 
     #[test]

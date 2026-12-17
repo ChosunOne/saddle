@@ -847,7 +847,8 @@ The settings a session can change for itself, and where they are written:
 - `/compact` — summarize now, at the next turn, or the conversation in hand (D33).
 - `/mcp` — the servers, their restart, and their state for this session (D118).
 - `/tasks` — background commands, whether finishing one resumes the agent, and how to cancel one
-  (D153, D174).
+  (D153, D174). In the TUI it opens a live modal; `c` then `y` cancels the selected running task
+  (D260).
 - `/profile` — the set of grants in force; `/profile <name>` switches this session to one of
   config.toml's `[profiles.<name>]` sets, and `none` goes back to `[agent]` (D175).
 - `/help` — the keys and every command, from the interface itself.

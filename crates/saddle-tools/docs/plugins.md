@@ -924,7 +924,9 @@ session as a full transcript, where typing steers it (or wakes it when idle); `P
 `Home`/`End`) walk back through the selected session's turns and reasoning, or through a board's
 full text; `i` interrupts its turn, `x` stops it, and `esc` closes the page. `esc` from that view returns to the page, and `esc`
 again to your own conversation; the workers keep running. Stopping a worker keeps its saved
-conversation.
+conversation. For a stopped worker, `d` removes its row from the overview; its saved conversation
+remains available, and the name can be reused without inheriting the old worker's messages, queue
+claims or completion notice (D261).
 
 A worker cannot `send` to the lead: `agent send` resolves live worker names only, and the lead is
 never one of them. A worker ends its turn with its finding, question or blocker, and the lead is

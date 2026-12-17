@@ -133,7 +133,8 @@ service (D195), available only to those shipped components and decided as the ag
 selected one drawn live beside it, plus rows for the team's **message bus** and its **shared command
 queue** (D196); tab and the arrows move through the list, enter opens one to steer it,
 `PgUp`/`PgDn` walk the selected transcript's turns and a board's full text, and interrupts or stops
-one turn while the rest keep running. `agent` also takes `enqueue`, `claim`,
+one turn while the rest keep running. `d` removes a stopped worker from the overview without
+deleting its transcript and the name can be reused (D261). `agent` also takes `enqueue`, `claim`,
 `finish`, `queue` and `bus`: a claimed command is run by that member's own `bash` under its own
 grants, and the queue only orders the work. Worker-to-worker sends add a short, coalesced bus notice
 for the lead at its next model request, without starting an idle turn (D208). `bus` reads a snapshot;
@@ -259,7 +260,9 @@ binding or connecting a socket itself; the network namespace, the relay and the 
 unchanged. Because the kernel completes each connection first, there is one decision per listener and
 no per-peer policy: the reach is whatever the address implies, and `saddle check` lists the declared
 endpoints.
-`/tasks` and `/tasks cancel <id>` give the person status/control in TUI and line mode. Tasks stop
+In the TUI, `/tasks` opens a live list; use Up/Down to select and `c`, then `y`, to cancel a
+running task. Escape backs out (D260). Line-mode `/tasks` still prints the list, and
+`/tasks cancel <id>` works in either interface. Tasks stop
 and are audited before policy replacement on reload and before session close. They do not survive
 restart/resume; `exec-tasks` in `[tool-limits]` bounds retained records (16 by default). Never give a
 monitor its own policy engine or let task ids lend another principal's output/cancellation reach.
