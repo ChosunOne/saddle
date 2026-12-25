@@ -506,6 +506,7 @@ impl Price {
 }
 
 pub const EFFORTS: &[&str] = &["default", "low", "medium", "high"];
+pub const CLAUDE_CODE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultracode"];
 
 pub fn next_effort(current: Option<&str>) -> Option<String> {
     let at = current
@@ -815,7 +816,6 @@ fn validate_claude_entry(entry: &ProviderEntry) -> Result<()> {
         || entry.api_key_env.is_some()
         || entry.max_tokens.is_some()
         || entry.context_window.is_some()
-        || entry.effort.is_some()
         || entry.pricing.is_some()
         || entry.usage_url.is_some()
         || entry.search_url.is_some()
@@ -827,7 +827,19 @@ fn validate_claude_entry(entry: &ProviderEntry) -> Result<()> {
         || entry.oauth.is_some()
         || entry.litellm.is_some()
     {
-        bail!("[providers.claude-code] only accepts `model`");
+        bail!("[providers.claude-code] only accepts `model` and `effort`");
+    }
+    if let Some(effort) = &entry.effort {
+        let effort = effort.trim().to_ascii_lowercase();
+        if !effort.is_empty()
+            && effort != "default"
+            && !CLAUDE_CODE_EFFORTS.contains(&effort.as_str())
+        {
+            bail!(
+                "[providers.claude-code]: effort must be one of {} or default",
+                CLAUDE_CODE_EFFORTS.join(", ")
+            );
+        }
     }
     if let Some(model) = &entry.model {
         validate_claude_model(model)?;
@@ -848,7 +860,11 @@ fn claude_code_endpoint(entry: &ProviderEntry) -> Result<ProviderConfig> {
         api_key_env: None,
         max_tokens: None,
         context_window: None,
-        effort: None,
+        effort: entry
+            .effort
+            .as_ref()
+            .map(|effort| effort.trim().to_ascii_lowercase())
+            .filter(|effort| !effort.is_empty() && effort != "default"),
         temperature: None,
         price: None,
         usage_url: None,

@@ -5846,6 +5846,14 @@ session, and refuses a non-default level for Claude Code, whose provider setting
 This gives a worker launched as a headless `saddle run` the same per-worker effort choice without a
 generated config overlay, and changes no authority or grant.
 
+**D263.** Claude Code supports reasoning effort levels (`low`, `medium`, `high`, `xhigh`, `max` and
+`ultracode`, depending on the model), so the `claude-code` provider accepts `effort` in its protected
+table and Saddle passes it to the CLI as `--effort`; `default` means no flag and lets Claude Code's
+own resolution apply. This supersedes D262's refusal of a non-default level for Claude Code. A
+per-run `--effort` accepts those levels for Claude Code, validated after the provider resolves, and
+the config value is audited with the launch argv like every other turn. No grant, profile or
+sandbox authority changes.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |

@@ -3,6 +3,9 @@ use std::process::Child;
 use std::time::Duration;
 
 use anyhow::Result;
+use anyhow::ensure;
+
+use crate::provider::CLAUDE_CODE_EFFORTS;
 #[cfg(not(unix))]
 use anyhow::bail;
 use serde_json::Value;
@@ -31,6 +34,7 @@ pub fn turn(
     state_root: &Path,
     spawn: impl FnOnce(&[String], &Path) -> Result<Child>,
     model: &str,
+    effort: Option<&str>,
     system: &str,
     prompt: &str,
     mcp_config: Option<&Value>,
@@ -39,17 +43,23 @@ pub fn turn(
     pump: impl FnMut(Event) -> Result<()>,
     cancelled: impl Fn() -> bool,
 ) -> Result<()> {
+    if let Some(effort) = effort {
+        ensure!(
+            !effort.is_empty() && !effort.starts_with('-') && CLAUDE_CODE_EFFORTS.contains(&effort),
+            "invalid Claude Code effort level"
+        );
+    }
     #[cfg(unix)]
     {
         unix_turn(
-            state_root, spawn, model, system, prompt, mcp_config, max_turns, timeout, pump,
+            state_root, spawn, model, effort, system, prompt, mcp_config, max_turns, timeout, pump,
             cancelled,
         )
     }
     #[cfg(not(unix))]
     {
         let _ = (
-            state_root, spawn, model, system, prompt, mcp_config, max_turns, timeout, pump,
+            state_root, spawn, model, effort, system, prompt, mcp_config, max_turns, timeout, pump,
             cancelled,
         );
         bail!("claude code subprocess transport is unavailable on this platform")
@@ -131,6 +141,7 @@ mod unix {
         state_root: &Path,
         spawn: impl FnOnce(&[String], &Path) -> Result<Child>,
         model: &str,
+        effort: Option<&str>,
         system: &str,
         prompt: &str,
         mcp_config: Option<&Value>,
@@ -175,6 +186,9 @@ mod unix {
             .into_iter()
             .map(str::to_owned),
         );
+        if let Some(effort) = effort {
+            argv.extend(["--effort".to_owned(), effort.to_owned()]);
+        }
         let system_path = cwd.path().join("system.txt");
         private_file(&system_path, system.as_bytes())?;
         file_argument(&mut argv, "--system-prompt-file", &system_path)?;
@@ -855,6 +869,7 @@ mod unix {
                 |args, cwd| {
                     assert!(cwd.starts_with(host.path()));
                     assert!(args.windows(2).any(|arg| arg == ["--tools", ""]));
+                    assert!(args.windows(2).any(|arg| arg == ["--effort", "high"]));
                     assert!(
                         args.windows(2)
                             .any(|arg| arg == ["--allowedTools", "mcp__saddle__*"])
@@ -874,6 +889,7 @@ mod unix {
                         .process_group(0).spawn()?)
                 },
                 "sonnet",
+                Some("high"),
                 "system payload",
                 "prompt payload",
                 Some(

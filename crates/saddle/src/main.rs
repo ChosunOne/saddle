@@ -373,10 +373,12 @@ fn effort_override(value: Option<&str>) -> Result<Option<Option<String>>> {
     if level == "default" {
         return Ok(Some(None));
     }
-    if !provider::EFFORTS.contains(&level.as_str()) {
+    if !provider::EFFORTS.contains(&level.as_str())
+        && !provider::CLAUDE_CODE_EFFORTS.contains(&level.as_str())
+    {
         bail!(
-            "`{level}` is not a reasoning level; the levels are {}",
-            provider::EFFORTS.join(", ")
+            "`{level}` is not a reasoning level; the levels are default, low, medium, high, \
+             xhigh, max or ultracode"
         );
     }
     Ok(Some(Some(level)))
@@ -468,8 +470,19 @@ fn run_agent(
     if let Some(effort) = effort
         && let Some(p) = provider.as_mut()
     {
-        if p.config.api == provider::Api::ClaudeCode && effort.is_some() {
-            bail!("reasoning effort is not supported by Claude Code");
+        if let Some(level) = &effort {
+            let levels = if p.config.api == provider::Api::ClaudeCode {
+                provider::CLAUDE_CODE_EFFORTS
+            } else {
+                provider::EFFORTS
+            };
+            if !levels.contains(&level.as_str()) {
+                bail!(
+                    "`{level}` is not a reasoning level for {}; the levels are {}",
+                    p.name,
+                    levels.join(", ")
+                );
+            }
         }
         p.set_effort(effort);
     }
@@ -2170,6 +2183,14 @@ mod tests {
         assert_eq!(
             effort_override(Some(" HIGH ")).unwrap(),
             Some(Some("high".to_owned()))
+        );
+        assert_eq!(
+            effort_override(Some("xhigh")).unwrap(),
+            Some(Some("xhigh".to_owned()))
+        );
+        assert_eq!(
+            effort_override(Some("ultracode")).unwrap(),
+            Some(Some("ultracode".to_owned()))
         );
         let error = effort_override(Some("bogus")).unwrap_err().to_string();
         assert!(error.contains("not a reasoning level"), "{error}");

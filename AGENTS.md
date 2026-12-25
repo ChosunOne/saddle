@@ -512,7 +512,9 @@ after the tool results the turn is waiting on, and the model answers it before t
 item on the branch, so a resume replays it in the order the model saw it.
 `/thinking` (or shift+tab) changes the reasoning effort for the session (D57); `--effort <level>`
 (alias `--thinking`) overrides a provider's configured effort for one run, headless or interactive,
-without rewriting `config.toml`, and `default` clears it (D262), `/name` and
+without rewriting `config.toml`, and `default` clears it (D262). Claude Code accepts `low`,
+`medium`, `high`, `xhigh`, `max` or `ultracode` in its `effort` setting or `--effort` and Saddle
+passes the level to the CLI as `--effort` (D263); `/name` and
 `/session` name and describe it (D55), and escape twice on an empty prompt opens the message tree (D54), where a prompt can be sent again to
 make another branch; `/clone` copies the branch into a separate session instead. `/new` (or `/clear`,
 the same action under its old name) starts a fresh conversation in this workspace: the transcript, the
