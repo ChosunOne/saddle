@@ -391,7 +391,9 @@ plus a `base-url`; it does not inherit a built-in provider's prices.
 - `headers` is for gateway or account headers; treat anything secret there as readable by anyone who
   can read the config file.
 - Per-session choices (`/model`, `/thinking`, `/settings` for `max-tokens`) never rewrite the file
-  unless you save them (`ctrl+s` in the model list).
+  unless you save them (`ctrl+s` in the model list). `--effort <level>` (alias `--thinking`) sets
+  reasoning effort for one run, including a headless `saddle run` or a worker started through it,
+  without rewriting `config.toml`; `default` clears a configured effort for that run.
 - Optional `temperature = 0.4` in `[providers.<name>]` overrides the endpoint’s sampling default
   for models that support it. Remove the key to leave the default untouched. This is separate
   from reasoning `effort`. A lead can also pass `temperature` when starting an individual worker.

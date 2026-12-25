@@ -1103,6 +1103,52 @@ fn turn_status_reports_time_context_and_provider_quota_in_a_live_turn() {
 }
 
 #[test]
+fn a_per_run_effort_overrides_the_provider_setting_without_rewriting_config() {
+    let api = Api::Openai;
+    let (base, seen) = serve(vec![
+        sse_response(&api.reply("Done.", &[])),
+        sse_response(&api.reply("Done.", &[])),
+    ]);
+    let env = Env::new(api, &base);
+    let config = env.xdg.path().join("config/saddle/config.toml");
+    let config_text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        config_text.replace(
+            "model = \"mock-model\"",
+            "model = \"mock-model\"\neffort = \"high\"",
+        ),
+    )
+    .unwrap();
+    let out = env.saddle(&["run", "--effort", "low", "hello"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let out = env.saddle(&["run", "--effort", "default", "hello"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].body["reasoning_effort"], json!("low"));
+    assert!(
+        seen[1].body.get("reasoning_effort").is_none(),
+        "default clears the configured effort for the run"
+    );
+    assert!(
+        fs::read_to_string(&config)
+            .unwrap()
+            .contains("effort = \"high\""),
+        "the config file is not rewritten"
+    );
+}
+
+#[test]
+fn an_unknown_per_run_effort_is_refused_before_a_request() {
+    let env = Env::new(Api::Openai, "http://127.0.0.1:1");
+    let out = env.saddle(&["run", "--effort", "bogus", "hello"]);
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("not a reasoning level"), "{stderr}");
+    assert!(stderr.contains("default, low, medium, high"), "{stderr}");
+}
+
+#[test]
 fn repeating_a_tool_warns_the_model_on_three_and_four_and_stops_at_five() {
     let api = Api::Openai;
     let responses = (1..=5)

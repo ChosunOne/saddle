@@ -46,6 +46,7 @@ Saddle writes first-run defaults and keeps its state outside the workspace:
 saddle login <provider>        # or /login in a session
 saddle check                   # resolved roots, grants, sandbox, network, model
 saddle run "explain this repo" # one turn, in the current directory
+saddle run --effort high "plan the migration"  # the same, with reasoning effort for this run
 saddle                         # the full-screen interface
 ```
 
