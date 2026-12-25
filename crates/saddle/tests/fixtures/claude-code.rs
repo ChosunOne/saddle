@@ -33,6 +33,10 @@ fn main() {
     );
     assert!(args.iter().any(|a| a == "--strict-mcp-config"));
     assert!(args.iter().any(|a| a == "--include-partial-messages"));
+    assert!(
+        args.windows(2)
+            .any(|a| a[0] == "--effort" && a[1] == "high")
+    );
     let mut prompt = String::new();
     io::stdin().read_to_string(&mut prompt).unwrap();
     assert!(prompt.contains("use the bridge"));

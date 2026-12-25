@@ -46,6 +46,7 @@ Saddle writes first-run defaults and keeps its state outside the workspace:
 saddle login <provider>        # or /login in a session
 saddle check                   # resolved roots, grants, sandbox, network, model
 saddle run "explain this repo" # one turn, in the current directory
+saddle run --effort high "plan the migration"  # the same, with reasoning effort for this run
 saddle                         # the full-screen interface
 ```
 
@@ -197,6 +198,8 @@ The bridge offers only enabled `read`, `ls`, `find`, `grep`, `write`, `edit`, `p
 not shell tools or third-party plugins.
 
 Restart Saddle and use `/login` or `/model` to pick `claude-code` and `sonnet`, `opus`, or `haiku`.
+Set `effort` under `[providers.claude-code]` or pass `--effort` on the command line to choose a
+thinking level; Saddle passes it to Claude Code as `--effort` (levels depend on the model).
 If Claude Code updates the symlink to a new version, restart Saddle to pick up the new target.
 If you aren't signed in, Saddle points you back to `claude auth login`. Each foreground turn starts
 with a new Claude Code process and bounded text history; image input, Saddle compaction, and

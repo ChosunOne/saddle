@@ -3881,7 +3881,16 @@ fn claude_code_streams_and_dispatches_in_the_current_session() {
         .into(),
     );
     fs::write(env.policy_path(), toml::to_string(&config).unwrap()).unwrap();
-    let run = || env.saddle(&["run", "--provider", "claude-code", "use the bridge"]);
+    let run = || {
+        env.saddle(&[
+            "run",
+            "--provider",
+            "claude-code",
+            "--effort",
+            "high",
+            "use the bridge",
+        ])
+    };
     let denied = run();
     assert!(!denied.status.success());
     assert!(

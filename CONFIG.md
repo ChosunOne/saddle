@@ -391,10 +391,15 @@ plus a `base-url`; it does not inherit a built-in provider's prices.
 - `headers` is for gateway or account headers; treat anything secret there as readable by anyone who
   can read the config file.
 - Per-session choices (`/model`, `/thinking`, `/settings` for `max-tokens`) never rewrite the file
-  unless you save them (`ctrl+s` in the model list).
+  unless you save them (`ctrl+s` in the model list). `--effort <level>` (alias `--thinking`) sets
+  reasoning effort for one run, including a headless `saddle run` or a worker started through it,
+  without rewriting `config.toml`; `default` clears a configured effort for that run.
 - Optional `temperature = 0.4` in `[providers.<name>]` overrides the endpoint’s sampling default
   for models that support it. Remove the key to leave the default untouched. This is separate
   from reasoning `effort`. A lead can also pass `temperature` when starting an individual worker.
+- The Claude Code provider accepts `model` and `effort`; Saddle passes the level to the CLI as
+  `--effort` (`low`, `medium`, `high`, `xhigh`, `max` or `ultracode`, where the model supports it),
+  and `--effort` on `saddle run` applies it for one run (D263).
 - `usage-url` and `search-url` are how the status line learns what is left and how `websearch` uses
   the provider's own search before falling back to a second key.
 - The built-in `litellm` preset (and `litellm = true` or `[providers.<name>.litellm]` on any custom

@@ -108,6 +108,8 @@ struct AgentArgs {
     model: Option<String>,
     #[arg(long)]
     max_steps: Option<usize>,
+    #[arg(long, value_name = "LEVEL", visible_alias = "thinking")]
+    effort: Option<String>,
     #[arg(long = "continue", short = 'c')]
     resume_latest: bool,
     #[arg(long)]
@@ -363,6 +365,25 @@ fn startup_provider(
     }
 }
 
+fn effort_override(value: Option<&str>) -> Result<Option<Option<String>>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let level = value.trim().to_ascii_lowercase();
+    if level == "default" {
+        return Ok(Some(None));
+    }
+    if !provider::EFFORTS.contains(&level.as_str())
+        && !provider::CLAUDE_CODE_EFFORTS.contains(&level.as_str())
+    {
+        bail!(
+            "`{level}` is not a reasoning level; the levels are default, low, medium, high, \
+             xhigh, max or ultracode"
+        );
+    }
+    Ok(Some(Some(level)))
+}
+
 fn run_agent(
     dir: &Path,
     prompt: Option<String>,
@@ -372,6 +393,7 @@ fn run_agent(
     one: OneRun<'_>,
     managed: Option<manager::Launch>,
 ) -> Result<ExitCode> {
+    let effort = effort_override(args.effort.as_deref())?;
     let user = UserConfig::load(&paths.user_config())?;
     let picked = {
         let workspace = dir
@@ -419,7 +441,7 @@ fn run_agent(
         .model
         .as_deref()
         .or_else(|| saved_model.as_ref().map(|m| m.model.as_str()));
-    let (provider, start) = match provider_name {
+    let (mut provider, start) = match provider_name {
         None if interactive => (None, tui::Start::ChooseProvider),
         None => bail!(
             "no provider chosen: run `saddle` to pick one, or pass -p (built in: {})",
@@ -445,6 +467,25 @@ fn run_agent(
             None => (None, tui::Start::LogIn(name)),
         },
     };
+    if let Some(effort) = effort
+        && let Some(p) = provider.as_mut()
+    {
+        if let Some(level) = &effort {
+            let levels = if p.config.api == provider::Api::ClaudeCode {
+                provider::CLAUDE_CODE_EFFORTS
+            } else {
+                provider::EFFORTS
+            };
+            if !levels.contains(&level.as_str()) {
+                bail!(
+                    "`{level}` is not a reasoning level for {}; the levels are {}",
+                    p.name,
+                    levels.join(", ")
+                );
+            }
+        }
+        p.set_effort(effort);
+    }
 
     let mut session = Session::open_at(
         dir,
@@ -2134,6 +2175,26 @@ fn verify(log: &Path) -> Result<ExitCode> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn per_run_effort_parses_known_levels_and_default() {
+        assert_eq!(effort_override(None).unwrap(), None);
+        assert_eq!(effort_override(Some("default")).unwrap(), Some(None));
+        assert_eq!(
+            effort_override(Some(" HIGH ")).unwrap(),
+            Some(Some("high".to_owned()))
+        );
+        assert_eq!(
+            effort_override(Some("xhigh")).unwrap(),
+            Some(Some("xhigh".to_owned()))
+        );
+        assert_eq!(
+            effort_override(Some("ultracode")).unwrap(),
+            Some(Some("ultracode".to_owned()))
+        );
+        let error = effort_override(Some("bogus")).unwrap_err().to_string();
+        assert!(error.contains("not a reasoning level"), "{error}");
+    }
 
     #[test]
     fn interactive_start_opens_model_selection_without_an_error_note() {

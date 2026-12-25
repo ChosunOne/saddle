@@ -1070,6 +1070,7 @@ fn open_runner(setup: RunnerSetup, stream: UnixStream) -> Result<ExitCode> {
         provider: None,
         model: None,
         max_steps: None,
+        effort: None,
         resume_latest: false,
         json: false,
     };

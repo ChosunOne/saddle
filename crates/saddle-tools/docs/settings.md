@@ -694,7 +694,7 @@ wire format it imitates (D84).
 | `model` | the model to ask for |
 | `api-key-env` | the environment variable holding the key; empty means the server takes none |
 | `max-tokens` | output limit per request; `/settings` changes it for a session |
-| `effort` | reasoning effort: `low`, `medium`, `high`; `/thinking` changes it for a session (D57) |
+| `effort` | reasoning effort: `low`, `medium`, `high` (Claude Code also accepts `xhigh`, `max` and `ultracode`); `/thinking` changes it for a session, and `--effort` (alias `--thinking`) overrides it for one run without writing this file (D57, D262, D263) |
 | `temperature` | optional sampling temperature (`0.0`–`1.0` for Anthropic Messages, `0.0`–`2.0` for OpenAI formats); omit to use the provider default (D259) |
 | `context-window` | the model's window for compaction, beating what the endpoint states (D34) |
 | `usage-url` | where the provider states what is left, for the status line's `{quota}` (D36); defaults to `{root}/key/info` on LiteLLM (set `""` to disable) |
@@ -711,6 +711,10 @@ wire format it imitates (D84).
 Temperature is not supported by the ChatGPT/Codex subscription endpoint or Claude Code. Models
 can impose tighter limits or reject temperature altogether, especially with reasoning enabled.
 In those cases, omit it to use the model’s default.
+
+Claude Code accepts `effort` (`low`, `medium`, `high`, `xhigh`, `max` or `ultracode`, where the
+model supports it) and Saddle passes it to the CLI as `--effort`; `default` leaves the CLI’s own
+effort resolution alone (D263).
 
 Keys are never written to `config.toml`: `/login` stores them in `auth.json`, or they come from the
 environment variable named here. A kilobyte of `[mcp]`-style secret in a header belongs in
@@ -856,7 +860,7 @@ The settings a session can change for itself, and where they are written:
 Outside the interface, `saddle check`, `saddle tools`, `saddle tools --config`, `saddle plugin
 list`, `saddle mcp list`, `saddle session list` and `saddle audit verify <log>` answer the same
 questions without a session, and `--grant`, `--revoke`, `--use-theme`, `--provider`, `--model`,
-`--max-steps` and `--session` change one run.
+`--effort` (alias `--thinking`), `--max-steps` and `--session` change one run.
 
 ## problems
 

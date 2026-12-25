@@ -1037,16 +1037,13 @@ mod tests {
 
         fs::write(
             &path,
-            format!("{launch}[providers.claude-code]\nmodel = 'opus'\n"),
+            format!("{launch}[providers.claude-code]\nmodel = 'opus'\neffort = 'xhigh'\n"),
         )
         .unwrap();
         let config = UserConfig::load(&path).unwrap();
-        assert_eq!(
-            provider::resolve(name, &config.providers, None)
-                .unwrap()
-                .model,
-            "opus"
-        );
+        let resolved = provider::resolve(name, &config.providers, None).unwrap();
+        assert_eq!(resolved.model, "opus");
+        assert_eq!(resolved.effort.as_deref(), Some("xhigh"));
         assert!(
             edit(&path, |doc| {
                 provider_table(doc, name)?["api-key-env"] = toml_edit::value("ANTHROPIC_API_KEY");
@@ -1059,6 +1056,7 @@ mod tests {
             launch.replace("/usr/bin/claude", "claude"),
             launch.replace("'host'", "'sandbox'"),
             "[providers.fake]\napi = 'claude-code'\n".into(),
+            format!("{launch}[providers.claude-code]\neffort = 'banana'\n"),
         ] {
             fs::write(&path, invalid).unwrap();
             assert!(UserConfig::load(&path).is_err());

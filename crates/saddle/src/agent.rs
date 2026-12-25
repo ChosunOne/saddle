@@ -2109,13 +2109,14 @@ impl Agent {
     }
 
     fn claude_turn(&mut self, session: &mut Session, ui: &mut dyn Ui) -> Result<End> {
-        let model = self
-            .provider
-            .as_ref()
-            .context("missing claude code provider")?
-            .config
-            .model
-            .clone();
+        let (model, effort) = {
+            let config = &self
+                .provider
+                .as_ref()
+                .context("missing claude code provider")?
+                .config;
+            (config.model.clone(), config.effort.clone())
+        };
         let Some((last, prior)) = self.items.split_last() else {
             return Ok(End::Failed);
         };
@@ -2197,6 +2198,7 @@ impl Agent {
                 dir.path(),
                 |args, cwd| claude_launch(&mut session.borrow_mut(), args, cwd),
                 &model,
+                effort.as_deref(),
                 &system,
                 &prompt,
                 has_bridge.then_some(&config),

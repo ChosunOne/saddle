@@ -5838,6 +5838,22 @@ and audit intact. An idle worker is still live: stop it with `x` before removing
 by the conversation as well as the name so a stale row cannot remove a replacement worker. A new
 worker can use the old name without inheriting the old worker's live state.
 
+**D262.** Reasoning effort has a per-run CLI override, `--effort <level>` (alias `--thinking`), on
+the agent run and `saddle run`. It overrides the resolved provider's `effort` for that session or
+one-shot run without changing `config.toml`; `default` clears a configured value so no effort field
+is sent. It accepts the same levels as `/thinking` (D57), refuses an unknown level before opening a
+session, and refuses a non-default level for Claude Code, whose provider settings accept no effort.
+This gives a worker launched as a headless `saddle run` the same per-worker effort choice without a
+generated config overlay, and changes no authority or grant.
+
+**D263.** Claude Code supports reasoning effort levels (`low`, `medium`, `high`, `xhigh`, `max` and
+`ultracode`, depending on the model), so the `claude-code` provider accepts `effort` in its protected
+table and Saddle passes it to the CLI as `--effort`; `default` means no flag and lets Claude Code's
+own resolution apply. This supersedes D262's refusal of a non-default level for Claude Code. A
+per-run `--effort` accepts those levels for Claude Code, validated after the provider resolves, and
+the config value is audited with the launch argv like every other turn. No grant, profile or
+sandbox authority changes.
+
 ## 4. Scope enumeration
 
 | scope | grants | declared by | enforced at |
